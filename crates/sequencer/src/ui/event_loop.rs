@@ -584,6 +584,11 @@ pub(crate) fn run_event_loop(
         }
         if let Some(server) = &benchmark_server {
             while let Ok(request) = server.receiver.try_recv() {
+                if request.request.play && !shared.state.transport.playing.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Err(error) = app.song_transport_play(false) {
+                        eprintln!("benchmark-ui: cannot start the transport: {error}");
+                    }
+                }
                 ui_loop_stats.benchmark.request(request, &mut backend);
             }
         }

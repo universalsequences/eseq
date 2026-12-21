@@ -80,6 +80,11 @@ fn shared_buffer<T: Copy>(device: &ProtocolObject<dyn MTLDevice>, data: &[T]) ->
 impl MetalBackend {
     /// Start a frame of the mesh pass: drop targets, geometry and jobs that
     /// have gone unused.
+    /// Mesh widgets draw into textures that change without repainting a run.
+    pub(super) fn mesh_targets_active(&self) -> bool {
+        !self.mesh.targets.is_empty()
+    }
+
     pub(super) fn begin_mesh_frame(&mut self) {
         let state = &mut self.mesh;
         state.frame += 1;

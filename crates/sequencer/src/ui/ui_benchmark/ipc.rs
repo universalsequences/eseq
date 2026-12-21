@@ -201,11 +201,21 @@ pub(crate) fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
         warmup_seconds: 3,
         label: String::new(),
         cpu_only: false,
+        full_redraw: false,
+        play: false,
     };
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
-            println!("metal_seq benchmark-ui --pid PID [--seconds 20] [--warmup 3] [--label NAME] [--out PATH] [--cpu-only]");
+            println!("metal_seq benchmark-ui --pid PID [--seconds 20] [--warmup 3] [--label NAME] [--out PATH] [--cpu-only] [--full-redraw] [--play]");
             return Ok(());
+        }
+        if arg == "--play" {
+            request.play = true;
+            continue;
+        }
+        if arg == "--full-redraw" {
+            request.full_redraw = true;
+            continue;
         }
         if arg == "--cpu-only" {
             request.cpu_only = true;
@@ -311,6 +321,8 @@ mod tests {
             warmup_seconds: 0,
             label: "endpoint test".into(),
             cpu_only: false,
+            full_redraw: false,
+            play: false,
         };
         let mut invalid = serde_json::to_value(&request).unwrap();
         invalid["seconds"] = 0.into();
@@ -358,6 +370,8 @@ mod tests {
                 warmup_seconds: 0,
                 label: String::new(),
                 cpu_only: true,
+                full_redraw: false,
+                play: false,
             };
             serde_json::to_writer(&mut stream, &request).unwrap();
             stream.write_all(b"\n").unwrap();

@@ -20,6 +20,13 @@ pub(crate) struct Request {
     /// Calibration mode: keep the CPU counter and cheap loop counts, but omit
     /// drawable callbacks and input timestamps to measure observer overhead.
     pub cpu_only: bool,
+    /// Redraw the whole window every frame for the length of the run, to
+    /// compare against damage-limited redraw in the same session.
+    #[serde(default)]
+    pub full_redraw: bool,
+    /// Start the transport first if it is stopped.
+    #[serde(default)]
+    pub play: bool,
 }
 
 impl Request {
@@ -59,6 +66,8 @@ struct Run {
     context_end: Option<Workload>,
     feedback: PresentationFeedback,
     counters: Counters,
+    redraw_start: Vec<(String, u64)>,
+    redraw_end: Vec<(String, u64)>,
     inputs: Vec<Instant>,
     presentations: Vec<PresentationTiming>,
     sample_overflows: u64,
@@ -102,6 +111,8 @@ impl UiBenchmark {
             let _ = pending.reply.send(Err(error));
             return;
         }
+        #[cfg(target_os = "macos")]
+        if pending.request.full_redraw { backend.set_partial_redraw(false); }
         let (observer, feedback) = PresentationFeedback::channel();
         #[cfg(target_os = "macos")]
         backend.set_presentation_observer((!pending.request.cpu_only).then_some(observer));
@@ -117,6 +128,8 @@ impl UiBenchmark {
             context_end: None,
             feedback,
             counters: Counters::default(),
+            redraw_start: Vec::new(),
+            redraw_end: Vec::new(),
             inputs: Vec::with_capacity(4096),
             presentations: Vec::with_capacity(8192),
             sample_overflows: 0,
@@ -141,6 +154,8 @@ impl UiBenchmark {
                 return;
             }
             run.context_start = Some(Workload::capture(app, editor, shared, backend));
+            #[cfg(target_os = "macos")]
+            { run.redraw_start = backend.redraw_outcomes(); }
             match thread_cpu_time() {
                 Ok(cpu) => {
                     run.start = Some(Boundary {
@@ -173,7 +188,12 @@ impl UiBenchmark {
             }
             run.context_end = Some(Workload::capture(app, editor, shared, backend));
             #[cfg(target_os = "macos")]
-            backend.set_presentation_observer(None);
+            { run.redraw_end = backend.redraw_outcomes(); }
+            #[cfg(target_os = "macos")]
+            {
+                backend.set_presentation_observer(None);
+                if run.request.full_redraw { backend.set_partial_redraw(true); }
+            }
         }
         let run = self.run.as_mut().unwrap();
         if let Some(end) = &run.end {
@@ -195,7 +215,10 @@ impl UiBenchmark {
 
     fn fail(&mut self, error: String, backend: &mut AppBackend) {
         #[cfg(target_os = "macos")]
-        backend.set_presentation_observer(None);
+        {
+            backend.set_presentation_observer(None);
+            if self.run.as_ref().is_some_and(|run| run.request.full_redraw) { backend.set_partial_redraw(true); }
+        }
         #[cfg(not(target_os = "macos"))]
         let _ = backend;
         if let Some(run) = self.run.take() {

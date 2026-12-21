@@ -264,6 +264,7 @@ impl MetalBackend {
             let pass_desc = MTLRenderPassDescriptor::new();
             let attach = unsafe { pass_desc.colorAttachments().objectAtIndexedSubscript(0) };
             attach.setTexture(Some(&texture));
+            self.attach_stencil(&pass_desc, texture.width(), texture.height());
             attach.setLoadAction(MTLLoadAction::Clear);
             attach.setClearColor(MTLClearColor {
                 red: clear_color.r as f64,

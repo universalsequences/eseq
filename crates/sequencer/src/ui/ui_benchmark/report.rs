@@ -73,6 +73,9 @@ pub(crate) struct Report {
     input_latency_samples: usize,
     inputs_without_presentation: usize,
     counters: Counters,
+    /// Frames in the window by how the renderer drew them: partially,
+    /// not at all, or in full and why.
+    redraw_outcomes: std::collections::BTreeMap<String, u64>,
     workload_start: Workload,
     workload_end: Workload,
     workload_changed: bool,
@@ -137,6 +140,10 @@ impl Report {
             feedback_channel_overflows: run.feedback.dropped(), sample_overflows: run.sample_overflows,
             presentation_interval_ms: percentiles(&mut intervals), input_dispatch_to_present_ms: percentiles(&mut latencies),
             input_latency_samples: latencies.len(), inputs_without_presentation: run.inputs.len() - latencies.len(),
+            redraw_outcomes: run.redraw_end.iter().filter_map(|(name, end)| {
+                let start = run.redraw_start.iter().find(|entry| &entry.0 == name).map_or(0, |entry| entry.1);
+                (*end > start).then(|| (name.clone(), end - start))
+            }).collect(),
             counters: run.counters.clone(), workload_changed: context_start != context_end,
             workload_start: context_start, workload_end: context_end, diagnostic_flags,
             latency_scope: "software event dispatch to actual Metal drawable presentation; excludes OS input delivery and physical display response; null when unavailable or no input",
@@ -168,11 +175,15 @@ mod tests {
             window: None,
         };
         Run {
+            redraw_start: Vec::new(),
+            redraw_end: Vec::new(),
             request: Request {
                 seconds: 20,
                 warmup_seconds: 3,
                 label: "test".into(),
                 cpu_only: false,
+                full_redraw: false,
+                play: false,
             },
             reply,
             warmup_until: now,

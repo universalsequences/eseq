@@ -28,6 +28,8 @@ mod inner {
         MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
         MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode,
         MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
+        MTLBlitCommandEncoder, MTLCompareFunction, MTLDepthStencilDescriptor,
+        MTLDepthStencilState, MTLStencilDescriptor, MTLStencilOperation,
     };
     use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
     use winit::{
@@ -195,6 +197,16 @@ mod inner {
         pub paint_reasons: crate::widget_render::retained_scene::PaintReasons,
         pub cache_hits: u64,
         pub cache_misses: u64,
+        /// Only the changed rectangles were redrawn.
+        pub partial: bool,
+        pub damage_rects: usize,
+    }
+
+    /// What one encoding of a tiled frame came to.
+    enum TiledPass {
+        Done((TiledRenderStatus, TiledCaptureTiming, Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>)),
+        /// A partial frame that kept stale pixels: not shown, draw it in full.
+        Stale,
     }
 
     impl MetalBackend {
@@ -232,6 +244,29 @@ mod inner {
                 return Err(BackendError::MetalError);
             }
             timing.gpu_ms = (command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0;
+            Ok(timing)
+        }
+    }
+
+    impl MetalBackend {
+        /// [`Self::render_tiled_capture`] with damage tracking bypassed: the
+        /// whole frame is redrawn. A partial frame must match it exactly.
+        pub fn render_tiled_capture_full(
+            &mut self, tiled: &TiledRenderFrame, target: &TiledCaptureTarget,
+        ) -> Result<TiledCaptureTiming, BackendError> {
+            let TiledPass::Done((status, timing, command_buffer)) =
+                self.render_tiled_pass(tiled, Some(target), true)?
+            else {
+                return Err(BackendError::MetalError);
+            };
+            if status != TiledRenderStatus::Presented {
+                return Err(BackendError::MetalError);
+            }
+            let command_buffer = command_buffer.ok_or(BackendError::MetalError)?;
+            command_buffer.waitUntilCompleted();
+            if command_buffer.status() == MTLCommandBufferStatus::Error {
+                return Err(BackendError::MetalError);
+            }
             Ok(timing)
         }
     }
@@ -2184,6 +2219,197 @@ fragment float4 live_spectrogram_frag(
         }
     }
 
+    // ── Damage-limited redraw ─────────────────────────────────────────────
+    // A frame is the previous frame except where something changed. The
+    // previous frame is kept in a backing texture; a frame whose only changes
+    // are retained widget runs redraws just those runs' rectangles, masked by
+    // the stencil buffer, while every draw call is still issued. Everything
+    // that is not a retained run (tile chrome, text, tabs, overlays, toasts)
+    // is covered by a signature of its uploaded geometry: when that differs
+    // from the previous frame's, the frame is drawn again in full.
+    thread_local! {
+        /// `(recording, hash)` of this frame's non-run geometry uploads.
+        static FRAME_SIGNATURE: std::cell::Cell<(bool, u64)> =
+            const { std::cell::Cell::new((false, 0)) };
+    }
+
+    fn frame_signature_mix_u64(value: u64) {
+        FRAME_SIGNATURE.with(|cell| {
+            let (recording, hash) = cell.get();
+            if recording {
+                let hash = (hash ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                cell.set((true, hash ^ (hash >> 29)));
+            }
+        });
+    }
+
+    fn frame_signature_mix(bytes: &[u8]) {
+        FRAME_SIGNATURE.with(|cell| {
+            let (recording, mut hash) = cell.get();
+            if !recording { return; }
+            hash = (hash ^ bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                let word = u64::from_le_bytes(chunk.try_into().unwrap());
+                hash = (hash ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                hash ^= hash >> 29;
+            }
+            for &byte in chunks.remainder() {
+                hash = (hash ^ byte as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            cell.set((true, hash ^ (hash >> 32)));
+        });
+    }
+
+    /// Turn recording on or off; returns whether it was on.
+    fn frame_signature_record(recording: bool) -> bool {
+        FRAME_SIGNATURE.with(|cell| {
+            let (was, hash) = cell.get();
+            cell.set((recording, hash));
+            was
+        })
+    }
+
+    fn frame_signature_begin() {
+        FRAME_SIGNATURE.with(|cell| cell.set((true, 0x5EED_DA3A_6E5E_ED01)));
+    }
+
+    fn frame_signature_end() -> u64 {
+        FRAME_SIGNATURE.with(|cell| {
+            let (_, hash) = cell.get();
+            cell.set((false, 0));
+            hash
+        })
+    }
+
+    /// The damage of the partial frame being encoded.
+    struct DamageClip {
+        /// The damaged rectangles `[x0, y0, x1, y1]`, in pixels.
+        rects: Vec<[usize; 4]>,
+        /// A pixel outside every one of them.
+        dead: [usize; 2],
+    }
+
+    thread_local! {
+        static DAMAGE_CLIP: std::cell::RefCell<Option<DamageClip>> = const { std::cell::RefCell::new(None) };
+        /// The encoder's scissor misses every damaged rectangle: draws
+        /// under it reach no pixel and are skipped.
+        static DAMAGE_CULLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Clears the damage clip when the pass that set it ends, however it ends.
+    struct DamageClipGuard;
+
+    impl Drop for DamageClipGuard {
+        fn drop(&mut self) {
+            DAMAGE_CLIP.with(|clip| *clip.borrow_mut() = None);
+            DAMAGE_CULLED.with(|culled| culled.set(false));
+        }
+    }
+
+    /// Whether the scissor last set leaves the draws under it no damaged
+    /// pixel to reach. Geometry is still built and uploaded, so the frame
+    /// signature does not depend on what a frame culls.
+    fn damage_culled() -> bool { DAMAGE_CULLED.with(|culled| culled.get()) }
+
+    /// `setScissorRect`, narrowed on a partial frame to the damage inside
+    /// it, so the GPU neither bins nor rasterizes geometry elsewhere. The
+    /// stencil mask picks the exact rectangles inside that box. A scissor
+    /// that misses all damage becomes the one pixel known to be unmasked
+    /// (Metal rejects an empty scissor) and culls the draws under it.
+    fn set_damage_scissor(enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, rect: MTLScissorRect) {
+        let (rect, culled) = DAMAGE_CLIP.with(|clip| match &*clip.borrow() {
+            None => (rect, false),
+            Some(clip) => {
+                let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+                let mut hit = [usize::MAX, usize::MAX, 0, 0];
+                for damaged in &clip.rects {
+                    let x0 = rect.x.max(damaged[0]);
+                    let y0 = rect.y.max(damaged[1]);
+                    let x1 = right.min(damaged[2]);
+                    let y1 = bottom.min(damaged[3]);
+                    if x1 > x0 && y1 > y0 {
+                        hit = [hit[0].min(x0), hit[1].min(y0), hit[2].max(x1), hit[3].max(y1)];
+                    }
+                }
+                if hit[2] > hit[0] {
+                    (MTLScissorRect { x: hit[0], y: hit[1], width: hit[2] - hit[0], height: hit[3] - hit[1] }, false)
+                } else {
+                    (MTLScissorRect { x: clip.dead[0], y: clip.dead[1], width: 1, height: 1 }, true)
+                }
+            }
+        });
+        DAMAGE_CULLED.with(|flag| flag.set(culled));
+        enc.setScissorRect(rect);
+    }
+
+    /// The clip of a partial frame over `rects`, or `None` when every frame
+    /// corner is damaged and no pixel is left to park an empty scissor on.
+    fn damage_clip(rects: &[[f32; 4]], width: usize, height: usize) -> Option<DamageClip> {
+        let covered = |x: usize, y: usize| rects.iter().any(|rect|
+            (x as f32) >= rect[0] && (x as f32) < rect[2] && (y as f32) >= rect[1] && (y as f32) < rect[3]);
+        let (right, bottom) = (width.saturating_sub(1), height.saturating_sub(1));
+        let dead = [[0, 0], [right, 0], [0, bottom], [right, bottom]].into_iter()
+            .find(|&[x, y]| !covered(x, y))?;
+        let rects = rects.iter().map(|rect| [
+            rect[0].max(0.0).floor() as usize, rect[1].max(0.0).floor() as usize,
+            (rect[2].ceil() as usize).min(width), (rect[3].ceil() as usize).min(height),
+        ]).collect();
+        Some(DamageClip { rects, dead })
+    }
+
+    /// A partial frame redraws at most this many rectangles, …
+    const DAMAGE_MAX_RECTS: usize = 384;
+    /// … covering at most this share of the frame; past either, a full
+    /// redraw costs about the same.
+    const DAMAGE_MAX_AREA: f32 = 0.6;
+    /// A full redraw at least this often bounds how long any pixel the
+    /// damage tracking misjudged can stay stale.
+    const DAMAGE_REFRESH_FRAMES: u32 = 120;
+    /// Full redraws after non-run content changed, before a partial frame is
+    /// tried again: content that changes every frame never pays for two.
+    const DAMAGE_COOLDOWN_FRAMES: u32 = 20;
+
+    struct DamageState {
+        /// `ESEQ_UI_DAMAGE=0` turns partial redraw off.
+        enabled: bool,
+        backing: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+        scratch: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+        stencils: HashMap<(usize, usize), Retained<ProtocolObject<dyn MTLTexture>>>,
+        mask_write: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+        mask_test: Option<Retained<ProtocolObject<dyn MTLDepthStencilState>>>,
+        /// The backing holds the previous frame, drawn under `globals`.
+        valid: bool,
+        /// A shader-time transition was running when the last frame was planned.
+        animating: bool,
+        globals: u64,
+        signature: u64,
+        frames_since_full: u32,
+        cooldown: u32,
+        /// Consecutive frames that had to be redrawn in full.
+        full_streak: u32,
+        /// The shader-array store generation the last frame drew.
+        arrays: u64,
+        /// Frames by how they were drawn, and why when drawn in full.
+        outcomes: std::collections::BTreeMap<&'static str, u64>,
+        /// Presented frames whose GPU time has not been read yet.
+        pending: std::collections::VecDeque<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+        pub(super) partial_frames: u64,
+        pub(super) full_frames: u64,
+        pub(super) redrawn_frames: u64,
+    }
+
+    impl DamageState {
+        fn new() -> Self {
+            Self {
+                enabled: std::env::var("ESEQ_UI_DAMAGE").map_or(true, |value| value != "0"),
+                backing: None, scratch: None, stencils: HashMap::new(), mask_write: None, mask_test: None,
+                valid: false, animating: false, globals: 0, signature: 0, frames_since_full: 0, cooldown: 0, full_streak: 0, arrays: 0, outcomes: Default::default(), pending: Default::default(),
+                partial_frames: 0, full_frames: 0, redrawn_frames: 0,
+            }
+        }
+    }
+
     struct GpuUploadArena {
         frames: Vec<GpuUploadFrame>,
         current: usize,
@@ -2254,6 +2480,9 @@ fragment float4 live_spectrogram_frag(
                 stats.note_upload_buffer_allocation(capacity);
             }
             let buffer = frame.buffer.as_ref()?.clone();
+            frame_signature_mix(unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len)
+            });
             unsafe {
                 let dst = buffer.contents().as_ptr().cast::<u8>().add(offset);
                 std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst, byte_len);
@@ -2499,6 +2728,9 @@ fragment float4 live_spectrogram_frag(
         unsupported: Vec<usize>,
         /// Local primitive index and un-offset rect (`Some` = PushClipRect, `None` = PopClipRect).
         clips: Vec<(usize, Option<Rect>)>,
+        /// Draws a widget whose shader reads the frame time: its pixels
+        /// change every frame though the run does not.
+        animates: bool,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2508,6 +2740,17 @@ fragment float4 live_spectrogram_frag(
         revision: u64,
         start: usize,
         end: usize,
+    }
+
+    /// One side (before or after) of a retained run whose pixels may differ
+    /// from the previous frame: what it drew and where.
+    struct ChangedRun {
+        primitives: std::rc::Rc<Vec<widget_render::GpuPrimitive>>,
+        translation: [f32; 2],
+        layout_width: f32,
+        fill_extra_cols: f32,
+        /// The run's clip rectangles differ from the previous frame's.
+        clips_changed: bool,
     }
 
     #[derive(Default)]
@@ -2520,10 +2763,17 @@ fragment float4 live_spectrogram_frag(
     impl RetainedTilePrimitives {
         fn scan_run_metadata(
             primitives: &[widget_render::GpuPrimitive],
-        ) -> (Vec<usize>, Vec<(usize, Option<Rect>)>) {
+        ) -> (Vec<usize>, Vec<(usize, Option<Rect>)>, bool) {
             let mut unsupported = Vec::new();
             let mut clips = Vec::new();
+            let mut animates = false;
             for (offset, primitive) in primitives.iter().enumerate() {
+                if let widget_render::GpuPrimitive::WidgetInstance { widget_type, .. } =
+                    widget_render::innermost_primitive(primitive)
+                {
+                    animates |= widget_render::sdf_widget::sdf_widget_def(widget_type)
+                        .is_some_and(|definition| definition.animates);
+                }
                 if !primitive_run_supported_for_cache(std::slice::from_ref(primitive)) {
                     unsupported.push(offset);
                 }
@@ -2537,7 +2787,7 @@ fragment float4 live_spectrogram_frag(
                     _ => {}
                 }
             }
-            (unsupported, clips)
+            (unsupported, clips, animates)
         }
 
         fn update(
@@ -2547,13 +2797,50 @@ fragment float4 live_spectrogram_frag(
             origin: [f32; 2],
             layout_width: f32,
             fill_extra_cols: f32,
-        ) {
-            let same_shape = self.runs.len() == runs.len()
+            changed: &mut Vec<ChangedRun>,
+        ) -> bool {
+            // The same runs in the same order can be compared one to one,
+            // even when a run's primitive count moved.
+            let same_runs = self.runs.len() == runs.len()
                 && self.runs.iter().zip(&runs).all(|(old, run)| {
-                    old.source.widget_id == run.widget_id
-                        && old.source.ordinal == run.ordinal
-                        && old.source.primitives.len() == run.primitives.len()
+                    old.source.widget_id == run.widget_id && old.source.ordinal == run.ordinal
                 });
+            let same_shape = same_runs
+                && self.runs.iter().zip(&runs).all(|(old, run)|
+                    old.source.primitives.len() == run.primitives.len());
+            if same_runs {
+                for (old, run) in self.runs.iter().zip(&runs) {
+                    let translation = [origin[0] + run.translation[0], origin[1] + run.translation[1]];
+                    let repainted = old.source.revision != run.revision || old.scene_id != scene_id;
+                    if !repainted && old.translation == translation
+                        && old.fill_extra_cols.to_bits() == fill_extra_cols.to_bits()
+                        && old.layout_width.to_bits() == layout_width.to_bits()
+                    {
+                        continue;
+                    }
+                    // A clip that moved or resized changes what other runs
+                    // show; one that kept its rect changes nothing.
+                    let clips_changed = repainted && !run.primitives.iter().enumerate()
+                        .filter_map(|(offset, primitive)| match primitive {
+                            widget_render::GpuPrimitive::PushClipRect(rect) => Some((offset, Some(*rect))),
+                            widget_render::GpuPrimitive::PopClipRect => Some((offset, None)),
+                            _ => None,
+                        })
+                        .eq(old.clips.iter().copied());
+                    // Where the run was, and where it is now.
+                    changed.push(ChangedRun {
+                        primitives: std::rc::Rc::clone(&old.source.primitives),
+                        translation: old.translation,
+                        layout_width: old.layout_width,
+                        fill_extra_cols: old.fill_extra_cols,
+                        clips_changed,
+                    });
+                    changed.push(ChangedRun {
+                        primitives: std::rc::Rc::clone(&run.primitives),
+                        translation, layout_width, fill_extra_cols, clips_changed,
+                    });
+                }
+            }
             if !same_shape {
                 self.runs.clear();
                 self.run_indices.clear();
@@ -2568,7 +2855,7 @@ fragment float4 live_spectrogram_frag(
                         old.fill_extra_cols = fill_extra_cols;
                         old.layout_width = layout_width;
                     } else {
-                        let (unsupported, clips) = Self::scan_run_metadata(&run.primitives);
+                        let (unsupported, clips, animates) = Self::scan_run_metadata(&run.primitives);
                         let start = old.primitive_start;
                         *old = OffsetGpuPrimitiveRun {
                             scene_id,
@@ -2579,12 +2866,13 @@ fragment float4 live_spectrogram_frag(
                             layout_width,
                             unsupported,
                             clips,
+                            animates,
                         };
                     }
                 } else {
                     let start = self.total_primitives;
                     let len = run.primitives.len();
-                    let (unsupported, clips) = Self::scan_run_metadata(&run.primitives);
+                    let (unsupported, clips, animates) = Self::scan_run_metadata(&run.primitives);
                     self.run_indices.resize(start + len, index);
                     self.total_primitives = start + len;
                     self.runs.push(OffsetGpuPrimitiveRun {
@@ -2596,9 +2884,22 @@ fragment float4 live_spectrogram_frag(
                         layout_width,
                         unsupported,
                         clips,
+                        animates,
                     });
                 }
             }
+            if same_runs {
+                for run in self.runs.iter().filter(|run| run.animates) {
+                    changed.push(ChangedRun {
+                        primitives: std::rc::Rc::clone(&run.source.primitives),
+                        translation: run.translation,
+                        layout_width: run.layout_width,
+                        fill_extra_cols: run.fill_extra_cols,
+                        clips_changed: false,
+                    });
+                }
+            }
+            same_runs
         }
 
         fn split_segment_ranges(
@@ -2876,6 +3177,80 @@ fragment float4 live_spectrogram_frag(
     const MONOSPACE_FONT_NAME: &str = "JetBrainsMono-Regular";
     use crate::ui::DEFAULT_MONOSPACE_FONT_SIZE_PT;
 
+    /// Where a tile's chrome and content sit in the frame, in pixels.
+    struct TileFrameGeometry {
+        frame_left_px: f32, frame_top_px: f32, frame_width_px: f32, frame_height_px: f32,
+        tile_top_px: f32, tile_height_px: f32, border_inset_px: f32,
+        content_left_px: f32, content_top_px: f32, content_right_px: f32, content_bottom_px: f32,
+        content_col: f32, content_row: f32,
+        tile_scissor: ScissorRect, content_scissor: ScissorRect,
+    }
+
+    fn tile_frame_geometry(tile: &crate::backend::TileFrame, cell_w: f32, cell_h: f32) -> TileFrameGeometry {
+        let frame_left_px = tile.body_rect.col * cell_w;
+        let frame_top_px = tile.body_rect.row * cell_h;
+        let frame_width_px = tile.body_rect.width * cell_w;
+        let frame_height_px = tile.body_rect.height * cell_h;
+        let tile_left_px = tile.body_rect.col * cell_w;
+        let tile_top_px = tile.body_rect.row * cell_h;
+        let tile_width_px = tile.body_rect.width * cell_w;
+        let tile_height_px = tile.body_rect.height * cell_h;
+        let border_inset_px = if tile.show_border {
+            widget_render::ui_design_px(tile.border_width_px)
+                .max(0.0)
+                .min(tile_width_px * 0.5)
+                .min(tile_height_px * 0.5)
+        } else {
+            0.0
+        };
+        let content_left_px = tile_left_px + border_inset_px;
+        // The header band (its own tile frame) owns the first rows.
+        let content_top_px =
+            tile_top_px + border_inset_px + tile.header_rows * cell_h;
+        let content_right_px =
+            (tile_left_px + tile_width_px - border_inset_px).max(content_left_px);
+        let content_bottom_px = if tile.show_status {
+            (tile_top_px + tile_height_px - border_inset_px - cell_h).max(content_top_px)
+        } else {
+            (tile_top_px + tile_height_px - border_inset_px).max(content_top_px)
+        };
+        // The footer band (its own tile frame) owns the rows above that.
+        let content_bottom_px =
+            (content_bottom_px - tile.footer_rows * cell_h).max(content_top_px);
+        let content_col = content_left_px / cell_w;
+        let content_row = content_top_px / cell_h;
+
+        let tile_scissor_left = frame_left_px.floor().max(0.0);
+        let tile_scissor_top = frame_top_px.floor().max(0.0);
+        let tile_scissor_right = (frame_left_px + frame_width_px)
+            .ceil()
+            .max(tile_scissor_left);
+        let tile_scissor_bottom = (frame_top_px + frame_height_px)
+            .ceil()
+            .max(tile_scissor_top);
+        let tile_scissor = ScissorRect {
+            x: tile_scissor_left.min(u32::MAX as f32) as u32,
+            y: tile_scissor_top.min(u32::MAX as f32) as u32,
+            width: (tile_scissor_right - tile_scissor_left).min(u32::MAX as f32) as u32,
+            height: (tile_scissor_bottom - tile_scissor_top).min(u32::MAX as f32) as u32,
+        };
+
+        // Set scissor rect to clip to tile content area (exclude border and status row)
+        let scissor_left = content_left_px.floor().max(0.0);
+        let scissor_top = content_top_px.floor().max(0.0);
+        let scissor_right = content_right_px.ceil().max(scissor_left);
+        let scissor_bottom = content_bottom_px.ceil().max(scissor_top);
+        let content_scissor = ScissorRect {
+            x: scissor_left.min(u32::MAX as f32) as u32,
+            y: scissor_top.min(u32::MAX as f32) as u32,
+            width: (scissor_right - scissor_left).min(u32::MAX as f32) as u32,
+            height: (scissor_bottom - scissor_top).min(u32::MAX as f32) as u32,
+        };
+        TileFrameGeometry {
+            frame_left_px, frame_top_px, frame_width_px, frame_height_px, tile_top_px, tile_height_px, border_inset_px, content_left_px, content_top_px, content_right_px, content_bottom_px, content_col, content_row, tile_scissor, content_scissor,
+        }
+    }
+
     fn primitive_run_supported_for_cache(primitives: &[widget_render::GpuPrimitive]) -> bool {
         !primitives.is_empty()
             && primitives.iter().all(|primitive| {
@@ -3054,6 +3429,7 @@ fragment float4 live_spectrogram_frag(
         wavetable_buffers: HashMap<String, WavetableGpuResource>,
         live_spectrogram_buffers: HashMap<String, LiveSpectrogramGpuResource>,
         image_textures: HashMap<PathBuf, ImageTextureResource>,
+        damage: DamageState,
         image_decode_tx: mpsc::Sender<ImageDecodeJob>,
         image_decode_rx: mpsc::Receiver<ImageDecodeResult>,
         image_decode_in_flight: HashSet<PathBuf>,
@@ -3289,6 +3665,7 @@ fragment float4 live_spectrogram_frag(
                 wavetable_buffers: HashMap::new(),
                 live_spectrogram_buffers: HashMap::new(),
                 image_textures: HashMap::new(),
+                damage: DamageState::new(),
                 image_decode_tx,
                 image_decode_rx,
                 image_decode_in_flight: HashSet::new(),
@@ -3477,6 +3854,7 @@ fragment float4 live_spectrogram_frag(
                 .ok_or(BackendError::MetalError)?;
 
             let desc = MTLRenderPipelineDescriptor::new();
+            desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
             desc.setVertexFunction(Some(&vert_fn));
             desc.setFragmentFunction(Some(&frag_fn));
             let attach = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
@@ -3508,6 +3886,7 @@ fragment float4 live_spectrogram_frag(
                     .ok_or(BackendError::MetalError)?;
 
                 let prop_desc = MTLRenderPipelineDescriptor::new();
+                prop_desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
                 prop_desc.setVertexFunction(Some(&vert_fn));
                 prop_desc.setFragmentFunction(Some(&prop_frag_fn));
                 let prop_attach =
@@ -3541,6 +3920,7 @@ fragment float4 live_spectrogram_frag(
                     .newFunctionWithName(&NSString::from_str("image_frag"))
                     .ok_or(BackendError::MetalError)?;
                 let image_desc = MTLRenderPipelineDescriptor::new();
+                image_desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
                 image_desc.setVertexFunction(Some(&image_vert));
                 image_desc.setFragmentFunction(Some(&image_frag));
                 let image_attach =
@@ -3577,6 +3957,7 @@ fragment float4 live_spectrogram_frag(
                     .newFunctionWithName(&NSString::from_str("patch_cable_frag"))
                     .ok_or(BackendError::MetalError)?;
                 let cable_desc = MTLRenderPipelineDescriptor::new();
+                cable_desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
                 cable_desc.setVertexFunction(Some(&cable_vert));
                 cable_desc.setFragmentFunction(Some(&cable_frag));
                 let cable_attach =
@@ -3622,6 +4003,7 @@ fragment float4 live_spectrogram_frag(
                 .newFunctionWithName(&NSString::from_str("waveform_frag"))
                 .ok_or(BackendError::MetalError)?;
             let waveform_desc = MTLRenderPipelineDescriptor::new();
+            waveform_desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
             waveform_desc.setVertexFunction(Some(&waveform_vert));
             waveform_desc.setFragmentFunction(Some(&waveform_frag));
             let waveform_attach =
@@ -3655,6 +4037,7 @@ fragment float4 live_spectrogram_frag(
                 .newFunctionWithName(&NSString::from_str("wavetable_frag"))
                 .ok_or(BackendError::MetalError)?;
             let wavetable_desc = MTLRenderPipelineDescriptor::new();
+            wavetable_desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
             wavetable_desc.setVertexFunction(Some(&wavetable_vert));
             wavetable_desc.setFragmentFunction(Some(&wavetable_frag));
             let wavetable_attach = unsafe {
@@ -3692,6 +4075,7 @@ fragment float4 live_spectrogram_frag(
                 .newFunctionWithName(&NSString::from_str("live_spectrogram_frag"))
                 .ok_or(BackendError::MetalError)?;
             let live_spectrogram_desc = MTLRenderPipelineDescriptor::new();
+            live_spectrogram_desc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
             live_spectrogram_desc.setVertexFunction(Some(&live_spectrogram_vert));
             live_spectrogram_desc.setFragmentFunction(Some(&live_spectrogram_frag));
             let live_spectrogram_attach = unsafe {
@@ -4344,11 +4728,11 @@ fragment float4 live_spectrogram_frag(
                         }
                         unsafe {
                             enc.setVertexBuffer_offset_atIndex(Some(command.buffer.metal()), 0, 0);
-                            enc.drawPrimitives_vertexStart_vertexCount(
+                            if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(
                                 MTLPrimitiveType::Triangle,
                                 0,
                                 command.count as _,
-                            );
+                            ); }
                         }
                         self.stats.note_draw_command();
                     }
@@ -4365,11 +4749,11 @@ fragment float4 live_spectrogram_frag(
                         }
                         unsafe {
                             enc.setVertexBuffer_offset_atIndex(Some(command.buffer.metal()), 0, 0);
-                            enc.drawPrimitives_vertexStart_vertexCount(
+                            if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(
                                 MTLPrimitiveType::Triangle,
                                 0,
                                 command.count as _,
-                            );
+                            ); }
                         }
                         self.stats.note_draw_command();
                     }
@@ -4383,12 +4767,12 @@ fragment float4 live_spectrogram_frag(
                         }
                         unsafe {
                             enc.setVertexBuffer_offset_atIndex(Some(command.buffer.metal()), 0, 0);
-                            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                            if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
                                 MTLPrimitiveType::Triangle,
                                 0,
                                 6,
                                 command.count as _,
-                            );
+                            ); }
                         }
                         self.stats.note_draw_command();
                     }
@@ -4609,7 +4993,7 @@ fragment float4 live_spectrogram_frag(
                         &cable_pipeline,
                         &cables,
                     );
-                    enc.setScissorRect(mtl_scissor(seg_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(seg_scissor));
                 }
 
                 if let Some(waveform_pipeline) = self.waveform_pipeline.clone() {
@@ -4938,7 +5322,7 @@ fragment float4 live_spectrogram_frag(
                                 &cable_pipeline,
                                 &cables,
                             );
-                            enc.setScissorRect(mtl_scissor(seg_scissor));
+                            set_damage_scissor(&enc, mtl_scissor(seg_scissor));
                         }
 
                         if let Some(waveform_pipeline) = self.waveform_pipeline.clone() {
@@ -5409,6 +5793,7 @@ fragment float4 live_spectrogram_frag(
             let render_desc = MTLRenderPassDescriptor::new();
             let attach = unsafe { render_desc.colorAttachments().objectAtIndexedSubscript(0) };
             attach.setTexture(Some(texture));
+            self.attach_stencil(&render_desc, texture.width(), texture.height());
             attach.setLoadAction(MTLLoadAction::Clear);
             attach.setClearColor(MTLClearColor {
                 red: theme::BG().r as f64,
@@ -5432,7 +5817,7 @@ fragment float4 live_spectrogram_frag(
                 texture.width().min(u32::MAX as usize) as u32,
                 texture.height().min(u32::MAX as usize) as u32,
             );
-            enc.setScissorRect(mtl_scissor(scene_scissor));
+            set_damage_scissor(&enc, mtl_scissor(scene_scissor));
 
             // Match the live tiled renderer: editor text first, followed by
             // ordered widget segments with nested clip markers honored.
@@ -5449,7 +5834,7 @@ fragment float4 live_spectrogram_frag(
             let segments =
                 split_prim_segment_ranges(&primitive_scene, scene_scissor, cell_w, cell_h);
             for (seg_scissor, seg_range) in &segments {
-                enc.setScissorRect(mtl_scissor(*seg_scissor));
+                set_damage_scissor(&enc, mtl_scissor(*seg_scissor));
                 self.draw_dynamic_segment_all(
                     &enc,
                     *seg_scissor,
@@ -5463,7 +5848,7 @@ fragment float4 live_spectrogram_frag(
                     time_seconds,
                 );
             }
-            enc.setScissorRect(mtl_scissor(scene_scissor));
+            set_damage_scissor(&enc, mtl_scissor(scene_scissor));
 
             // ── Global patch cables ────────────────────────────────────────
             // The live tiled renderer draws mod-matrix and lane-patchbay
@@ -5495,7 +5880,7 @@ fragment float4 live_spectrogram_frag(
                         &cable_pipeline,
                         &cables,
                     );
-                    enc.setScissorRect(mtl_scissor(scene_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(scene_scissor));
                 }
             }
 
@@ -5508,7 +5893,7 @@ fragment float4 live_spectrogram_frag(
                 let segments =
                     split_prim_segment_ranges(&overlay_scene, overlay_scissor, cell_w, cell_h);
                 for (seg_scissor, seg_range) in &segments {
-                    enc.setScissorRect(mtl_scissor(*seg_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(*seg_scissor));
                     self.draw_dynamic_segment_all(
                         &enc,
                         *seg_scissor,
@@ -5522,7 +5907,7 @@ fragment float4 live_spectrogram_frag(
                         time_seconds,
                     );
                 }
-                enc.setScissorRect(mtl_scissor(overlay_scissor));
+                set_damage_scissor(&enc, mtl_scissor(overlay_scissor));
             }
 
             self.upload_sdf_arrays();
@@ -5841,6 +6226,7 @@ fragment float4 live_spectrogram_frag(
                 return None;
             };
             let wdesc = MTLRenderPipelineDescriptor::new();
+            wdesc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
             wdesc.setVertexFunction(Some(&wvert));
             wdesc.setFragmentFunction(Some(&wfrag));
             let wattach = unsafe { wdesc.colorAttachments().objectAtIndexedSubscript(0) };
@@ -5900,6 +6286,7 @@ fragment float4 live_spectrogram_frag(
                 .ok_or(BackendError::MetalError)?;
 
             let wdesc = MTLRenderPipelineDescriptor::new();
+            wdesc.setStencilAttachmentPixelFormat(MTLPixelFormat::Stencil8);
             wdesc.setVertexFunction(Some(&wvert));
             wdesc.setFragmentFunction(Some(&wfrag));
             let wattach = unsafe { wdesc.colorAttachments().objectAtIndexedSubscript(0) };
@@ -6026,7 +6413,7 @@ fragment float4 live_spectrogram_frag(
                         0,
                     );
                     enc.setFragmentBuffer_offset_atIndex(Some(&waveform_buffer), 0, 1);
-                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+                    if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6); }
                 }
                 self.stats.note_draw_command();
             }
@@ -6126,7 +6513,7 @@ fragment float4 live_spectrogram_frag(
                         0,
                     );
                     enc.setFragmentBuffer_offset_atIndex(Some(&bank_buffer), 0, 1);
-                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+                    if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6); }
                 }
                 self.stats.note_draw_command();
             }
@@ -6254,7 +6641,7 @@ fragment float4 live_spectrogram_frag(
                     );
                     enc.setFragmentBuffer_offset_atIndex(Some(waterfall_buffer.metal()), 0, 1);
                     enc.setFragmentBuffer_offset_atIndex(Some(smoothed_buffer.metal()), 0, 2);
-                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
+                    if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6); }
                 }
                 self.stats.note_draw_command();
             }
@@ -6326,11 +6713,11 @@ fragment float4 live_spectrogram_frag(
                 unsafe {
                     enc.setVertexBuffer_offset_atIndex(Some(&upload.buffer), upload.offset, 0);
                     enc.setFragmentTexture_atIndex(Some(&texture), 0);
-                    enc.drawPrimitives_vertexStart_vertexCount(
+                    if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(
                         MTLPrimitiveType::Triangle,
                         0,
                         verts.len() as _,
-                    );
+                    ); }
                 }
                 self.stats.note_draw_command();
             }
@@ -6381,8 +6768,312 @@ fragment float4 live_spectrogram_frag(
             target: Option<&TiledCaptureTarget>,
         ) -> Result<(TiledRenderStatus, TiledCaptureTiming,
             Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>), BackendError> {
+            match self.render_tiled_pass(tiled, target, false)? {
+                // Something other than a retained run changed under a partial
+                // frame: it was not shown. Draw the frame again in full.
+                TiledPass::Stale => match self.render_tiled_pass(tiled, target, true)? {
+                    TiledPass::Done(result) => Ok(result),
+                    TiledPass::Stale => Err(BackendError::MetalError),
+                },
+                TiledPass::Done(result) => Ok(result),
+            }
+        }
+
+        /// The texture a frame is drawn into when damage tracking is on. It
+        /// outlives the frame, so the next one can keep what did not change.
+        fn damage_backing(
+            &mut self, width: usize, height: usize,
+        ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, BackendError> {
+            if let Some(backing) = &self.damage.backing
+                && backing.width() == width && backing.height() == height
+            {
+                return Ok(backing.clone());
+            }
+            let desc = MTLTextureDescriptor::new();
+            desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            unsafe {
+                desc.setWidth(width);
+                desc.setHeight(height);
+            }
+            desc.setStorageMode(MTLStorageMode::Private);
+            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            let backing = self.device.newTextureWithDescriptor(&desc).ok_or(BackendError::MetalError)?;
+            self.damage.backing = Some(backing.clone());
+            self.damage.valid = false;
+            Ok(backing)
+        }
+
+        /// A one-pixel target for a frame that turns out to change nothing.
+        fn damage_scratch(&mut self) -> Result<Retained<ProtocolObject<dyn MTLTexture>>, BackendError> {
+            if let Some(scratch) = &self.damage.scratch { return Ok(scratch.clone()); }
+            let desc = MTLTextureDescriptor::new();
+            desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            unsafe {
+                desc.setWidth(1);
+                desc.setHeight(1);
+            }
+            desc.setStorageMode(MTLStorageMode::Private);
+            desc.setUsage(MTLTextureUsage::RenderTarget);
+            let scratch = self.device.newTextureWithDescriptor(&desc).ok_or(BackendError::MetalError)?;
+            self.damage.scratch = Some(scratch.clone());
+            Ok(scratch)
+        }
+
+        /// Every pass that draws with the shared pipelines carries a stencil
+        /// attachment: the pipelines declare one for the damage mask.
+        fn attach_stencil(&mut self, desc: &MTLRenderPassDescriptor, width: usize, height: usize) {
+            if self.damage.stencils.len() > 16 && !self.damage.stencils.contains_key(&(width, height)) {
+                self.damage.stencils.clear();
+            }
+            let texture = match self.damage.stencils.get(&(width, height)) {
+                Some(texture) => texture.clone(),
+                None => {
+                    let texture_desc = MTLTextureDescriptor::new();
+                    texture_desc.setPixelFormat(MTLPixelFormat::Stencil8);
+                    unsafe {
+                        texture_desc.setWidth(width.max(1));
+                        texture_desc.setHeight(height.max(1));
+                    }
+                    texture_desc.setStorageMode(MTLStorageMode::Private);
+                    texture_desc.setUsage(MTLTextureUsage::RenderTarget);
+                    let Some(texture) = self.device.newTextureWithDescriptor(&texture_desc) else { return; };
+                    self.damage.stencils.insert((width, height), texture.clone());
+                    texture
+                }
+            };
+            let attach = desc.stencilAttachment();
+            attach.setTexture(Some(&texture));
+            attach.setLoadAction(MTLLoadAction::Clear);
+            attach.setClearStencil(0);
+            attach.setStoreAction(MTLStoreAction::DontCare);
+        }
+
+        fn damage_mask_states(&mut self) -> Option<(
+            Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+            Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+        )> {
+            if self.damage.mask_write.is_none() || self.damage.mask_test.is_none() {
+                let state = |compare, pass| {
+                    let stencil = MTLStencilDescriptor::new();
+                    stencil.setStencilCompareFunction(compare);
+                    stencil.setDepthStencilPassOperation(pass);
+                    stencil.setReadMask(0xFF);
+                    stencil.setWriteMask(0xFF);
+                    let desc = MTLDepthStencilDescriptor::new();
+                    desc.setDepthCompareFunction(MTLCompareFunction::Always);
+                    desc.setDepthWriteEnabled(false);
+                    desc.setFrontFaceStencil(Some(&stencil));
+                    desc.setBackFaceStencil(Some(&stencil));
+                    self.device.newDepthStencilStateWithDescriptor(&desc)
+                };
+                self.damage.mask_write = state(MTLCompareFunction::Always, MTLStencilOperation::Replace);
+                self.damage.mask_test = state(MTLCompareFunction::Equal, MTLStencilOperation::Keep);
+            }
+            Some((self.damage.mask_write.clone()?, self.damage.mask_test.clone()?))
+        }
+
+        /// Everything a frame's pixels depend on besides retained runs and
+        /// the geometry uploaded for it: a change redraws in full.
+        fn damage_globals(&self, tiled: &TiledRenderFrame, metrics: [f32; 4]) -> u64 {
+            let mut hash = 0x0DA3_A6E5_u64;
+            let mut mix = |value: u64| {
+                hash = (hash ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                hash ^= hash >> 29;
+            };
+            for value in metrics { mix(value.to_bits() as u64); }
+            mix(theme::generation());
+            mix(widget_render::sdf_widget::sdf_widget_registry_generation());
+            mix(self.mono_atlas_generation);
+            mix(self.prop_atlas_generation);
+            mix(self.widget_pipelines.len() as u64);
+            mix(self.image_textures.len() as u64);
+            mix(widget_render::ui_px_scale().to_bits() as u64);
+            let bg = theme::BG();
+            for value in [bg.r, bg.g, bg.b] { mix(value.to_bits() as u64); }
+            mix(tiled.tiles.len() as u64);
+            for tile in &tiled.tiles {
+                mix(tile.tile_id as u64);
+                for rect in [tile.rect, tile.body_rect] {
+                    for value in [rect.col, rect.row, rect.width, rect.height] { mix(value.to_bits() as u64); }
+                }
+                for value in [tile.header_rows, tile.footer_rows, tile.border_width_px,
+                    tile.border_radius_px, tile.frame.widget_scroll_top, tile.frame.widget_scroll_left,
+                    tile.frame.widget_layout_scroll_left, tile.frame.text_scroll_top as f32]
+                {
+                    mix(value.to_bits() as u64);
+                }
+                mix(tile.is_active as u64 | (tile.show_status as u64) << 1 | (tile.show_border as u64) << 2
+                    | (tile.frame.widget_layout.is_some() as u64) << 3);
+            }
+            hash
+        }
+
+        /// The pixel rectangle `[x0, y0, x1, y1]` a retained run draws
+        /// within, or `None` when it cannot be bounded.
+        fn run_damage_rect(
+            &mut self, run: &ChangedRun, cell_w: f32, cell_h: f32, vp_w: f32, vp_h: f32,
+        ) -> Option<[f32; 4]> {
+            use widget_render::GpuPrimitive;
+            // Bounds before the run's translation: NDC for built geometry,
+            // layout cells for primitives drawn from their own rect.
+            let mut ndc = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            let mut cells = ndc;
+            let grow = |bounds: &mut [f32; 4], x: f32, y: f32| {
+                bounds[0] = bounds[0].min(x); bounds[1] = bounds[1].min(y);
+                bounds[2] = bounds[2].max(x); bounds[3] = bounds[3].max(y);
+            };
+            let primitives: Vec<_> = run.primitives.iter().cloned().map(|primitive|
+                extend_right_edge_primitive(primitive, run.layout_width, run.fill_extra_cols, cell_w, vp_w)).collect();
+            for primitive in &primitives {
+                let rect = match widget_render::innermost_primitive(primitive) {
+                    // A changed clip changes what other runs show.
+                    GpuPrimitive::PushClipRect(_) | GpuPrimitive::PopClipRect => {
+                        if run.clips_changed { return None; }
+                        continue;
+                    }
+                    // A cable has no rect of its own.
+                    GpuPrimitive::PatchCable(_) => return None,
+                    GpuPrimitive::Waveform(waveform) => waveform.rect,
+                    GpuPrimitive::Wavetable(wavetable) => wavetable.rect,
+                    GpuPrimitive::LiveSpectrogram(spectrogram) => spectrogram.rect,
+                    GpuPrimitive::Image(image) => image.rect,
+                    _ => continue,
+                };
+                grow(&mut cells, rect.col, rect.row);
+                grow(&mut cells, rect.col + rect.width, rect.row + rect.height);
+            }
+            let (background, foreground) = partition_widget_instance_runs(&primitives);
+            for (_, instances) in background.iter().chain(foreground.iter()) {
+                for instance in instances.iter() {
+                    grow(&mut ndc, instance.ndc_min[0], instance.ndc_min[1]);
+                    grow(&mut ndc, instance.ndc_max[0], instance.ndc_max[1]);
+                }
+            }
+            let mut vertices = {
+                let atlas = self.atlas.as_mut()?;
+                build_widget_primitive_quads(&primitives, atlas, cell_w, cell_h, vp_w, vp_h)
+            };
+            vertices.extend(build_circle_quads(&primitives, cell_w, cell_h, vp_w, vp_h));
+            vertices.extend(build_foreground_rect_quads(&primitives, cell_w, cell_h, vp_w, vp_h));
+            if self.prop_pipeline.is_some() && let Some(prop_atlas) = self.prop_atlas.as_mut() {
+                vertices.extend(build_proportional_text_quads_cached(
+                    &primitives, prop_atlas, &mut self.prop_text_layout_cache, &mut self.stats,
+                    cell_w, cell_h, vp_w, vp_h));
+            }
+            for vertex in &vertices { grow(&mut ndc, vertex.position[0], vertex.position[1]); }
+            let mut px = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            if ndc[0] <= ndc[2] {
+                // NDC y points up: its maximum is the top pixel row.
+                grow(&mut px, (ndc[0] + 1.0) * 0.5 * vp_w, (1.0 - ndc[3]) * 0.5 * vp_h);
+                grow(&mut px, (ndc[2] + 1.0) * 0.5 * vp_w, (1.0 - ndc[1]) * 0.5 * vp_h);
+            }
+            if cells[0] <= cells[2] {
+                grow(&mut px, cells[0] * cell_w, cells[1] * cell_h);
+                grow(&mut px, cells[2] * cell_w, cells[3] * cell_h);
+            }
+            if px[0] > px[2] { return Some([0.0; 4]); }
+            let (dx, dy) = (run.translation[0] * cell_w, run.translation[1] * cell_h);
+            if !(px.iter().all(|value| value.is_finite()) && dx.is_finite() && dy.is_finite()) {
+                return None;
+            }
+            // Two pixels of margin cover antialiasing and scissor rounding.
+            Some([
+                (px[0] + dx - 2.0).floor().clamp(0.0, vp_w), (px[1] + dy - 2.0).floor().clamp(0.0, vp_h),
+                (px[2] + dx + 2.0).ceil().clamp(0.0, vp_w), (px[3] + dy + 2.0).ceil().clamp(0.0, vp_h),
+            ])
+        }
+
+        /// The rectangles to redraw when this frame may keep the rest of the
+        /// previous one, or `None` for a full redraw. The flag says the
+        /// frame itself cannot be partial (scrolling, a transition, too much
+        /// changed), whatever the backing holds: a run of such frames skips
+        /// the backing texture altogether.
+        fn plan_damage(
+            &mut self, tiled: &TiledRenderFrame, force_full: bool, runs_reshaped: bool,
+            changed: &[ChangedRun], globals: u64, cell_w: f32, cell_h: f32, vp_w: f32, vp_h: f32,
+            time_seconds: f32,
+        ) -> (Option<Vec<[f32; 4]>>, bool, &'static str) {
+            // A shader-time transition repaints no run, only `itime` moves;
+            // the frame after it ends still has to land on the settled state.
+            let animating = widget_render::sdf_widget::sdf_visual_animations_active(time_seconds);
+            let was_animating = std::mem::replace(&mut self.damage.animating, animating);
+            let state = &self.damage;
+            if !state.enabled { return (None, false, "full: disabled"); }
+            let sustained = if state.cooldown > 0 { Some("full: after a stale frame") }
+                else if animating || was_animating { Some("full: shader transition") }
+                else if state.globals != globals { Some("full: layout, theme or scroll changed") }
+                else if !tiled.offscreen_jobs.is_empty() { Some("full: offscreen jobs") }
+                // Textures that fill in without any run changing.
+                else if !self.image_decode_in_flight.is_empty() { Some("full: image decoding") }
+                else if self.mesh_targets_active() { Some("full: mesh targets") }
+                else { None };
+            if let Some(reason) = sustained { return (None, true, reason); }
+            if force_full { return (None, false, "full: redo of a stale frame"); }
+            if !state.valid { return (None, false, "full: no previous frame"); }
+            if state.frames_since_full >= DAMAGE_REFRESH_FRAMES { return (None, false, "full: periodic refresh"); }
+            if runs_reshaped { return (None, false, "full: widget runs added or removed"); }
+            let mut rects: Vec<[f32; 4]> = Vec::new();
+            let mut area = 0.0;
+            for run in changed {
+                let Some(rect) = self.run_damage_rect(run, cell_w, cell_h, vp_w, vp_h) else {
+                    return (None, true, "full: a changed run has no bounds");
+                };
+                if rect[2] <= rect[0] || rect[3] <= rect[1] || rects.last() == Some(&rect) {
+                    continue;
+                }
+                area += (rect[2] - rect[0]) * (rect[3] - rect[1]);
+                rects.push(rect);
+                if rects.len() > DAMAGE_MAX_RECTS { return (None, true, "full: too many rectangles"); }
+                if area > DAMAGE_MAX_AREA * vp_w * vp_h { return (None, true, "full: too much area"); }
+            }
+            (Some(rects), false, "partial")
+        }
+
+        /// Refill the damaged rectangles with the window background and mark
+        /// them in the stencil buffer; every later draw of the pass passes
+        /// only there.
+        fn encode_damage_mask(
+            &mut self, encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, rects: &[[f32; 4]],
+            pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+            atlas_texture: &ProtocolObject<dyn MTLTexture>, vp_w: f32, vp_h: f32,
+        ) -> bool {
+            let Some((write, test)) = self.damage_mask_states() else { return false; };
+            let background = theme::BG();
+            let background = Color::rgba(background.r, background.g, background.b, 1.0);
+            let mut verts = Vec::new();
+            for rect in rects {
+                push_rect_px(&mut verts, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1],
+                    background, vp_w, vp_h);
+            }
+            encoder.setStencilReferenceValue(1);
+            if !verts.is_empty() {
+                encoder.setScissorRect(MTLScissorRect { x: 0, y: 0, width: vp_w as usize, height: vp_h as usize });
+                encoder.setDepthStencilState(Some(&write));
+                draw_vertices(encoder, &self.device, &mut self.upload_arena, &mut self.stats,
+                    pipeline, atlas_texture, &verts);
+            }
+            encoder.setDepthStencilState(Some(&test));
+            true
+        }
+
+        fn render_tiled_pass(
+            &mut self,
+            tiled: &TiledRenderFrame,
+            target: Option<&TiledCaptureTarget>,
+            force_full: bool,
+        ) -> Result<TiledPass, BackendError> {
             self.measure_frame = self.stats.enabled || target.is_some();
             let presentation_started = self.presentation_observer.as_ref().map(|_| Instant::now());
+            // GPU time of the frames that finished since the last one.
+            while self.damage.pending.front().is_some_and(|command|
+                !matches!(command.status(), MTLCommandBufferStatus::Committed | MTLCommandBufferStatus::Scheduled
+                    | MTLCommandBufferStatus::Enqueued | MTLCommandBufferStatus::NotEnqueued))
+            {
+                let command = self.damage.pending.pop_front().unwrap();
+                let micros = ((command.GPUEndTime() - command.GPUStartTime()) * 1e6).max(0.0) as u64;
+                *self.damage.outcomes.entry("gpu: microseconds").or_default() += micros;
+                *self.damage.outcomes.entry("gpu: frames timed").or_default() += 1;
+            }
             let started = self.measure_frame.then(Instant::now);
             let allocations_before = self.stats.widget_run_static_allocations;
             let storage_before = self.geometry_pool.stats();
@@ -6406,7 +7097,7 @@ fragment float4 live_spectrogram_frag(
             self.drain_decoded_images(crate::widget_render::image::IMAGE_UPLOAD_PIXELS_PER_FRAME);
 
             let Some(pipeline) = self.pipeline.clone() else {
-                return Ok((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None));
+                return Ok(TiledPass::Done((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None)));
             };
             let Some((cell_w, cell_h, atlas_texture)) = self.atlas.as_ref().map(|atlas| {
                 (
@@ -6415,15 +7106,35 @@ fragment float4 live_spectrogram_frag(
                     atlas.texture.clone(),
                 )
             }) else {
-                return Ok((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None));
+                return Ok(TiledPass::Done((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None)));
             };
-            let drawable = if target.is_none() { self.layer.nextDrawable() } else { None };
-            let texture = if let Some(target) = target {
+            // With damage tracking the frame is drawn into the backing texture
+            // and copied out, so the drawable is acquired only once the frame
+            // is known to be shown. Without it, straight into the drawable.
+            let damage_enabled = self.damage.enabled;
+            let mut drawable = if target.is_none() && !damage_enabled { self.layer.nextDrawable() } else { None };
+            let (frame_w, frame_h) = if let Some(target) = target {
+                (target.texture.width(), target.texture.height())
+            } else if let Some(drawable) = &drawable {
+                let texture = drawable.texture();
+                (texture.width(), texture.height())
+            } else if damage_enabled {
+                let size = self.layer.drawableSize();
+                (size.width.max(0.0) as usize, size.height.max(0.0) as usize)
+            } else {
+                return Ok(TiledPass::Done((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None)));
+            };
+            if frame_w == 0 || frame_h == 0 {
+                return Ok(TiledPass::Done((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None)));
+            }
+            let texture = if damage_enabled {
+                self.damage_backing(frame_w, frame_h)?
+            } else if let Some(target) = target {
                 target.texture.clone()
             } else if let Some(drawable) = &drawable {
                 drawable.texture()
             } else {
-                return Ok((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None));
+                return Ok(TiledPass::Done((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None)));
             };
             let vp_w = texture.width() as f32;
             let vp_h = texture.height() as f32;
@@ -6439,234 +7150,24 @@ fragment float4 live_spectrogram_frag(
             // would be buried under the panel (and scissored to the tile).
             let mut deferred_inspect_overlay: Option<(f32, f32, f32, f32, Color, Color)> = None;
 
-            // ── Render pass setup ────────────────────────────────────────────
-            let desc = MTLRenderPassDescriptor::new();
-            let attach = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-            attach.setTexture(Some(&texture));
-            attach.setLoadAction(MTLLoadAction::Clear);
-            attach.setClearColor(MTLClearColor {
-                red: theme::BG().r as f64,
-                green: theme::BG().g as f64,
-                blue: theme::BG().b as f64,
-                alpha: 1.0,
-            });
-            attach.setStoreAction(MTLStoreAction::Store);
-
-            let cmdbuf = self
-                .command_queue
-                .commandBuffer()
-                .ok_or(BackendError::MetalError)?;
-            let buffer_frame = self.geometry_pool.begin_frame(cmdbuf.clone());
-
-            // Pre-pass: render any dirty GPU-resident offscreen preview surfaces
-            // inside the same command buffer before the main window pass begins.
-            if !tiled.offscreen_jobs.is_empty() {
-                self.render_offscreen_surface_jobs(
-                    &cmdbuf,
-                    &tiled.offscreen_jobs,
-                    &pipeline,
-                    &atlas_texture,
-                    cell_w,
-                    cell_h,
-                    &mut image_load_budget,
-                    render_time_seconds,
-                );
-            }
-
-            let enc = cmdbuf
-                .renderCommandEncoderWithDescriptor(&desc)
-                .ok_or(BackendError::MetalError)?;
-            self.bind_sdf_arrays(&enc);
-            set_render_translation(&enc, [0.0, 0.0]);
-            self.upload_arena.begin_frame(&mut self.stats);
-            self.prop_text_layout_cache.begin_frame();
-            self.begin_compiled_widget_run_frame();
-
-            if target.is_none() {
-                self.titlebar_drag = TitlebarDragTarget::from_frame(tiled);
-            }
             self.retained_widget_scenes.retain(|id, _|
                 tiled.tiles.iter().any(|tile| tile.tile_id == *id));
             self.retained_tile_primitives.retain(|id, _|
                 tiled.tiles.iter().any(|tile| tile.tile_id == *id));
             self.mod_patch_indices.retain(|id, _|
                 tiled.tiles.iter().any(|tile| tile.tile_id == *id));
-
-            // ── Per-tile rendering with scissor rect ─────────────────────────
-            for tile in &tiled.tiles {
-                // The tile's chrome (background, corners, border) frames its body:
-                // a tab strip floats above the tile, on the window background.
-                let frame_left_px = tile.body_rect.col * cell_w;
-                let frame_top_px = tile.body_rect.row * cell_h;
-                let frame_width_px = tile.body_rect.width * cell_w;
-                let frame_height_px = tile.body_rect.height * cell_h;
-                let tile_left_px = tile.body_rect.col * cell_w;
-                let tile_top_px = tile.body_rect.row * cell_h;
-                let tile_width_px = tile.body_rect.width * cell_w;
-                let tile_height_px = tile.body_rect.height * cell_h;
-                let border_inset_px = if tile.show_border {
-                    widget_render::ui_design_px(tile.border_width_px)
-                        .max(0.0)
-                        .min(tile_width_px * 0.5)
-                        .min(tile_height_px * 0.5)
-                } else {
-                    0.0
-                };
-                let content_left_px = tile_left_px + border_inset_px;
-                // The header band (its own tile frame) owns the first rows.
-                let content_top_px =
-                    tile_top_px + border_inset_px + tile.header_rows * cell_h;
-                let content_right_px =
-                    (tile_left_px + tile_width_px - border_inset_px).max(content_left_px);
-                let content_bottom_px = if tile.show_status {
-                    (tile_top_px + tile_height_px - border_inset_px - cell_h).max(content_top_px)
-                } else {
-                    (tile_top_px + tile_height_px - border_inset_px).max(content_top_px)
-                };
-                // The footer band (its own tile frame) owns the rows above that.
-                let content_bottom_px =
-                    (content_bottom_px - tile.footer_rows * cell_h).max(content_top_px);
-                let content_col = content_left_px / cell_w;
-                let content_row = content_top_px / cell_h;
-
-                let tile_scissor_left = frame_left_px.floor().max(0.0);
-                let tile_scissor_top = frame_top_px.floor().max(0.0);
-                let tile_scissor_right = (frame_left_px + frame_width_px)
-                    .ceil()
-                    .max(tile_scissor_left);
-                let tile_scissor_bottom = (frame_top_px + frame_height_px)
-                    .ceil()
-                    .max(tile_scissor_top);
-                let tile_scissor = ScissorRect {
-                    x: tile_scissor_left.min(u32::MAX as f32) as u32,
-                    y: tile_scissor_top.min(u32::MAX as f32) as u32,
-                    width: (tile_scissor_right - tile_scissor_left).min(u32::MAX as f32) as u32,
-                    height: (tile_scissor_bottom - tile_scissor_top).min(u32::MAX as f32) as u32,
-                };
-
-                // Set scissor rect to clip to tile content area (exclude border and status row)
-                let scissor_left = content_left_px.floor().max(0.0);
-                let scissor_top = content_top_px.floor().max(0.0);
-                let scissor_right = content_right_px.ceil().max(scissor_left);
-                let scissor_bottom = content_bottom_px.ceil().max(scissor_top);
-                let content_scissor = ScissorRect {
-                    x: scissor_left.min(u32::MAX as f32) as u32,
-                    y: scissor_top.min(u32::MAX as f32) as u32,
-                    width: (scissor_right - scissor_left).min(u32::MAX as f32) as u32,
-                    height: (scissor_bottom - scissor_top).min(u32::MAX as f32) as u32,
-                };
-
-                let tile_bg = tile
-                    .background_color_name
-                    .as_deref()
-                    .and_then(theme::named_color)
-                    .or(tile.background_color)
-                    .unwrap_or(theme::BG());
-                enc.setScissorRect(mtl_scissor(tile_scissor));
-                if tile_bg.a > 0.0 {
-                    if let (Some(tile_chrome_pipeline), Some(instance)) = (
-                        tile_chrome_pipeline.as_ref(),
-                        tile_chrome_instance_px(
-                            frame_left_px,
-                            frame_top_px,
-                            frame_width_px,
-                            frame_height_px,
-                            widget_render::ui_design_px(tile.border_radius_px),
-                            0.0,
-                            tile_bg,
-                            Color::rgba(0.0, 0.0, 0.0, 0.0),
-                            vp_w,
-                            vp_h,
-                        ),
-                    ) {
-                        draw_widget_instances(
-                            &enc,
-                            &self.device,
-                            &mut self.upload_arena,
-                            &mut self.stats,
-                            tile_chrome_pipeline,
-                            std::slice::from_ref(&instance),
-                        );
-                    } else {
-                        let mut tile_bg_verts = Vec::new();
-                        push_rounded_rect_fill_px(
-                            &mut tile_bg_verts,
-                            frame_left_px,
-                            frame_top_px,
-                            frame_width_px,
-                            frame_height_px,
-                            widget_render::ui_design_px(tile.border_radius_px),
-                            tile_bg,
-                            vp_w,
-                            vp_h,
-                        );
-                        draw_vertices(
-                            &enc,
-                            &self.device,
-                            &mut self.upload_arena,
-                            &mut self.stats,
-                            &pipeline,
-                            &atlas_texture,
-                            &tile_bg_verts,
-                        );
-                    }
-                }
-
-                enc.setScissorRect(mtl_scissor(content_scissor));
-
-                // ── Text content (shifted by horizontal scroll) ──────────────
-                let hscroll = tile.frame.widget_scroll_left;
-                let offset = TextOffset {
-                    origin_col: content_col,
-                    origin_row: content_row,
-                    scroll_left: hscroll,
-                };
-                let text_atlas_texture = self
-                    .text_atlas
-                    .as_ref()
-                    .map(|atlas| atlas.texture.clone())
-                    .unwrap_or_else(|| atlas_texture.clone());
-                let text_verts = {
-                    if let Some(text_atlas) = self.text_atlas.as_mut() {
-                        build_text_quads_offset(
-                            &tile.frame,
-                            text_atlas,
-                            cell_w,
-                            cell_h,
-                            vp_w,
-                            vp_h,
-                            offset,
-                            tile_bg,
-                            false,
-                        )
-                    } else {
-                        let atlas = self.atlas.as_mut().ok_or(BackendError::MetalError)?;
-                        build_text_quads_offset(
-                            &tile.frame,
-                            atlas,
-                            cell_w,
-                            cell_h,
-                            vp_w,
-                            vp_h,
-                            offset,
-                            tile_bg,
-                            false,
-                        )
-                    }
-                };
-                draw_vertices(
-                    &enc,
-                    &self.device,
-                    &mut self.upload_arena,
-                    &mut self.stats,
-                    &pipeline,
-                    &text_atlas_texture,
-                    &text_verts,
-                );
-
-                // ── Widget primitives (clipped to content area, above status) ─
-                // Collect with LOCAL coords (no offset) so scroll/clip logic works,
-                // then offset the resulting primitives to screen position.
+            // ── Widget scenes ────────────────────────────────────────────────
+            // Prepared for every tile before the pass begins: which retained
+            // runs changed decides how much of the frame is redrawn.
+            let mut tile_overlays: Vec<Vec<widget_render::GpuPrimitive>> =
+                tiled.tiles.iter().map(|_| Vec::new()).collect();
+            let mut changed_runs: Vec<ChangedRun> = Vec::new();
+            let mut runs_reshaped = false;
+            for (tile_index, tile) in tiled.tiles.iter().enumerate() {
+                let TileFrameGeometry {
+                    content_left_px, content_top_px, content_right_px, content_bottom_px,
+                    content_col, content_row, content_scissor, ..
+                } = tile_frame_geometry(tile, cell_w, cell_h);
                 if let Some(ref layout) = tile.frame.widget_layout {
                     let time_seconds = render_time_seconds;
                     let inner_rows_exact = ((content_bottom_px - content_top_px) / cell_h).max(0.0);
@@ -6727,23 +7228,248 @@ fragment float4 live_spectrogram_frag(
                     scene_counts[4] += scene.bounds_refreshed_nodes;
                     paint_reasons.accumulate(scene.paint_reasons);
                     let mut retained = self.retained_tile_primitives.remove(&tile.tile_id).unwrap_or_default();
-                    retained.update(
+                    runs_reshaped |= !retained.update(
                         tile.tile_id,
                         scene.runs,
                         [widget_col_off, widget_row_off],
                         layout.rect.width,
                         fill_extra_cols,
+                        &mut changed_runs,
                     );
-                    let overlay_prims = scene.overlay;
+                    tile_overlays[tile_index] = scene.overlay;
                     self.stats.note_widget_primitives(retained.total_primitives);
                     widget_scene_build_time += scene_started.map_or(Duration::ZERO, |started| started.elapsed());
+                    self.retained_tile_primitives.insert(tile.tile_id, retained);
+                }
+            }
+
+            // ── Damage ───────────────────────────────────────────────────────
+            let damage_globals = self.damage_globals(tiled, [cell_w, cell_h, vp_w, vp_h]);
+            let (damage_rects, sustained_full, damage_reason) = self.plan_damage(tiled, force_full, runs_reshaped,
+                &changed_runs, damage_globals, cell_w, cell_h, vp_w, vp_h, render_time_seconds);
+            self.damage.globals = damage_globals;
+            drop(changed_runs);
+            // Frame after frame of full redraws (a scroll, a transition): draw
+            // straight into the drawable and leave the backing texture stale,
+            // sparing the copy. The first frame that could be partial again
+            // refills the backing.
+            self.damage.full_streak = if sustained_full && !force_full { self.damage.full_streak + 1 } else { 0 };
+            let mut direct = false;
+            let mut texture = texture;
+            if damage_enabled && self.damage.full_streak >= 2 {
+                if let Some(target) = target {
+                    texture = target.texture.clone();
+                    direct = true;
+                } else if let Some(acquired) = self.layer.nextDrawable() {
+                    let acquired_texture = acquired.texture();
+                    if acquired_texture.width() == frame_w && acquired_texture.height() == frame_h {
+                        texture = acquired_texture;
+                        direct = true;
+                    }
+                    drawable = Some(acquired);
+                }
+            }
+            let mut damage_clip = damage_rects.as_ref()
+                .and_then(|rects| damage_clip(rects, frame_w, frame_h));
+            // Every corner damaged: nowhere to park an empty scissor.
+            let damage_rects = if damage_clip.is_some() { damage_rects } else { None };
+            // No run changed. The frame is still encoded, for its signature,
+            // but into a one-pixel target: if the signature holds too, the
+            // window already shows this frame.
+            let unchanged = damage_rects.as_ref().is_some_and(Vec::is_empty);
+            let pass_texture = if unchanged { self.damage_scratch()? } else { texture.clone() };
+            let (pass_w, pass_h) = (pass_texture.width(), pass_texture.height());
+            if unchanged { damage_clip = Some(DamageClip { rects: Vec::new(), dead: [0, 0] }); }
+
+            // ── Render pass setup ────────────────────────────────────────────
+            let desc = MTLRenderPassDescriptor::new();
+            let attach = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+            attach.setTexture(Some(&pass_texture));
+            attach.setLoadAction(if damage_rects.is_some() && !unchanged { MTLLoadAction::Load } else { MTLLoadAction::Clear });
+            self.attach_stencil(&desc, pass_w, pass_h);
+            attach.setClearColor(MTLClearColor {
+                red: theme::BG().r as f64,
+                green: theme::BG().g as f64,
+                blue: theme::BG().b as f64,
+                alpha: 1.0,
+            });
+            attach.setStoreAction(MTLStoreAction::Store);
+
+            let cmdbuf = self
+                .command_queue
+                .commandBuffer()
+                .ok_or(BackendError::MetalError)?;
+            let buffer_frame = self.geometry_pool.begin_frame(cmdbuf.clone());
+
+            // Pre-pass: render any dirty GPU-resident offscreen preview surfaces
+            // inside the same command buffer before the main window pass begins.
+            if !tiled.offscreen_jobs.is_empty() {
+                self.render_offscreen_surface_jobs(
+                    &cmdbuf,
+                    &tiled.offscreen_jobs,
+                    &pipeline,
+                    &atlas_texture,
+                    cell_w,
+                    cell_h,
+                    &mut image_load_budget,
+                    render_time_seconds,
+                );
+            }
+
+            let enc = cmdbuf
+                .renderCommandEncoderWithDescriptor(&desc)
+                .ok_or(BackendError::MetalError)?;
+            self.bind_sdf_arrays(&enc);
+            set_render_translation(&enc, [0.0, 0.0]);
+            self.upload_arena.begin_frame(&mut self.stats);
+            self.prop_text_layout_cache.begin_frame();
+            self.begin_compiled_widget_run_frame();
+
+            frame_signature_begin();
+            let mut partial = false;
+            let _damage_clip_guard = DamageClipGuard;
+            if let Some(rects) = &damage_rects {
+                frame_signature_record(false);
+                partial = self.encode_damage_mask(&enc, rects, &pipeline, &atlas_texture, vp_w, vp_h);
+                frame_signature_record(true);
+                if partial { DAMAGE_CLIP.with(|clip| *clip.borrow_mut() = damage_clip.take()); }
+            }
+
+            if target.is_none() {
+                self.titlebar_drag = TitlebarDragTarget::from_frame(tiled);
+            }
+
+            // ── Per-tile rendering with scissor rect ─────────────────────────
+            for (tile_index, tile) in tiled.tiles.iter().enumerate() {
+                // The tile's chrome (background, corners, border) frames its body:
+                // a tab strip floats above the tile, on the window background.
+                let TileFrameGeometry {
+                    frame_left_px, frame_top_px, frame_width_px, frame_height_px, tile_top_px, tile_height_px, border_inset_px, content_left_px, content_top_px, content_right_px, content_col, content_row, tile_scissor, content_scissor, ..
+                } = tile_frame_geometry(tile, cell_w, cell_h);
+
+                let tile_bg = tile
+                    .background_color_name
+                    .as_deref()
+                    .and_then(theme::named_color)
+                    .or(tile.background_color)
+                    .unwrap_or(theme::BG());
+                set_damage_scissor(&enc, mtl_scissor(tile_scissor));
+                if tile_bg.a > 0.0 {
+                    if let (Some(tile_chrome_pipeline), Some(instance)) = (
+                        tile_chrome_pipeline.as_ref(),
+                        tile_chrome_instance_px(
+                            frame_left_px,
+                            frame_top_px,
+                            frame_width_px,
+                            frame_height_px,
+                            widget_render::ui_design_px(tile.border_radius_px),
+                            0.0,
+                            tile_bg,
+                            Color::rgba(0.0, 0.0, 0.0, 0.0),
+                            vp_w,
+                            vp_h,
+                        ),
+                    ) {
+                        draw_widget_instances(
+                            &enc,
+                            &self.device,
+                            &mut self.upload_arena,
+                            &mut self.stats,
+                            tile_chrome_pipeline,
+                            std::slice::from_ref(&instance),
+                        );
+                    } else {
+                        let mut tile_bg_verts = Vec::new();
+                        push_rounded_rect_fill_px(
+                            &mut tile_bg_verts,
+                            frame_left_px,
+                            frame_top_px,
+                            frame_width_px,
+                            frame_height_px,
+                            widget_render::ui_design_px(tile.border_radius_px),
+                            tile_bg,
+                            vp_w,
+                            vp_h,
+                        );
+                        draw_vertices(
+                            &enc,
+                            &self.device,
+                            &mut self.upload_arena,
+                            &mut self.stats,
+                            &pipeline,
+                            &atlas_texture,
+                            &tile_bg_verts,
+                        );
+                    }
+                }
+
+                set_damage_scissor(&enc, mtl_scissor(content_scissor));
+
+                // ── Text content (shifted by horizontal scroll) ──────────────
+                let hscroll = tile.frame.widget_scroll_left;
+                let offset = TextOffset {
+                    origin_col: content_col,
+                    origin_row: content_row,
+                    scroll_left: hscroll,
+                };
+                let text_atlas_texture = self
+                    .text_atlas
+                    .as_ref()
+                    .map(|atlas| atlas.texture.clone())
+                    .unwrap_or_else(|| atlas_texture.clone());
+                let text_verts = {
+                    if let Some(text_atlas) = self.text_atlas.as_mut() {
+                        build_text_quads_offset(
+                            &tile.frame,
+                            text_atlas,
+                            cell_w,
+                            cell_h,
+                            vp_w,
+                            vp_h,
+                            offset,
+                            tile_bg,
+                            false,
+                        )
+                    } else {
+                        let atlas = self.atlas.as_mut().ok_or(BackendError::MetalError)?;
+                        build_text_quads_offset(
+                            &tile.frame,
+                            atlas,
+                            cell_w,
+                            cell_h,
+                            vp_w,
+                            vp_h,
+                            offset,
+                            tile_bg,
+                            false,
+                        )
+                    }
+                };
+                draw_vertices(
+                    &enc,
+                    &self.device,
+                    &mut self.upload_arena,
+                    &mut self.stats,
+                    &pipeline,
+                    &text_atlas_texture,
+                    &text_verts,
+                );
+
+                // ── Widget primitives (clipped to content area, above status) ─
+                // Collect with LOCAL coords (no offset) so scroll/clip logic works,
+                // then offset the resulting primitives to screen position.
+                if tile.frame.widget_layout.is_some() {
+                    let retained = self.retained_tile_primitives.remove(&tile.tile_id).unwrap_or_default();
+                    let overlay_prims = std::mem::take(&mut tile_overlays[tile_index]);
                     // Split primitives into segments at clip rect boundaries.
                     // Each segment gets its own scissor rect for proper scroll clipping.
                     let segments = retained.split_segment_ranges(content_scissor, cell_w, cell_h);
                     self.stats.note_widget_segments(segments.len());
 
+                    // Retained runs answer for themselves through the run diff.
+                    frame_signature_record(false);
                     for (seg_scissor, seg_range) in &segments {
-                        enc.setScissorRect(mtl_scissor(*seg_scissor));
+                        set_damage_scissor(&enc, mtl_scissor(*seg_scissor));
                         metal_prep_time += self.draw_widget_run_cached_segment(
                             &enc,
                             *seg_scissor,
@@ -6759,8 +7485,9 @@ fragment float4 live_spectrogram_frag(
                             render_time_seconds,
                         );
                     }
+                    frame_signature_record(true);
                     // Restore tile scissor after segments
-                    enc.setScissorRect(mtl_scissor(content_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(content_scissor));
 
                     // ── Overlay collection (dropdown menus, etc.) ───────────
                     // Defer drawing until after global passes such as patch
@@ -6791,7 +7518,7 @@ fragment float4 live_spectrogram_frag(
                 }
 
                 if let Some(overlay) = tile.inspect_overlay {
-                    enc.setScissorRect(mtl_scissor(content_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(content_scissor));
                     let text_scroll = tile.frame.text_scroll_top as f32;
                     let overlay_x = (content_col + overlay.rect.col
                         - tile.frame.widget_layout_scroll_left)
@@ -6864,7 +7591,7 @@ fragment float4 live_spectrogram_frag(
                         .max(content_top_px);
                     let status_bottom_px =
                         (tile_top_px + tile_height_px - border_inset_px).max(status_top_px);
-                    enc.setScissorRect(MTLScissorRect {
+                    set_damage_scissor(&enc, MTLScissorRect {
                         x: status_left_px.floor().max(0.0) as usize,
                         y: status_top_px.floor().max(0.0) as usize,
                         width: (status_right_px.ceil() - status_left_px.floor()).max(0.0) as usize,
@@ -6970,7 +7697,7 @@ fragment float4 live_spectrogram_frag(
                         vp_h,
                     ),
                 ) {
-                    enc.setScissorRect(mtl_scissor(tile_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(tile_scissor));
                     draw_widget_instances(
                         &enc,
                         &self.device,
@@ -6983,7 +7710,7 @@ fragment float4 live_spectrogram_frag(
 
                 // ── Thin pixel borders (drawn AFTER content, on top) ─────────
                 if has_multiple_tiles && tile.show_border {
-                    enc.setScissorRect(mtl_scissor(tile_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(tile_scissor));
                     let border_color = if tile.is_active {
                         theme::BORDER_ACTIVE()
                     } else {
@@ -7064,7 +7791,7 @@ fragment float4 live_spectrogram_frag(
                         .and_then(theme::named_color)
                         .or(host.background_color)
                         .unwrap_or(theme::BG());
-                    enc.setScissorRect(mtl_scissor(tile_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(tile_scissor));
                     if let Some(cap) = crate::ui::gpu_scene::tile_corner_cap_instance_px(
                         host_left_px,
                         host_top_px,
@@ -7125,7 +7852,7 @@ fragment float4 live_spectrogram_frag(
             let mut tab_instances = Vec::new();
             let mut tab_icon_glyphs = Vec::new();
             let mut tab_text_prims = Vec::new();
-            enc.setScissorRect(MTLScissorRect {
+            set_damage_scissor(&enc, MTLScissorRect {
                 x: 0,
                 y: 0,
                 width: vp_w.max(0.0).ceil() as usize,
@@ -7361,7 +8088,7 @@ tab_icon_glyphs.push((widget, glyph));
             // These are collected from visible mod-port widget rects and drawn
             // after tiles so cables can cross channel strips and tile bounds.
             if !mod_patch_ports.is_empty() {
-                enc.setScissorRect(MTLScissorRect {
+                set_damage_scissor(&enc, MTLScissorRect {
                     x: 0,
                     y: 0,
                     width: vp_w as usize,
@@ -7383,7 +8110,7 @@ tab_icon_glyphs.push((widget, glyph));
                     if let Some((highlight_verts, highlight_clip)) = highlight
                         && !highlight_verts.is_empty()
                     {
-                        enc.setScissorRect(mtl_scissor(highlight_clip));
+                        set_damage_scissor(&enc, mtl_scissor(highlight_clip));
                         draw_vertices(
                             &enc,
                             &self.device,
@@ -7426,7 +8153,7 @@ tab_icon_glyphs.push((widget, glyph));
                     cell_h,
                 );
                 for (seg_scissor, seg_range) in &segments {
-                    enc.setScissorRect(mtl_scissor(*seg_scissor));
+                    set_damage_scissor(&enc, mtl_scissor(*seg_scissor));
                     self.draw_dynamic_segment_all(
                         &enc,
                         *seg_scissor,
@@ -7440,7 +8167,7 @@ tab_icon_glyphs.push((widget, glyph));
                         render_time_seconds,
                     );
                 }
-                enc.setScissorRect(mtl_scissor(overlay_scissor));
+                set_damage_scissor(&enc, mtl_scissor(overlay_scissor));
             }
 
             // ── Deferred inspect highlight (modal-hosted hover) ─────────────
@@ -7450,7 +8177,7 @@ tab_icon_glyphs.push((widget, glyph));
             if let Some((overlay_x, overlay_y, overlay_w, overlay_h, fill, border)) =
                 deferred_inspect_overlay
             {
-                enc.setScissorRect(MTLScissorRect {
+                set_damage_scissor(&enc, MTLScissorRect {
                     x: 0,
                     y: 0,
                     width: vp_w as usize,
@@ -7494,7 +8221,7 @@ tab_icon_glyphs.push((widget, glyph));
             if let Some(comp) = &tiled.completion {
                 // Reset scissor to full viewport
                 {
-                    enc.setScissorRect(MTLScissorRect {
+                    set_damage_scissor(&enc, MTLScissorRect {
                         x: 0,
                         y: 0,
                         width: vp_w as usize,
@@ -7811,7 +8538,7 @@ tab_icon_glyphs.push((widget, glyph));
                 let total_cols = (vp_w / cell_w).floor().max(1.0) as usize;
                 let total_rows = (vp_h / cell_h).floor().max(1.0) as usize;
                 if let Some(place) = toast_placement(toast, total_cols, total_rows) {
-                    enc.setScissorRect(MTLScissorRect {
+                    set_damage_scissor(&enc, MTLScissorRect {
                         x: 0,
                         y: 0,
                         width: vp_w as usize,
@@ -7969,7 +8696,72 @@ tab_icon_glyphs.push((widget, glyph));
 
             self.upload_sdf_arrays();
             enc.endEncoding();
+            drop(_damage_clip_guard);
             self.surfaces.evict_if_over_budget();
+            let signature = frame_signature_end();
+            // A partial frame kept everything outside its rectangles, which
+            // holds only if nothing but retained runs changed.
+            let stale = partial && (damage_rects.is_none() || signature != self.damage.signature);
+            // A mask that could not be encoded left the pass half-loaded.
+            let stale = stale || (damage_rects.is_some() && !partial);
+            // Shader arrays are written in place: with no run redrawn, new
+            // array data has no rectangle to land in.
+            let arrays = widget_render::sdf_arrays::generation();
+            let stale = stale || (partial && unchanged && arrays != self.damage.arrays);
+            self.damage.arrays = arrays;
+            self.damage.signature = signature;
+            self.damage.valid = damage_enabled && !stale && !direct;
+            let outcome = if stale { "stale: something outside the widget runs changed" }
+                else if partial && unchanged { "unchanged (not drawn)" }
+                else if partial { "partial" }
+                else if damage_rects.is_some() { "full: every corner damaged" }
+                else { damage_reason };
+            *self.damage.outcomes.entry(outcome).or_default() += 1;
+            if partial && !unchanged {
+                *self.damage.outcomes.entry("partial: rectangles").or_default() += damage_rects.as_ref().map_or(0, Vec::len) as u64;
+                let pixels: f32 = damage_rects.iter().flatten().map(|rect| (rect[2] - rect[0]) * (rect[3] - rect[1])).sum();
+                *self.damage.outcomes.entry("partial: kilopixels").or_default() += (pixels / 1000.0) as u64;
+            }
+            if stale {
+                self.damage.redrawn_frames += 1;
+                self.damage.cooldown = DAMAGE_COOLDOWN_FRAMES;
+                buffer_frame.submit();
+                self.upload_arena.finish_frame(cmdbuf.clone());
+                return Ok(TiledPass::Stale);
+            }
+            if partial {
+                self.damage.partial_frames += 1;
+                self.damage.frames_since_full += 1;
+            } else {
+                self.damage.full_frames += 1;
+                self.damage.frames_since_full = 0;
+                self.damage.cooldown = self.damage.cooldown.saturating_sub(1);
+            }
+            // Nothing changed: the window already shows this frame.
+            let present = !(unchanged && target.is_none());
+            if damage_enabled && present && !direct {
+                if target.is_none() && drawable.is_none() { drawable = self.layer.nextDrawable(); }
+                let shown = match (target, &drawable) {
+                    (Some(target), _) => Some(target.texture.clone()),
+                    (None, Some(drawable)) => Some(drawable.texture()),
+                    (None, None) => None,
+                };
+                let Some(shown) = shown else {
+                    // No drawable: the backing still holds this frame.
+                    buffer_frame.submit();
+                    self.upload_arena.finish_frame(cmdbuf.clone());
+                    return Ok(TiledPass::Done((TiledRenderStatus::NotPresented, TiledCaptureTiming::default(), None)));
+                };
+                let blit = cmdbuf.blitCommandEncoder().ok_or(BackendError::MetalError)?;
+                unsafe {
+                    blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &texture, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                        MTLSize { width: frame_w.min(shown.width()), height: frame_h.min(shown.height()), depth: 1 },
+                        &shown, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+                    );
+                }
+                blit.endEncoding();
+            }
             if let Some(drawable) = &drawable {
                 if let (Some(observer), Some(started)) = (&self.presentation_observer, presentation_started) {
                     observer.observe_metal_drawable(objc2::runtime::ProtocolObject::from_ref(&**drawable), started);
@@ -7977,6 +8769,9 @@ tab_icon_glyphs.push((widget, glyph));
                 cmdbuf.presentDrawable(objc2::runtime::ProtocolObject::from_ref(&**drawable));
             }
             buffer_frame.submit();
+            if target.is_none() && self.damage.pending.len() < 8 {
+                self.damage.pending.push_back(cmdbuf.clone());
+            }
             self.upload_arena.finish_frame(cmdbuf.clone());
             let storage_after = self.geometry_pool.stats();
             let storage_wait = storage_after.backpressure_wait_time - storage_before.backpressure_wait_time;
@@ -8002,10 +8797,12 @@ tab_icon_glyphs.push((widget, glyph));
                 paint_reasons,
                 cache_hits: self.stats.widget_run_cache_hits - hits_before,
                 cache_misses: self.stats.widget_run_cache_misses - misses_before,
+                partial,
+                damage_rects: damage_rects.as_ref().map_or(0, Vec::len),
             };
             self.stats
                 .note_frame(0, 0, 0, widget_scene_build_time, metal_prep_time);
-            Ok((TiledRenderStatus::Presented, timing, Some(cmdbuf)))
+            Ok(TiledPass::Done((TiledRenderStatus::Presented, timing, Some(cmdbuf))))
         }
     }
 
@@ -8086,6 +8883,19 @@ tab_icon_glyphs.push((widget, glyph));
             self.event_loop.as_ref().map(|event_loop| {
                 crate::ui::backend::EventLoopWaker::new(event_loop.create_proxy())
             })
+        }
+
+        /// Turn damage-limited redraw off or back on; `ESEQ_UI_DAMAGE=0`
+        /// keeps it off.
+        pub fn set_partial_redraw(&mut self, enabled: bool) {
+            self.damage.enabled = enabled && std::env::var("ESEQ_UI_DAMAGE").as_deref() != Ok("0");
+            self.damage.valid = false;
+        }
+
+        /// Cumulative frame counts by how each was drawn (partial, unchanged,
+        /// or in full and why), for the live UI benchmark.
+        pub fn redraw_outcomes(&self) -> Vec<(String, u64)> {
+            self.damage.outcomes.iter().map(|(name, count)| (name.to_string(), *count)).collect()
         }
 
         pub fn set_presentation_observer(&mut self, observer: Option<crate::ui::presentation_timing::PresentationObserver>) {
@@ -8713,6 +9523,7 @@ tab_icon_glyphs.push((widget, glyph));
             let attach = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
             attach.setTexture(Some(&texture));
             attach.setLoadAction(MTLLoadAction::Clear);
+            self.attach_stencil(&desc, texture.width(), texture.height());
             attach.setClearColor(MTLClearColor {
                 red: theme::BG().r as f64,
                 green: theme::BG().g as f64,
@@ -8771,11 +9582,11 @@ tab_icon_glyphs.push((widget, glyph));
                 unsafe {
                     enc.setVertexBuffer_offset_atIndex(Some(vbuf), 0, 0);
                     enc.setFragmentTexture_atIndex(Some(&text_atlas_texture), 0);
-                    enc.drawPrimitives_vertexStart_vertexCount(
+                    if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(
                         MTLPrimitiveType::Triangle,
                         0,
                         self.cached_text_vertex_count as _,
-                    );
+                    ); }
                 }
             }
 
@@ -8810,7 +9621,7 @@ tab_icon_glyphs.push((widget, glyph));
                     &cable_pipeline,
                     &cables,
                 );
-                enc.setScissorRect(mtl_scissor(clip));
+                set_damage_scissor(&enc, mtl_scissor(clip));
             }
 
             if let Some(waveform_pipeline) = self.waveform_pipeline.clone() {
@@ -11343,12 +12154,12 @@ tab_icon_glyphs.push((widget, glyph));
         enc.setRenderPipelineState(pipeline);
         unsafe {
             enc.setVertexBuffer_offset_atIndex(Some(&upload.buffer), upload.offset, 0);
-            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+            if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
                 MTLPrimitiveType::Triangle,
                 0,
                 6,
                 instances.len() as _,
-            );
+            ); }
         }
         stats.note_draw_command();
     }
@@ -11373,11 +12184,11 @@ tab_icon_glyphs.push((widget, glyph));
         unsafe {
             enc.setVertexBuffer_offset_atIndex(Some(&upload.buffer), upload.offset, 0);
             enc.setFragmentTexture_atIndex(Some(texture), 0);
-            enc.drawPrimitives_vertexStart_vertexCount(
+            if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount(
                 MTLPrimitiveType::Triangle,
                 0,
                 verts.len() as _,
-            );
+            ); }
         }
         stats.note_draw_command();
     }
@@ -11411,15 +12222,15 @@ tab_icon_glyphs.push((widget, glyph));
                 run_start = run_end;
                 continue;
             };
-            enc.setScissorRect(mtl_scissor(clip));
+            set_damage_scissor(&enc, mtl_scissor(clip));
             unsafe {
                 enc.setVertexBuffer_offset_atIndex(Some(&upload.buffer), upload.offset, 0);
-                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                if !damage_culled() { enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
                     MTLPrimitiveType::Triangle,
                     0,
                     6,
                     run.len() as _,
-                );
+                ); }
             }
             stats.note_draw_command();
             run_start = run_end;
@@ -12933,7 +13744,7 @@ tab_icon_glyphs.push((widget, glyph));
             }
         }
 
-        fn queued_value_update_pixel_errors(discard_pins: bool) -> Vec<f64> {
+        fn queued_value_update_pixel_errors(discard_pins: bool, damage: bool) -> Vec<f64> {
             use objc2_metal::{MTLEvent, MTLSharedEvent};
             struct Unblock(Retained<ProtocolObject<dyn MTLSharedEvent>>);
             impl Drop for Unblock {
@@ -12941,6 +13752,7 @@ tab_icon_glyphs.push((widget, glyph));
             }
             let (width, height) = (1600, 1200);
             let mut backend = unwrap_backend(MetalBackend::new_capture(width, height), "backend");
+            backend.damage.enabled = damage;
             unwrap_backend(backend.initialize_graphics(1.0), "graphics");
             let mut tiled = changing_controls_frame(&backend, width, height);
             let reference = unwrap_backend(backend.create_tiled_capture_target(width, height), "reference");
@@ -12989,16 +13801,26 @@ tab_icon_glyphs.push((widget, glyph));
 
         #[test]
         fn queued_value_updates_keep_each_frames_pixels_after_cache_eviction() {
-            let errors = queued_value_update_pixel_errors(false);
-            assert!(errors.iter().all(|&error| error < 0.1),
-                "queued frames were overwritten before their GPU draws: {errors:?}");
+            // Full redraws, then partial ones: a queued partial frame copies
+            // the shared backing texture out when its own draws complete.
+            for damage in [false, true] {
+                let errors = queued_value_update_pixel_errors(false, damage);
+                assert!(errors.iter().all(|&error| error < 0.1),
+                    "queued frames were overwritten before their GPU draws (damage {damage}): {errors:?}");
+            }
         }
 
         #[test]
         fn queued_pixel_regression_detects_missing_gpu_frame_ownership() {
-            let errors = queued_value_update_pixel_errors(true);
+            let errors = queued_value_update_pixel_errors(true, false);
             assert!(errors[0] > 0.1 && errors[1] > 0.1,
                 "regression must detect premature recycling: {errors:?}");
+            assert!(errors[2] < 0.1, "last frame still has the newest data: {errors:?}");
+            // With damage tracking the first queued frame changes no run, so
+            // it draws nothing a recycled buffer could corrupt; the second
+            // redraws its changed controls from buffers the third overwrote.
+            let errors = queued_value_update_pixel_errors(true, true);
+            assert!(errors[1] > 0.1, "regression must detect premature recycling under damage: {errors:?}");
             assert!(errors[2] < 0.1, "last frame still has the newest data: {errors:?}");
         }
 

@@ -18,8 +18,15 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
     for _ in 0..extra_tracks {
         app.graph_controller().add_blank_sampler_track().expect("add empty sampler");
     }
-    let (width, height) = (2000, 1200);
-    let mut backend = create_offscreen_capture_backend(editor, width, height, 1.0).unwrap();
+    // `ESEQ_UI_REPLAY_SIZE=3024x1898@2` replays at a real window's physical
+    // size and backing scale, which is what GPU time depends on.
+    let (width, height, scale) = std::env::var("ESEQ_UI_REPLAY_SIZE").ok().map(|size| {
+        let (pixels, scale) = size.split_once('@').unwrap_or((&size, "1"));
+        let (width, height) = pixels.split_once('x').expect("ESEQ_UI_REPLAY_SIZE is WIDTHxHEIGHT[@SCALE]");
+        (width.parse::<u32>().expect("replay width"), height.parse::<u32>().expect("replay height"),
+            scale.parse::<f64>().expect("replay scale"))
+    }).unwrap_or((2000, 1200, 1.0));
+    let mut backend = create_offscreen_capture_backend(editor, width, height, scale).unwrap();
     let (cell_w, cell_h) = backend.cell_dimensions();
     let (cols, rows) = ((width as f32 / cell_w) as usize, (height as f32 / cell_h) as usize);
     let target = backend.create_tiled_capture_target(width, height).unwrap_or_else(|_| panic!("create replay target"));
@@ -56,6 +63,9 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
     };
 
     let mut reports = Vec::new();
+    let verify_target = std::env::var_os("ESEQ_UI_REPLAY_VERIFY").map(|_|
+        backend.create_tiled_capture_target(width, height).unwrap_or_else(|_| panic!("create verify target")));
+    let (mut verify_frames, mut verify_partial, mut verify_failures) = (0usize, 0usize, Vec::<String>::new());
     if solo_replay {
         let bus_count = app.buses.len();
         // Exercise the real native -> targeted invalidation -> reactive tick ->
@@ -133,7 +143,11 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
         eprintln!("Solo replay report: {}", out.display());
         return;
     }
-    for phase in ["panels", "live-panels", "scroll", "scratch"] {
+    // `ESEQ_UI_REPLAY_PHASES=panels,scroll` runs a subset, for a project
+    // without the compressor `live-panels` requires.
+    let phases = std::env::var("ESEQ_UI_REPLAY_PHASES").unwrap_or("panels,live-panels,scroll,scratch".into());
+    for phase in phases.split(',') {
+        assert!(matches!(phase, "panels" | "live-panels" | "scroll" | "scratch"), "unknown replay phase {phase}");
         if phase == "scratch" {
             let buffer = editor.buffers.iter().find(|buffer| buffer.name == "*scratch*").expect("scratch").id;
             editor.set_active_buffer(buffer);
@@ -152,7 +166,19 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
         } else { Vec::new() };
         if phase == "live-panels" { assert!(!compressor_keys.is_empty(), "fixture needs a visible compressor"); }
         eprintln!("replay {phase}: {} mounted spectra, {} compressors", spectra.len(), compressor_keys.len());
-        for index in 0..210 {
+        // `ESEQ_UI_REPLAY_FRAMES` lengthens a phase and `ESEQ_UI_REPLAY_PACE_HZ`
+        // paces it like the live loop, so system GPU utilization can be read
+        // beside it; unpaced, frames run back to back.
+        let frames: u32 = std::env::var("ESEQ_UI_REPLAY_FRAMES").ok()
+            .map(|value| value.parse().expect("replay frame count")).unwrap_or(210);
+        let pace = std::env::var("ESEQ_UI_REPLAY_PACE_HZ").ok()
+            .map(|value| Duration::from_secs_f64(1.0 / value.parse::<f64>().expect("replay pace")));
+        let mut next_frame_at = Instant::now();
+        for index in 0..frames {
+            if let Some(pace) = pace {
+                std::thread::sleep(next_frame_at.saturating_duration_since(Instant::now()));
+                next_frame_at += pace;
+            }
             for track in 0..app.tracks.len() {
                 let steps = shared.state.pattern.track_params[track].get_num_steps().max(1);
                 shared.state.transport.track_playheads[track].store((index / 6) % steps as u32, Ordering::Relaxed);
@@ -223,46 +249,86 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
             }
             let mut build_ms = 0.0;
             let mut render = None;
+            let mut verify_tiled = None;
             if redraw {
                 let build_started = Instant::now();
                 let tiled = eseqlisp::frame::build_tiled_render_frame_borderless(editor, cols, rows);
                 build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
                 render = Some(backend.render_tiled_capture(&tiled, &target).unwrap_or_else(|_| panic!("render replay frame")));
                 editor.clear_needs_redraw();
+                if verify_target.is_some() { verify_tiled = Some(tiled); }
+            }
+            // `ESEQ_UI_REPLAY_VERIFY` redraws each frame in full and requires
+            // the damage-limited frame to match it pixel for pixel.
+            if let (Some(reference), Some(timing), Some(tiled)) = (&verify_target, &render, &verify_tiled) {
+                let shown = target.rgba();
+                backend.render_tiled_capture_full(tiled, reference).unwrap_or_else(|_| panic!("render reference frame"));
+                let full = reference.rgba();
+                let differing = shown.chunks_exact(4).zip(full.chunks_exact(4)).filter(|(a, b)| a != b).count();
+                if differing > 0 {
+                    let stem = out.file_stem().unwrap().to_string_lossy().into_owned();
+                    target.save_png(&out.with_file_name(format!("{stem}-{phase}-{index}-damage.png"))).unwrap();
+                    reference.save_png(&out.with_file_name(format!("{stem}-{phase}-{index}-full.png"))).unwrap();
+                    verify_failures.push(format!("{phase} frame {index}: {differing} pixels differ (partial {}, {} rects)",
+                        timing.partial, timing.damage_rects));
+                }
+                verify_frames += 1;
+                verify_partial += timing.partial as usize;
+            }
+            // `ESEQ_UI_REPLAY_HASH` records every frame's pixels, to compare a
+            // run against one made with `ESEQ_UI_DAMAGE=0`.
+            let pixel_hash = (std::env::var_os("ESEQ_UI_REPLAY_HASH").is_some()).then(|| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                target.rgba().hash(&mut hasher);
+                format!("{:016x}", hasher.finish())
+            });
+            if let Some(dir) = std::env::var_os("ESEQ_UI_REPLAY_DUMP_FRAMES") {
+                let _ = std::fs::create_dir_all(&dir);
+                target.save_png(&std::path::Path::new(&dir).join(format!("{phase}-{index:04}.png"))).unwrap();
             }
             if index >= 30 {
-                reports.push(serde_json::json!({"phase": phase, "redraw": redraw,
+                reports.push(serde_json::json!({"phase": phase, "redraw": redraw, "pixel_hash": pixel_hash,
                     "sync_ms": sync_ms, "frame_build_ms": build_ms, "render": render,
                     "cpu_ms": sync_ms + build_ms + render.map_or(0.0, |render| render.cpu_ms)}));
             }
         }
         target.save_png(&out.with_file_name(format!("{}-{phase}.png", out.file_stem().unwrap().to_string_lossy()))).unwrap();
     }
-    // Restore the real panel layout and verify the meters sample before
-    // their ordinary wall-clock interval elapses: the first tick's sync
-    // observes the reopened views' meter fields, the second polls on that
-    // rising edge (`poll_observed_meters`, eseq-0l17.79).
-    editor.runtime_mut().eval_str("(eseq.seq-layout/apply-fx-layout)").unwrap();
-    editor.refresh_runtime_side_effects();
-    editor.update_tile_rects(cols as u16, rows as u16);
-    editor.sync_reactive_bindings_for_visible_layouts();
-    meters.cached_peak_l_level = -1.0;
-    meters.cached_track_peak_levels.clear();
-    meters.last_meter_poll_at = Instant::now();
-    for _ in 0..2 {
-        sync_reactive_tick(app, editor, &mut LoopCtx {
-            sessions: &mut sessions, meters: &mut meters, frame: &mut frame,
-            gesture: &mut gesture, track_names: &mut track_names, shared,
-        }, &mut stats);
+    // The reopen check needs the scratch phase to have hidden the panels.
+    if phases.split(',').any(|phase| phase == "scratch") {
+        // Restore the real panel layout and verify the meters sample before
+        // their ordinary wall-clock interval elapses: the first tick's sync
+        // observes the reopened views' meter fields, the second polls on that
+        // rising edge (`poll_observed_meters`, eseq-0l17.79).
+        editor.runtime_mut().eval_str("(eseq.seq-layout/apply-fx-layout)").unwrap();
+        editor.refresh_runtime_side_effects();
+        editor.update_tile_rects(cols as u16, rows as u16);
+        editor.sync_reactive_bindings_for_visible_layouts();
+        meters.cached_peak_l_level = -1.0;
+        meters.cached_track_peak_levels.clear();
+        meters.last_meter_poll_at = Instant::now();
+        for _ in 0..2 {
+            sync_reactive_tick(app, editor, &mut LoopCtx {
+                sessions: &mut sessions, meters: &mut meters, frame: &mut frame,
+                gesture: &mut gesture, track_names: &mut track_names, shared,
+            }, &mut stats);
+        }
+        assert!(
+            meters.cached_peak_l_level >= 0.0,
+            "reopened master meter samples on the tick after the sync that observes it"
+        );
+        assert_eq!(meters.cached_track_peak_levels.len(), app.tracks.len());
+        let tiled = eseqlisp::frame::build_tiled_render_frame_borderless(editor, cols, rows);
+        backend.render_tiled_capture(&tiled, &target).unwrap_or_else(|_| panic!("render reopened panels"));
+        target.save_png(&out.with_file_name(format!("{}-reopened.png", out.file_stem().unwrap().to_string_lossy()))).unwrap();
     }
-    assert!(
-        meters.cached_peak_l_level >= 0.0,
-        "reopened master meter samples on the tick after the sync that observes it"
-    );
-    assert_eq!(meters.cached_track_peak_levels.len(), app.tracks.len());
-    let tiled = eseqlisp::frame::build_tiled_render_frame_borderless(editor, cols, rows);
-    backend.render_tiled_capture(&tiled, &target).unwrap_or_else(|_| panic!("render reopened panels"));
-    target.save_png(&out.with_file_name(format!("{}-reopened.png", out.file_stem().unwrap().to_string_lossy()))).unwrap();
+    if verify_target.is_some() {
+        eprintln!("damage verify: {verify_frames} frames compared, {verify_partial} partial, {} mismatched",
+            verify_failures.len());
+        for failure in verify_failures.iter().take(20) { eprintln!("  {failure}"); }
+        assert!(verify_failures.is_empty(), "damage-limited frames must match full redraws");
+    }
     let report = serde_json::json!({
         "scope": "saved-project UI replay with synthetic playheads/process histories/compressor rings; no scheduler, OS input or display scanout",
         "project": std::env::var("ESEQ_UI_REPLAY_PROJECT").unwrap(), "tracks": app.tracks.len(),
