@@ -1224,6 +1224,14 @@ pub struct App {
     /// Armed state for arrangement capture at the next Play (spec 7.4/7.5;
     /// `seq-song-capture-arm`).
     pub song_capture_armed: bool,
+    /// Tracks the performer keeps on the arrangement: Play's own scene
+    /// launch (a silent start) skips them. Until a launch on the track, an
+    /// overdub into it or a project switch; never serialized.
+    pub(crate) arrangement_held: std::collections::HashSet<crate::sequencer::TrackId>,
+    /// The tracks armed for takes at the last `sync_take_arm_holds`, and
+    /// those of them whose hold arming set (disarming ends it).
+    pub(crate) take_armed: std::collections::HashSet<crate::sequencer::TrackId>,
+    pub(crate) take_arm_holds: std::collections::HashSet<crate::sequencer::TrackId>,
     /// The preflighted song currently handed to the scheduler while
     /// `SongPlayback` is active; used to mirror row transitions control-side.
     pub active_runtime_song: Option<std::sync::Arc<crate::sequencer::RuntimeSong>>,
@@ -2312,10 +2320,7 @@ impl App {
                 if *track >= num_tracks {
                     return Err(PatternLaunchError::TrackOutOfRange { track: *track });
                 }
-                // Same override launch the immediate `launch-track-pattern`
-                // path performs (epoch bump included) — never mirror-applied,
-                // because this target is never scheduler-applied.
-                if !self.state.launch_track_pattern(
+                if !self.state.launch_track_pattern_with_epoch(
                     *track,
                     crate::sequencer::PatternId(*pattern),
                     num_tracks,
@@ -2323,6 +2328,7 @@ impl App {
                     &self.graph.track_sample_rates,
                     &self.tracks,
                     &self.graph.track_instrument_types,
+                    !mirror,
                 ) {
                     return Err(PatternLaunchError::MissingSceneCell {
                         scene: self.state.current_scene_index(),
@@ -2436,6 +2442,20 @@ impl App {
                 }
             }
         }
+        // A launch claims its tracks, so it ends their arrangement hold.
+        match target {
+            PatternLaunchTarget::Scene { .. } => {
+                self.arrangement_held.clear();
+                self.take_arm_holds.clear();
+            }
+            PatternLaunchTarget::SceneTracks { tracks, .. } => {
+                for &track in tracks {
+                    self.clear_arrangement_hold(track);
+                }
+            }
+            PatternLaunchTarget::TrackPattern { track, .. }
+            | PatternLaunchTarget::TrackStop { track } => self.clear_arrangement_hold(*track),
+        }
         // Explicit scene/pattern launch clears any timeline clip selection on
         // the launched tracks so the devices panel immediately reflects the
         // launched scene/pattern's sound (track-sound spec §2.10).
@@ -2540,6 +2560,14 @@ impl App {
         }
         // Preflight before the preamble, so a launch that falls back to
         // `apply_manual_pattern_launch` runs it once.
+        // A clip launch replaces only its own track's pending one; the
+        // others, and the scene macros, are not its to end.
+        let clip_owner = match target {
+            PatternLaunchTarget::TrackPattern { track, .. } => {
+                Some(crate::quantized_launch::QuantizedLaunchOwner::TrackClip(*track as u32))
+            }
+            _ => None,
+        };
         let snapshot = if song {
             None
         } else {
@@ -2550,8 +2578,12 @@ impl App {
         };
         let state = Arc::clone(&self.state);
         state.coalesce_publishes(|| {
-            let touched = self.reset_scene_launch_state();
-            self.send_macro_targets(touched);
+            if let Some(owner) = clip_owner {
+                let _ = self.state.quantized_launches().cancel_owner(owner);
+            } else {
+                let touched = self.reset_scene_launch_state();
+                self.send_macro_targets(touched);
+            }
             let Some(snapshot) = snapshot else {
                 self.apply_pattern_launch_inner(target, None, true)?;
                 // The scheduler re-adopts the lanes this switched (it reads
@@ -2576,7 +2608,7 @@ impl App {
                 .state
                 .schedule_live_pattern_launch(
                     target.clone(),
-                    crate::quantized_launch::QuantizedLaunchOwner::Transport,
+                    clip_owner.unwrap_or(crate::quantized_launch::QuantizedLaunchOwner::Transport),
                     snapshot,
                 )
                 .is_err()
@@ -3348,6 +3380,9 @@ impl App {
             song_transport_mode: song_transport::SongTransportMode::Stopped,
             recording_kind: None,
             song_capture_armed: false,
+            arrangement_held: std::collections::HashSet::new(),
+            take_armed: std::collections::HashSet::new(),
+            take_arm_holds: std::collections::HashSet::new(),
             active_runtime_song: None,
             active_song_start_beat: None,
             song_mirrored_row: None,

@@ -674,6 +674,8 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         let mut song_row_snapshot: Option<Arc<SequencerSnapshot>> = None;
         // What a session launch switched at this chunk's start.
         let mut session_installed = crate::quantized_launch::SessionLaunchInstall::None;
+        // The performer's scene, while a scene latch holds it over the song.
+        let mut latched_scene = None;
         if song_playback.is_none() {
             // A song that just stopped must not leave stale per-lane phase
             // anchors behind: session playback free-runs (anchor 0/0).
@@ -743,10 +745,25 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         }
         if let Some(song) = song_playback.as_mut() {
             let prev_row = song.current_row();
+            // A launch waiting for this beat takes its lanes from the song
+            // at the exact sample, as in session playback: applied after the
+            // boundary instead, it would lose the pattern's first step.
+            let (frames, install) = session_launches.next_session_chunk(
+                clock.total_beats,
+                samples_per_quarter,
+                max_chunk_frames,
+            );
+            let claim = session_launches.installed_claim();
+            // The session as the performer has it: the live snapshot plus
+            // the launches the control thread has yet to mirror.
+            let launched_snapshot = session_launches.session_snapshot(base_snapshot);
+            let live_snapshot: &SequencerSnapshot =
+                launched_snapshot.as_deref().unwrap_or(base_snapshot);
+            let scene_latch = state.song_scene_latch() || claim.scene;
             match song.next_chunk(
                 scheduled_until_sample,
                 clock.total_beats,
-                max_chunk_frames,
+                frames,
                 state.song_playback(),
             ) {
                 crate::sequencer::SongChunkPlan::Ended => break,
@@ -763,8 +780,8 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     // empty arrangement) handed scene-level authority to the
                     // session. Re-checked every chunk, so a latch taken or
                     // released mid-song moves the graph with it.
-                    let target = if state.song_scene_latch() {
-                        &base_snapshot.graph_overrides
+                    let target = if scene_latch {
+                        &live_snapshot.graph_overrides
                     } else {
                         &song_row_snapshot
                             .as_deref()
@@ -809,6 +826,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         // begins exactly at the end-beat sample, so the edge
                         // trigger fires exactly once.
                         let wrap_beats = clock.total_beats;
+                        session_launches.rebase_after_wrap(wrap_beats);
                         clock.reset();
                         midi_fx_quantizer_state.reset();
                         neural_runtime.reset_state(0.0);
@@ -836,7 +854,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     // zero (`-clock_beat_offset`) so they follow `song_beat`
                     // seamlessly across loop wraps. Installed after any wrap
                     // reset so the anchors survive it.
-                    let latch = state.song_manual_latch_mask();
+                    let latch = state.song_manual_latch_mask() | state.latchable_lanes(claim.tracks);
                     let (anchor_beat, lane_offsets) = song.row_clock_anchor(row);
                     let song_zero_anchor = song.song_zero_clock_anchor();
                     clock.set_song_row_anchors_with_latch(
@@ -864,19 +882,19 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         .as_deref()
                         .map(|snapshot| snapshot.tracks.len())
                         .expect("row snapshot set above");
-                    let live_track_count = base_snapshot.tracks.len().min(MAX_TRACKS);
+                    let live_track_count = live_snapshot.tracks.len().min(MAX_TRACKS);
                     if latch != 0 || live_track_count > row_track_count {
                         let mut merged =
                             (*song_row_snapshot.take().expect("row snapshot set above")).clone();
                         let track_count = merged
                             .tracks
                             .len()
-                            .min(base_snapshot.tracks.len())
+                            .min(live_snapshot.tracks.len())
                             .min(64);
                         for track in 0..track_count {
                             if latch >> track & 1 == 1 {
                                 merged.tracks[track] =
-                                    Arc::clone(&base_snapshot.tracks[track]);
+                                    Arc::clone(&live_snapshot.tracks[track]);
                                 if !wrapped {
                                     pending_accum_reset[track] = false;
                                 }
@@ -891,7 +909,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         // schedule them from the live session lanes,
                         // anchored to song beat 0 like any latched lane.
                         for track in merged.tracks.len()..live_track_count {
-                            merged.tracks.push(Arc::clone(&base_snapshot.tracks[track]));
+                            merged.tracks.push(Arc::clone(&live_snapshot.tracks[track]));
                             clock.set_track_anchor(track, song_zero_anchor);
                             if !wrapped {
                                 pending_accum_reset[track] = false;
@@ -926,6 +944,26 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         }
                     }
                     *latched_sources = LatchedSources { mask: latch, generations };
+                    // A launch restarts its tracks' accumulators, as in
+                    // session playback; the lanes are re-adopted below.
+                    match &install {
+                        crate::quantized_launch::SessionLaunchInstall::None => {}
+                        crate::quantized_launch::SessionLaunchInstall::AllTracks => {
+                            *pending_accum_reset = [true; MAX_TRACKS];
+                            for graph in graph_runtimes.iter_mut() {
+                                graph.clear_deltas();
+                            }
+                        }
+                        crate::quantized_launch::SessionLaunchInstall::Tracks(tracks) => {
+                            for &track in tracks.iter().filter(|track| **track < MAX_TRACKS) {
+                                pending_accum_reset[track] = true;
+                            }
+                        }
+                    }
+                    session_installed = install;
+                    if scene_latch {
+                        latched_scene = Some(live_snapshot.transport.current_pattern);
+                    }
                 }
             }
         }
@@ -936,12 +974,11 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         // scene, not the governing row's. Without this, a performer's
         // launched scene keeps playing the row's slot values (and live slot
         // writes look inert) until the transport stops.
-        if state.song_scene_latch() {
+        if let Some(scene) = latched_scene {
             if let Some(row) = song_row_snapshot.as_deref() {
-                if row.transport.current_pattern != base_snapshot.transport.current_pattern {
+                if row.transport.current_pattern != scene {
                     let mut adjusted = row.clone();
-                    adjusted.transport.current_pattern =
-                        base_snapshot.transport.current_pattern;
+                    adjusted.transport.current_pattern = scene;
                     song_row_snapshot = Some(Arc::new(adjusted));
                 }
             }
@@ -966,7 +1003,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     prebuilt,
                     base_snapshot,
                     song_beat,
-                    state.song_scene_latch(),
+                    state.song_scene_latch() || latched_scene.is_some(),
                 )
             });
         let snapshot: &SequencerSnapshot = prebuilt_snapshot.as_deref().unwrap_or(base_snapshot);

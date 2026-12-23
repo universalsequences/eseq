@@ -175,6 +175,6 @@ The length of the scope's window is `scope-window` under `alez.analyzer.kind` in
 
 ## Layout and hardware
 
-The mixer's size can be changed in **File > Customize…**. The `mixer-show-clip-grid` setting hides the pattern cells for a compact mixer, `mixer-clip-area-height` makes the cell area taller, and `track-strip-width` and `bus-strip-width` set the strip widths. See [Keys and customization](customization).
+The mixer opens just tall enough for three rows of pattern cells. Drag the line above it to make it taller, which also brings in the send knobs, or shorter. Its other sizes can be changed in **File > Customize…**. The `mixer-show-clip-grid` setting hides the pattern cells for a compact mixer, `mixer-clip-area-height` makes the cell area taller, and `track-strip-width` and `bus-strip-width` set the strip widths. See [Keys and customization](customization).
 
 eseq includes a factory mapping for the Akai MIDImix, whose faders, knobs and buttons follow the mixer's strip order. It is described in [Recording](recording).

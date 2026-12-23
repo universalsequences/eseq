@@ -218,9 +218,60 @@ pub(crate) struct PendingQuantizedLaunches {
     /// Cached snapshot override keyed by (install revision, base snapshot
     /// address) so per-chunk merges don't reallocate every block.
     merged_cache: Option<(u64, usize, Arc<SequencerSnapshot>)>,
+    /// The timeline beat of clock beat zero: launches wait for the timeline's
+    /// own bar lines, wherever Play started (0 without a song).
+    grid_origin_beats: f64,
+    /// Launches acknowledged while a song plays, released at the next pass.
+    /// The pass that drains an ack may hold a base snapshot loaded before the
+    /// mirror published; the next one's was loaded after.
+    mirrored: Vec<QuantizedLaunchToken>,
+}
+
+/// The lanes an audible, not yet mirrored launch claims from the song.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InstalledClaim {
+    pub(crate) tracks: u64,
+    /// A whole scene was launched: its scene-level authority goes too.
+    pub(crate) scene: bool,
 }
 
 impl PendingQuantizedLaunches {
+    pub(crate) fn set_grid_origin(&mut self, beats: f64) {
+        self.grid_origin_beats = beats;
+    }
+
+    fn deadline(&self, from_beats: f64, playing: bool, quantize: LaunchQuantize) -> f64 {
+        launch_deadline(from_beats + self.grid_origin_beats, playing, quantize) - self.grid_origin_beats
+    }
+
+    /// What the installed launches claim until the control thread's own
+    /// latch takes over (song playback).
+    pub(crate) fn installed_claim(&self) -> InstalledClaim {
+        let mut claim = InstalledClaim::default();
+        for installed in &self.installed {
+            match &installed.tracks {
+                None => claim = InstalledClaim { tracks: u64::MAX, scene: true },
+                Some(tracks) => {
+                    for &track in tracks.iter().filter(|track| **track < 64) {
+                        claim.tracks |= 1 << track;
+                    }
+                }
+            }
+        }
+        claim
+    }
+
+    /// The song wrapped at clock beat `wrap_beats` and the clock restarted
+    /// at zero: launches still waiting keep their distance.
+    pub(crate) fn rebase_after_wrap(&mut self, wrap_beats: f64) {
+        for launch in &mut self.boundary {
+            launch.deadline_beats = (launch.deadline_beats - wrap_beats).max(0.0);
+        }
+        for pending in self.pending.values_mut() {
+            pending.deadline_beats = (pending.deadline_beats - wrap_beats).max(0.0);
+        }
+    }
+
     pub(crate) fn process(
         &mut self,
         request_rx: &Receiver<QuantizedLaunchMessage>,
@@ -234,6 +285,9 @@ impl PendingQuantizedLaunches {
         // only guaranteed stable within one worker iteration — a republished
         // snapshot could reuse a freed allocation across iterations.
         self.merged_cache = None;
+        for token in std::mem::take(&mut self.mirrored) {
+            self.drop_installed_token(token);
+        }
         loop {
             match request_rx.try_recv() {
                 Ok(message) => self.handle_message(
@@ -247,11 +301,9 @@ impl PendingQuantizedLaunches {
             }
         }
 
-        // Boundary launches only exist while session playback runs: on stop
-        // (or a song taking launch authority) they degrade to the legacy
-        // control-side path, which emits immediately while stopped and is
-        // dropped by the control drain during song playback.
-        if !playing || song_active {
+        // Boundary launches only exist while the transport runs: on stop they
+        // degrade to the control-side path, which emits immediately.
+        if !playing {
             for launch in self.boundary.drain(..) {
                 self.pending.insert(
                     launch.request.token,
@@ -318,7 +370,7 @@ impl PendingQuantizedLaunches {
                     self.boundary
                         .retain(|launch| launch.request.token != replaced);
                 }
-                if playing && !song_active && request.snapshot.is_some() {
+                if playing && request.snapshot.is_some() {
                     // Scheduler-applied boundary launch: the deadline is the
                     // next grid boundary after the SCHEDULING frontier, so
                     // the boundary is guaranteed not to be scheduled yet and
@@ -331,7 +383,7 @@ impl PendingQuantizedLaunches {
                     // old scene and everything after it is the new one, so
                     // nothing is taken back, doubled or played late.
                     let deadline_beats =
-                        launch_deadline(frontier_beats, playing, request.quantize);
+                        self.deadline(frontier_beats, playing, request.quantize);
                     if crate::scheduled_event::launch_trace_enabled() {
                         eprintln!(
                             "[launch] sched-receive token={} target={:?} quantize={:?} rendered_beats={rendered_beats:.4} frontier_beats={frontier_beats:.4} deadline_beats={deadline_beats:.4}",
@@ -344,7 +396,7 @@ impl PendingQuantizedLaunches {
                     });
                 } else {
                     let deadline_beats =
-                        launch_deadline(rendered_beats, playing, request.quantize);
+                        self.deadline(rendered_beats, playing, request.quantize);
                     self.pending.insert(
                         request.token,
                         PendingLaunch {
@@ -382,7 +434,11 @@ impl PendingQuantizedLaunches {
                 if crate::scheduled_event::launch_trace_enabled() {
                     eprintln!("[launch] sched-mirror-ack token={token} rendered_beats={rendered_beats:.4}");
                 }
-                self.drop_installed_token(token);
+                if song_active {
+                    self.mirrored.push(token);
+                } else {
+                    self.drop_installed_token(token);
+                }
             }
         }
     }
@@ -433,7 +489,7 @@ impl PendingQuantizedLaunches {
         self.merged_cache = None;
     }
 
-    /// Plan the next session-mode scheduling chunk: clamp it to the earliest
+    /// Plan the next scheduling chunk (session or song): clamp it to the earliest
     /// pending boundary launch, and when the frontier stands on a boundary,
     /// install that launch so the chunk starting at this exact sample
     /// schedules from the launched snapshot (song-row chunk split semantics,
@@ -489,8 +545,6 @@ impl PendingQuantizedLaunches {
                 PatternLaunchTarget::SceneTracks { tracks, .. } => {
                     (Some(tracks.clone()), None)
                 }
-                // Never carries a snapshot (no preflight), so it never
-                // becomes a boundary launch; handled for completeness.
                 PatternLaunchTarget::TrackPattern { track, .. } => {
                     (Some(vec![*track]), None)
                 }
@@ -895,6 +949,33 @@ mod tests {
             owner: QuantizedLaunchOwner::SceneMacro(owner),
             snapshot: None,
         })
+    }
+
+    /// Over the arrangement: a launch waits for the timeline's bar lines
+    /// (Play started at beat 2 here), and one still waiting when the loop
+    /// wraps lands as far past the wrap as it was from it.
+    #[test]
+    fn a_waiting_launch_follows_the_timeline_grid_across_a_loop_wrap() {
+        let mut pending = PendingQuantizedLaunches::default();
+        pending.set_grid_origin(2.0);
+        let snapshot = Arc::new(crate::sequencer::SequencerState::new(1, vec![Vec::new()])
+            .latest_scheduler_snapshot().as_ref().clone());
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (due_tx, _due_rx) = mpsc::sync_channel(4);
+        let mut message = request(1, LaunchQuantize::Bar, 1);
+        if let QuantizedLaunchMessage::Schedule(request) = &mut message {
+            request.snapshot = Some(snapshot);
+        }
+        tx.try_send(message).unwrap();
+        pending.process(&rx, &due_tx, 0.5, 0.5, true, true);
+        assert_eq!(pending.boundary[0].deadline_beats, 2.0, "timeline beat 4");
+        pending.rebase_after_wrap(1.5);
+        assert_eq!(pending.boundary[0].deadline_beats, 0.5);
+        let (frames, install) = pending.next_session_chunk(0.0, 1_000.0, 4_096);
+        assert_eq!(frames, 500);
+        assert!(matches!(install, SessionLaunchInstall::None));
+        let (_, install) = pending.next_session_chunk(0.5, 1_000.0, 4_096);
+        assert!(!matches!(install, SessionLaunchInstall::None), "it lands on its beat");
     }
 
     #[test]

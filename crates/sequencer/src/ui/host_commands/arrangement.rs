@@ -202,6 +202,14 @@ fn set_song(
                 .then(|| app.back_to_song_track(track))
                 .transpose()?
         }
+        "held" => {
+            let track = command_track(app, map)?;
+            let on = value.flag()?;
+            let overridden = song_lane_latched(app.state.arrangement_override_mask(), track);
+            (app.arrangement_hold(track) != on || on && overridden)
+                .then(|| app.set_arrangement_hold(track, on))
+                .transpose()?
+        }
         "bound-clip" => {
             let clip = SetValue::of(map, "clip-id", "bound-clip").id_or_nil("a clip or nil")?;
             match clip.map(ClipId) {

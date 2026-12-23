@@ -4,18 +4,13 @@
 //! happens on the arrangement (`app/arr_edit.rs`,
 //! docs/arrangement-lane-model-spec.md 8) and rows are only the compiled
 //! playback representation. What remains is what the arrangement path and the
-//! transport still share — the edit lock, the declarative row description
+//! transport still share — the declarative row description
 //! `def-song` parses into, the `steps()` mappings offsets are stamped with,
 //! and the undo-replay hook for the committed song.
 
 use crate::sequencer::{PatternId, ProjectSongTrackOverride};
 
-use super::{song_transport::SongTransportMode, App};
-
-/// Error returned by every primitive while arrangement capture owns the
-/// pending splice it will commit at Stop.
-pub const SONG_EDITS_LOCKED_ERROR: &str =
-    "song editing is unavailable during arrangement capture";
+use super::App;
 
 /// Caller-facing row description for the declarative arrangement replacement
 /// (`def-song` → `App::arr_replace_rows`, which lowers rows to lanes).
@@ -27,22 +22,6 @@ pub struct SongRowSpec {
 }
 
 impl App {
-    /// Whether the song editing primitives must be rejected right now.
-    ///
-    /// Playback can safely rebuild the scheduler's immutable runtime song.
-    /// Capture remains locked because it owns a growing `[P, Q)` splice and
-    /// must commit that splice atomically at Stop.
-    pub fn song_edits_locked(&self) -> bool {
-        self.song_transport_mode == SongTransportMode::ArrangementCapture
-    }
-
-    pub(super) fn require_song_edit_unlocked(&self) -> Result<(), String> {
-        if self.song_edits_locked() {
-            return Err(SONG_EDITS_LOCKED_ERROR.to_string());
-        }
-        Ok(())
-    }
-
     /// The real beat↔step geometry of `pattern_id` in `track`'s pool — the
     /// `steps()` mapping used for offset stamping (takes spec 7.1/7.2/7.4).
     /// Per-step timebase and sync plocks participate: stamping must invert

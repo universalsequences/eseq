@@ -219,7 +219,7 @@ If every lane is silent at the cursor, as in a new project or past the arrangeme
 
 ### The timeline ignores a clip
 
-A manual launch of a scene or a pattern cell, whether the transport is running or stopped, takes the affected tracks away from the timeline until you hand them back. So does overdubbing a track during arrangement playback. The **Back to Arrangement** button in the transport lights while this override is in effect, and it stays lit after the transport stops. Click it to follow the timeline again. See [Arrangement](arrangement).
+A manual launch of a scene or a pattern cell, whether the transport is running or stopped, takes the affected tracks away from the timeline until you hand them back. So does overdubbing a track during arrangement playback. The **Back to Arrangement** button above the arrangement view's track headers lights while this override is in effect, and it stays lit after the transport stops. Click it to follow the timeline again. See [Arrangement](arrangement).
 
 ## Export
 

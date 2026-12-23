@@ -125,6 +125,9 @@ pub(super) struct SongState {
     cell_observed: ObservedList,
     pushed: SongPushed,
     governed: Option<GovernKey>,
+    /// `track.overriding`, `song.overriding` and `song.play-launches` as
+    /// last pushed, under the structure generation.
+    overriding: Option<(u64, OverrideKey, Vec<i64>)>,
     /// What the groups' rack lanes (`arr-clips`) were last synced under.
     rack_lanes_key: Option<RackLanesKey>,
     /// The provisional capture surface (`pending`).
@@ -132,6 +135,9 @@ pub(super) struct SongState {
     /// What the tracks' `audio-regions` were last pushed under:
     /// `App::audio_view_key` and the track instances.
     audio_key: Option<((u64, u32, usize, u64), Vec<Option<InstanceId>>)>,
+    /// The edited region (track, id, source file) and how many onsets its
+    /// track's `edited-region` was last pushed with.
+    edited_region_key: Option<(Option<InstanceId>, u64, String, usize)>,
     /// What the tracks' `audio-input` was last pushed under: the input
     /// view key, the arm flags and the track instances.
     audio_input_key: Option<((u64, usize, usize), Vec<bool>, Vec<Option<InstanceId>>)>,
@@ -197,6 +203,7 @@ impl SongState {
         self.cell_observed.reset();
         self.pushed = SongPushed::default();
         self.governed = None;
+        self.overriding = None;
         self.rack_lanes_key = None;
         self.pushes_key = None;
         self.pending_pushes_key = None;
@@ -224,6 +231,8 @@ struct CellKey {
     song_row_mirror_epoch: u64,
     track_generation: u64,
     take_lanes: u64,
+    /// [`timeline_lanes`]: what `clip-playing` leaves out.
+    timeline: u64,
     silenced: Vec<bool>,
     tracks: Vec<Option<InstanceId>>,
     banks: Vec<Option<InstanceId>>,
@@ -311,6 +320,16 @@ fn audio_cell_key(app: &app::App, count: usize) -> (u64, Vec<u64>) {
     (app.audio_clip_store().revision(), lit.collect())
 }
 
+/// The tracks that follow the playing arrangement: what sounds there is the
+/// timeline's, so the clip stop has nothing to stop.
+fn timeline_lanes(app: &app::App) -> u64 {
+    if app.song_playback_authority_active() {
+        !app.state.song_manual_latch_mask()
+    } else {
+        0
+    }
+}
+
 impl CellKey {
     /// The key now: the counters and masks, the silenced flags of `count`
     /// tracks and the track and bank instances.
@@ -323,6 +342,7 @@ impl CellKey {
             song_row_mirror_epoch: app.song_row_mirror_epoch,
             track_generation: app.track_registry.generation(),
             take_lanes: state.song_take_lane_mask(),
+            timeline: timeline_lanes(app),
             silenced: (0..tracks.len())
                 .map(|track| state.is_scene_silenced(track))
                 .collect(),
@@ -346,6 +366,7 @@ impl CellKey {
             && self.song_row_mirror_epoch == app.song_row_mirror_epoch
             && self.track_generation == app.track_registry.generation()
             && self.take_lanes == state.song_take_lane_mask()
+            && self.timeline == timeline_lanes(app)
             && self.tracks == tracks
             && self.banks == banks
             && self.audio_clips == audio_cell_key(app, tracks.len())
@@ -692,6 +713,7 @@ struct GovernKey {
     authority: bool,
     row: Option<usize>,
     latch: u64,
+    held: u64,
     song: usize,
     generation: u64,
 }
@@ -755,7 +777,8 @@ impl HostKinds {
                 .iter()
                 .find(|cell| cell.active_effective)
                 .map_or(0, |cell| cell.pattern_id.0);
-            pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(active_pattern != 0));
+            let stoppable = active_pattern != 0 && (track >= 64 || key.timeline >> track & 1 == 0);
+            pusher.push(track_id, f::TRACK_CLIP_PLAYING, Value::Bool(stoppable));
             pusher.push(track_id, f::TRACK_ACTIVE_PATTERN, number(active_pattern as f64));
         }
         if let Some(project) = pusher.singleton(PROJECT) {
@@ -965,6 +988,7 @@ impl HostKinds {
     /// the arrangement lane draws as waveform items, when an arrangement
     /// install, the tempo, a decoded source or the track list moved.
     pub(super) fn sync_audio_regions(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
+        self.sync_edited_region(pusher, app);
         let key = (app.audio_view_key(), self.track_ids.clone());
         if self.song.audio_key.as_ref() == Some(&key) {
             return;
@@ -983,6 +1007,7 @@ impl HostKinds {
                     ("offset", number(region.offset_seconds)),
                     ("span", number(region.span_seconds)),
                     ("duration", number(region.source_seconds)),
+                    ("sample-rate", number(region.sample_rate)),
                     ("gain", number(region.gain_db)),
                     ("fade-in", number(region.fade_in_seconds)),
                     ("fade-out", number(region.fade_out_seconds)),
@@ -1017,6 +1042,33 @@ impl HostKinds {
             pusher.push(track_id, f::TRACK_AUDIO_REGIONS, list);
         }
         self.song.audio_key = Some(key);
+    }
+
+    /// The clip editor's region: its track's `edited-region` carries the
+    /// source's onsets, which only the editor draws, so binding a region
+    /// never republishes the lanes.
+    fn sync_edited_region(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
+        let edited = app.edited_audio_region();
+        let onsets = edited.as_ref().map_or_else(Vec::new, |(_, _, file)| app.audio_source_onset_seconds(file));
+        let key = edited.map(|(track, id, file)| {
+            (self.track_ids.get(track).copied().flatten(), id.0, file, onsets.len())
+        });
+        if self.song.edited_region_key == key {
+            return;
+        }
+        let before = self.song.edited_region_key.take().and_then(|key| key.0);
+        let now = key.as_ref().and_then(|key| key.0);
+        if let Some(track) = before.filter(|_| before != now) {
+            pusher.push(track, f::TRACK_EDITED_REGION, Value::Nil);
+        }
+        if let (Some(track), Some(key)) = (now, &key) {
+            let value = crate::values::map_value([
+                ("cid", number(key.1 as f64)),
+                ("onsets", crate::values::list_value(onsets.into_iter().map(number))),
+            ]);
+            pusher.push(track, f::TRACK_EDITED_REGION, value);
+        }
+        self.song.edited_region_key = key;
     }
 
     /// Every audio track's `audio-session` (its session clips as the Clip
@@ -1879,7 +1931,8 @@ impl HostKinds {
                         None,
                         *start,
                         None,
-                        content.origin_beat,
+                        // As committed: launched lanes play from song beat zero.
+                        0.0,
                         *rack_clip,
                     ));
                 }
@@ -1891,13 +1944,14 @@ impl HostKinds {
         }
     }
 
-    /// `track.governed` (`song_take_lane_states`), re-derived only when
+    /// `track.governed` (`song_take_lane_states`) and `track.held`, re-derived only when
     /// its inputs moved.
     pub(super) fn sync_governed(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
         let key = GovernKey {
             authority: app.song_playback_authority_active(),
             row: app.song_mirrored_row,
             latch: app.state.song_manual_latch_mask(),
+            held: app.arrangement_hold_mask(),
             song: app
                 .active_runtime_song
                 .as_ref()
@@ -1912,9 +1966,37 @@ impl HostKinds {
             if let Some(id) = *id {
                 let state = states.get(track).copied().unwrap_or(0);
                 pusher.push(id, f::TRACK_GOVERNED, number(state));
+                pusher.push(id, f::TRACK_HELD, Value::Bool(track < 64 && key.held >> track & 1 == 1));
             }
         }
         self.song.governed = Some(key);
+    }
+}
+
+/// The global half of the overriding sync: (some track or the scene is off
+/// the timeline, Play would launch the scene).
+type OverrideKey = (bool, bool);
+
+impl HostKinds {
+    /// `track.overriding`, `song.overriding` and `song.play-launches`: read
+    /// each tick, pushed when they moved.
+    pub(super) fn sync_overriding(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
+        let tracks = app.arrangement_overrides();
+        let any = tracks.iter().any(|&id| id != 0) || app.state.song_scene_latch();
+        let next = (self.song.generation, (any, app.play_would_launch_scene()), tracks);
+        if self.song.overriding.as_ref() == Some(&next) {
+            return;
+        }
+        for (id, &playing) in self.track_ids.iter().zip(&next.2) {
+            if let Some(id) = *id {
+                pusher.push(id, f::TRACK_OVERRIDING, number(playing as f64));
+            }
+        }
+        if let Some(song) = pusher.singleton(SONG) {
+            pusher.push(song, f::SONG_OVERRIDING, Value::Bool(next.1 .0));
+            pusher.push(song, f::SONG_PLAY_LAUNCHES, Value::Bool(next.1 .1));
+        }
+        self.song.overriding = Some(next);
     }
 }
 

@@ -21,7 +21,7 @@ Three controls take part in recording, and they are independent of each other.
 
 The **Record** button (the red circle in the transport, or the `.` key) is a mode, not a transport command. With the transport stopped it does nothing except wait; Play then starts a recording pass. Pressed while playing, it punches in immediately. Nothing is written while the transport is stopped.
 
-**Arming** chooses which tracks receive live notes. The circle at the left of a track header, or **R** on its mixer strip, arms that track. Command-R arms the selected track and disarms all others; pressed again on the only armed track, it disarms it. Any number of tracks can be armed at once, and every armed track sounds and records each note you play. An armed track plays whether or not Record is on, which makes arming the way to audition a sound from a keyboard.
+**Arming** chooses which tracks receive live notes. The circle in a track header, or **R** on its mixer strip, arms that track. Command-R arms the selected track and disarms all others; pressed again on the only armed track, it disarms it. Any number of tracks can be armed at once, and every armed track sounds and records each note you play. An armed track plays whether or not Record is on, which makes arming the way to audition a sound from a keyboard.
 
 ![The lit R button arms this track for live input.](images/armed-track.png)
 

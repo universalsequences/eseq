@@ -40,7 +40,7 @@
 (import eseq.file-dialogs)
 (import eseq.views :as views)
 (import eseq.gestures :refer (drag-gesture))
-(import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of rgb-part))
+(import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of rgb-part color-rgba))
 (import eseq.kinds :refer (track tracks ordered-tracks track-order groups scenes banks song transport selection project
                            select-region! clear-region! fork-sound!))
 
@@ -321,16 +321,17 @@
 ;; One cell (~20 px at the default scale) between ruler/loop chrome and the
 ;; scene lane. The transport-start triangle lives in this gutter.
 (def cursor-gutter-height 0.5)
-(def scene-lane-height 4.6)
-(def scene-ruler-band-height (+ header-height cursor-gutter-height))
+(def scene-lane-height 4.35)
+;; The gutter is the bottom of `header-height`, not on top of it: the scene
+;; clips start right below.
+(def scene-ruler-band-height header-height)
 (def scene-row-band-height (- scene-lane-height scene-ruler-band-height))
 ;; All tracks (MIDI, sampler, instrument, audio, modulator) default to the same
 ;; lane height and resize in rounded steps down to `collapsed-lane-height`.
 (def collapsed-lane-height 1.75)
 (def lane-resize-step 0.75)
-(def track-lane-height 4.0)
+(def track-lane-height 3.25)
 (def max-lane-height 16.0)
-(def audio-input-row-min-height 3.25)
 ;; Timeline borders are drawn inside the widget, in physical pixels, without
 ;; changing row pitch or the shared ruler/grid alignment. Lanes that stack
 ;; flush (the track rows) must draw only ONE of the two edges, otherwise two
@@ -413,7 +414,7 @@
   (and (not (= t nil)) (let ((h (arr-lane t.tid))) h.collapsed)))
 
 ;; Snap a raw cell height onto the discrete resize ladder anchored at
-;; `collapsed-lane-height` (1.75, 2.5, 3.25, 4.0, ... 16.0).
+;; `collapsed-lane-height` (1.75, 2.5, 3.25, 4.0, ... 16.0; the default is 3.25).
 (def snap-lane-height (raw)
   (let ((clamped (clamp raw collapsed-lane-height max-lane-height))
         (steps (round (/ (- clamped collapsed-lane-height) lane-resize-step))))
@@ -493,9 +494,9 @@
         (ph 0.56)
         (rad 0.18)
         (step (* 0.62 width))
-        (c-lit :scene-clip-bg)
-        (c-mid (rgba 0.52 0.55 0.62 0.72))
-        (c-dim (rgba 0.52 0.55 0.62 0.38)))
+        (c-lit (rgba 0.05 0.05 0.07 0.95))
+        (c-mid (rgba 0.05 0.05 0.07 0.55))
+        (c-dim (rgba 0.05 0.05 0.07 0.28)))
     (sdf/layer
       (sdf/fill (sdf/translate (- step) 0.0 (sdf/rounded-rect pw ph rad))
         (material :color c-lit))
@@ -520,8 +521,8 @@
                  (sdf/smooth-union 0.30 src drop)
                  (sdf/smooth-union 0.30 tgt thread)))
         (along (clamp (/ (- x cx0) (- cx1 cx0)) 0.0 1.0))
-        (from (rgba 0.58 0.62 0.72 0.88))
-        (to (+ :scene-push-base (rgba 0.20 0.30 0.36 0.0)))
+        (from (rgba 0.05 0.05 0.07 0.45))
+        (to (rgba 0.05 0.05 0.07 0.95))
         (hi (sdf/translate (+ cx1 -0.14) -0.16 (sdf/circle 0.16))))
     (sdf/layer
       (sdf/fill shape
@@ -529,23 +530,42 @@
       (sdf/fill hi
         (material :color (rgba 1.0 1.0 1.0 0.28))))))
 
-;; The disclosure that collapses track t's lane, in its header.
+;; A lane's disclosure: a bare chevron in the name block's ink, pointing
+;; right when the lane is collapsed and down when it is open. No capsule: the
+;; whole box is the target, and hovering darkens the ink.
+(defwidget arr-lane-chevron
+  :width 1.9 :height 1.15
+  :state (collapsed)
+  :shader
+  ;; Two segments meeting at the tip, by true distance: an even stroke with
+  ;; round caps and clean edges at any scale.
+  (let ((u (if (> collapsed 0.5) x y))
+        (v (abs (if (> collapsed 0.5) y x)))
+        ;; from the tip (0.20, 0) to the arm's end (-0.20, 0.40), in (u, v)
+        (h (clamp (/ (+ (* -0.40 (- u 0.20)) (* 0.40 v)) 0.32) 0.0 1.0))
+        (du (- (- u 0.20) (* -0.40 h)))
+        (dv (- v (* 0.40 h)))
+        (stroke (- (sqrt (+ (* du du) (* dv dv))) 0.085)))
+    (sdf/fill stroke
+      (material :color (rgba 0.08 0.08 0.10 (if hit/hover 1.0 0.80))))))
+
 (def lane-collapse-toggle (t)
   (let ((h (arr-lane t.tid)))
-    (box :background "disclosure-button"
+    (box :background "arr-lane-chevron"
       :key (str "arr-lane-collapse-" t.tid)
-      :width 1.55 :height 1.2
+      :width 1.9 :height header-row-height
       :collapsed #'h.collapsed
-      :col 0.7
-      :surface-alpha 1.0
-      :stroke-width 0.18
       :on-click (lambda (event) (do (touch-lane! t.tid) (toggle! h.collapsed))))))
+
+;; Clips are tinted badges (`:item-tint`): a deep tint of the track's color,
+;; with the name and the notes in the color itself. `arrangement-bright-clips`
+;; swaps the two.
+
 ;; Clip title-bar height in cells (region spec 3.1): the move/resize strip
 ;; above each clip's body. Fixed rather than proportional so clips read the
 ;; same at any lane height; tune by eye against the Ableton reference.
 (def clip-title-bar-height 1.1)
 (def clip-label-font-size 10)
-(def clip-label-color :clip-label-fg)
 
 (def scene-color () THEME.scene_clip_bg)
 (def timeline-background-color :buffer-bg)
@@ -562,28 +582,81 @@
 ;; Clip corner radius in CELLS (GarageBand-style rounded clips), so it scales
 ;; with the UI zoom like the lane heights above. 0 gives the square clips
 ;; every other timeline host draws.
-(def clip-corner-radius 0.0142)
+(def clip-corner-radius 0)
 ;; Requests one finer candidate from the timeline's zoom-adaptive grid. The
 ;; widget promotes crowded candidates to a readable aligned interval, and that
 ;; one resolved interval drives lines, labels, cursor placement, marquee, and
 ;; resize snapping. Every arrangement lane passes the same value or the ruler
 ;; and lanes would quantize differently; the piano roll uses the stock density.
 (def grid-density 2)
-;; Fixed width for the composed seqv-track-header column so every lane's time
-;; axis starts at the same x; the scene lane leads with a spacer of the same
-;; width (spec 4.2: the per-track sidebar role is played by the header).
-(def header-width 36.0)
+;; ── The header column's geometry ──
+;; One layout for every kind of track, Ableton's mirrored (its headers are
+;; right of the lanes): meter, mixer controls, the I/O section (when shown),
+;; then the name block in the track's color and the return strip against the
+;; lane, so a track's name meets its clips. Controls
+;; sit in rows of one fixed pitch from the header's top, so they keep their
+;; place at any lane height; a taller lane only adds rows below.
+;; The rows share the card's height, within these bounds, and are centered in
+;; it: no lane height leaves a band of padding under the controls.
+(def header-row-min 1.0)
+(def header-row-max 1.35)
+(def header-row-gap 0.15)
+;; The name's row.
+(def header-row-height 1.15)
+(def header-pad 0.3)
+;; Each header is a card, the mixer's strip on its side: `header-inset` of
+;; the pane shows around it, and `header-card-pad` is its own padding (the
+;; two make up `header-pad`).
+(def header-inset 0.1)
+(def header-card-pad 0.2)
+(def header-card-radius 1)
+(def header-slab-radius 5)
+(def header-slab-pad 0.12)
+(def header-name-width 12.6)
+(def header-controls-width 11.6)
+;; The override tile at the header's right edge: as wide as the button above
+;; it that returns every track.
+(def header-return-width 2.6)
+(def header-io-width 10.4)
 
-;; Back to Arrangement above the tracks' per-track return buttons (the
-;; header's right edge, Ableton's place for it): lit while any track does
-;; not play the arrangement; a click hands them all back, MIDI lanes and
-;; audio tracks' session clips alike.
+;; Whether the headers show the I/O section (right-click a header; shown
+;; unless the project hid it), saved
+;; with the project, and that menu.
+(def-kind arr-header
+  :key ()
+  :state ((io true)
+          (open false)
+          (at :point :default nil)))
+
+(views/def-saved-state "eseq.arrangement.show-io"
+  (lambda () (if arr-header.io 1 0))
+  (lambda (v) (set! arr-header.io (not (= (views/saved-flag v) false)))))
+
+;; How many control rows (3 at most) a lane `height` cells tall has room for,
+;; and how tall each is.
+(def header-rows (height)
+  (clamp (floor (/ (+ (- height (* 2 header-pad)) header-row-gap)
+                   (+ header-row-min header-row-gap)))
+    1 3))
+(def header-row-size (height rows)
+  (min header-row-max
+    (/ (- height (* 2 header-pad) (* (- rows 1) header-row-gap)) rows)))
+
+;; The header column's width: the same for every row, so every lane's time
+;; axis starts at the same x (spec 4.2).
+(def header-width ()
+  (+ (* 2 header-pad) 0.3 header-name-width header-controls-width header-return-width (if arr-header.io header-io-width 0)))
+
+;; Back to Arrangement above the tracks' override tiles, in line with them:
+;; lit while any of them is; a click clears them all.
 (def arrangement-return-button ()
   (subtree :key "arr-back-to-arrangement-row"
-    (box :key "arr-back-to-arrangement"
-      :width 2.6 :height 1.8
-      :on-click |x y r| (when song.manual-latch (set! song.manual-latch false))
-      (eseq.transport/back-to-arrangement-icon :width 2.6 :height 1.8 :active #'song.manual-latch))))
+    (h-stack :gap 0
+      (box :key "arr-back-to-arrangement"
+        :width header-return-width :height 1.8
+        :on-click |x y r| (eseq.transport/back-to-arrangement!)
+        (eseq.transport/back-to-arrangement-icon :width header-return-width :height 1.8 :active #'song.overriding))
+      (box :width (+ (* 2 header-inset) 0.35) :height 1))))
 
 ;; Whether lane i is within lanes a..b (inclusive, either order).
 (def lane-in? (i a b)
@@ -828,7 +901,7 @@
   (let ((spans song.spans)
         ;; The scene identity is the performer's while scene-latched: dim
         ;; the lane like any overridden track (rev 4).
-        (color (if song.scene-latched (override-dim (scene-color)) (scene-color))))
+        (color (scene-color)))
     (map |index|
       (let ((span (nth spans index)))
         (dict
@@ -839,6 +912,7 @@
           :label (scene-name span.scene)
           :kind :scene
           :selected (row-selected? span.start)
+          :dimmed song.scene-latched
           :color color))
       (range 0 (len spans)))))
 
@@ -1073,24 +1147,18 @@
     (cell-label c.cell)))
 
 ;; ── Per-lane override dim (unified-transport rev 4, Ableton-style) ────────
-;; A latched lane's committed clips darken: the arrangement is NOT what you
+;; A latched lane's committed clips recede (`:dimmed`): the arrangement is NOT what you
 ;; hear on that lane until Back to Arrangement. Per-track, not global —
 ;; un-latched lanes keep playing (and showing) the arrangement at full color.
 (def lane-latched? (i)
   (let ((t (track i)))
     (and (not (= t nil)) t.latched)))
 
-(def override-dim (color)
-  (scale-rgb color 0.35))
-
-(def lane-clip-color (i)
-  (let ((color (clip-color i)))
-    (if (lane-latched? i) (override-dim color) color)))
-
 ;; Track-lane items (lane spec 12): the stored clips, and nothing else. A gap
 ;; between clips produces NO item — the lane really is silent there.
 (def track-clip-items (i)
-  (let ((color (lane-clip-color i)))
+  (let ((color (clip-color i))
+        (dimmed (lane-latched? i)))
     (map |c|
       (dict
         :id c.cid
@@ -1103,6 +1171,7 @@
         :kind :midi
         :label (track-clip-label c)
         :content (clip-content c)
+        :dimmed dimmed
         :color color)
       (track-clips i))))
 
@@ -1163,7 +1232,9 @@
         :kind :midi
         :label "Take"
         :content (pending-content lane)
-        :grow true
+        ;; Once a launch takes the lane the take is its notes, and the
+        ;; pattern after them shows.
+        :grow (not (= lane.growing false))
         :color color)
       (filter |lane| (on-lane? lane i) song.pending-lanes))))
 
@@ -1192,6 +1263,7 @@
 ;; span runs to the next one's start; the last one is still being recorded,
 ;; so it is pushed with no span and marked `:grow`, and the timeline stretches
 ;; it to the playhead at paint time (hiding it until the playhead reaches it).
+;; A row `item` gives nil for is not drawn: it only ends the one before.
 ;; Nothing here reads the record head: it moves every 16th, and reading it
 ;; would rerun every lane holding a capture, rebuilding all its items, at
 ;; that rate for as long as the capture runs.
@@ -1202,30 +1274,33 @@
             (last? (= (+ index 1) (len rows)))
             (end (if last? row.start (let ((next (nth rows (+ index 1)))) next.start))))
         (when (or last? (> end row.start))
-          (merge (item row end) :grow last?)))
+          (let ((drawn (item row end)))
+            (when drawn (merge drawn :grow last?)))))
       (range 0 (len rows)))))
 
 (def pending-launch-items (i)
   (let ((color (clip-color i)))
     (pending-span-items (filter |launch| (on-lane? launch i) song.pending-launches)
-      |launch end| (dict
-                     :lane 0
-                     :start launch.start
-                     :end end
-                     :kind :midi
-                     :label (cell-label launch.cell)
-                     :content (pending-launch-content launch (- end launch.start))
-                     :color color))))
+      |launch end| (when (> launch.num-steps 0)
+                     (dict
+                       :lane 0
+                       :start launch.start
+                       :end end
+                       :kind :midi
+                       :label (cell-label launch.cell)
+                       :content (pending-launch-content launch (- end launch.start))
+                       :color color)))))
 
 (def pending-scene-items ()
   (pending-span-items song.pending-scenes
-    |launch end| (dict
-                   :lane 0
-                   :start launch.start
-                   :end end
-                   :kind :scene
-                   :label (scene-name launch.scene)
-                   :color (scene-color))))
+    |launch end| (when launch.scene
+                   (dict
+                     :lane 0
+                     :start launch.start
+                     :end end
+                     :kind :scene
+                     :label (scene-name launch.scene)
+                     :color (scene-color)))))
 
 ;; A rack member's rack-lane patterns first (its own clips override them),
 ;; then committed clips, provisional content on top (spec 3.4). Recorded
@@ -2315,7 +2390,8 @@
     :background-color timeline-background-color
     :title-bar-height clip-title-bar-height
     :item-label-font-size clip-label-font-size
-    :item-label-color :scene-clip-fg
+    :item-tint true
+    :item-tint-bright eseq.seq-core-state/arrangement-bright-clips
     :item-corner-radius clip-corner-radius
     :item-color :scene-clip-bg
     :loop-brace true
@@ -2370,7 +2446,7 @@
 ;; pushed toward, its push amount drawn as a curve. Regions are clicked to
 ;; select, dragged by their title bar to move, and deleted with Backspace;
 ;; playback replays them through the live push path.
-(def push-lane-height 3.2)
+(def push-lane-height 2.5)
 ;; The shortest a push resizes to, in beats (the ghost clamps to it).
 (def push-min-length 0.25)
 
@@ -2586,8 +2662,8 @@
     :background-color timeline-background-color
     :title-bar-height clip-title-bar-height
     :item-label-font-size clip-label-font-size
-    :item-label-color :scene-clip-fg
-    :item-content-color :scene-clip-fg
+    :item-tint true
+    :item-tint-bright eseq.seq-core-state/arrangement-bright-clips
     :item-corner-radius clip-corner-radius
     :item-color :scene-clip-bg
     :loop-visible false
@@ -2615,16 +2691,36 @@
     :scroll-mode :smooth
     :on-action |event| (push-lane-action event)))
 
+;; The header of a lane that is not a track's (scenes, scene pushes): the
+;; tracks' card, with nothing where theirs have controls and a slab in the
+;; scene clips' color, in line with the tracks' slabs.
+(def lane-card (height icon-key icon title)
+  (let ((slab (- height (* 2 (+ header-inset 0.12)))))
+    (box :width (header-width) :height height :padding header-inset
+      (box :width :fill :height :fill
+        :background-color :mixer-strip-bg
+        :border-width 2 :border-color :mixer-strip-border
+        :corner-radius (eseq.seq-core-state/radius header-card-radius)
+        (h-stack :width :fill :height :fill :gap 0 :align :start
+          (box :width 0 :flex 1 :height 1)
+          (box :width (+ header-name-width header-return-width 0.55) :height :fill :v-align :center
+            ;; In a row: a lone child would stretch over the card's edge.
+            (h-stack :gap 0 :align :center
+            (box :width (+ header-name-width header-return-width 0.12) :height slab
+              :background-color (scene-color)
+              :corner-radius (eseq.seq-core-state/radius header-slab-radius)
+              :padding header-slab-pad :v-align :center
+              (h-stack :gap 0.5 :align :center
+                (box :width 0.1 :height 1)
+                (box :key icon-key :width 2.0 :height 0.85 :background icon)
+                (label title :font-size 10.5 :color :black :bg :transparent))))))))))
+
 ;; The row: a labeled header with the scene-push icon and the lane. Always
 ;; shown, so the layout does not jump the moment a take records its first push.
 (def push-row ()
   (h-stack :width :fill :align :start :gap 0
-    (box :key "push-header" :width header-width :height push-lane-height
-      :padding 0.5 :v-align :center
-      (h-stack :gap 0.6 :align :center
-        (box :key "arr-push-icon" :width 2.4 :height 1.0
-          :background "arr-scene-push-icon")
-        (label "Scene pushes" :font-size 9.5 :color :gray :bg :transparent)))
+    (box :key "push-header" :width (header-width) :height push-lane-height
+      (lane-card push-lane-height "arr-push-icon" "arr-scene-push-icon" "Scene pushes"))
     (h-stack :width 0 :flex 1 :align :start :gap 0
       (push-lane))))
 
@@ -2875,6 +2971,16 @@
       ((or (= path nil) (= path "")) '())
       (else (list path)))))
 
+;; What a lane takes for its track rather than its timeline: an instrument,
+;; preset or sound replaces the track's instrument and an effect joins its
+;; chain, wherever along the lane it lands. A sample is left to the header:
+;; over a timeline it reads as "put it here", which only an audio lane can.
+(def lane-sound-drags
+  '("instrument" "instrument-preset" "sound" "audio-effect" "midi-effect"))
+(def lane-sound-drop-types (t)
+  (filter (lambda (kind) (listed? kind lane-sound-drags)) (eseq.mixer/track-drop-types t)))
+(def sound-drop? (event) (listed? (get event :drag-type) lane-sound-drags))
+
 ;; While a sample is dragged over lane i: preview the regions it would make,
 ;; laid end to end as the drop lays them (a file the drop cannot read adds
 ;; nothing). Any other drag clears it, so a cancelled sample drag's ghost
@@ -2937,7 +3043,8 @@
   (append (audio-region-items i) (recording-items i)))
 
 (def audio-region-items (i)
-  (let ((color (lane-clip-color i)))
+  (let ((color (clip-color i))
+        (dimmed (lane-latched? i)))
     (map |r|
       (dict
         :id r.cid
@@ -2960,7 +3067,8 @@
                  :in-curve r.fade-in-curve :out-curve r.fade-out-curve
                  :xfade-pre r.xfade-pre :xfade-post r.xfade-post
                  :xfade-next r.xfade-next)
-        :color (if r.muted (override-dim color) color))
+        :dimmed (or dimmed r.muted)
+        :color color)
       (audio-regions i))))
 
 (def audio-lane-action (i event)
@@ -3309,8 +3417,8 @@
     ;; double-clicks.
     :double-click-items true
     :item-label-font-size clip-label-font-size
-    :item-label-color clip-label-color
-    :item-content-color clip-label-color
+    :item-tint true
+    :item-tint-bright eseq.seq-core-state/arrangement-bright-clips
     :item-corner-radius clip-corner-radius
     :sidebar-width 0
     :header-height 0
@@ -3344,7 +3452,8 @@
     :on-right-click |event| (if (audio-track? t) (open-audio-menu i event) (open-placement-menu i event))
     :drop-types (if (audio-track? t)
                   (list "sample" "transport-scene")
-                  (list "transport-scene" (str "track-pattern-" t.tid)))
+                  (append (list "transport-scene" (str "track-pattern-" t.tid))
+                          (lane-sound-drop-types t)))
     :on-drag-over |event| (audio-drag-over i event)
     :drop-ghost-lane #'arr-drop.lane
     :drop-ghost-start #'arr-drop.start
@@ -3352,13 +3461,15 @@
     :drop-ghost-sample #'arr-drop.sample
     :drop-ghost-seconds #'arr-drop.seconds
     :drop-ghost-generation #'arr-drop.generation
-    :drop-ghost-color (lane-clip-color i)
+    :drop-ghost-color (clip-color i)
     :on-drop |event|
       (if (= (get event :drag-type) "sample")
         (audio-drop i event)
-        (if (= (get (get event :payload) :pattern-id) nil)
-          (drop-scene event)
-          (drop-track-pattern i event)))
+        (cond
+          ((sound-drop? event)
+           (eseq.mixer/drop-on-track (merge event :target (dict :kind "track" :track i))))
+          ((= (get (get event :payload) :pattern-id) nil) (drop-scene event))
+          (else (drop-track-pattern i event))))
     :items (if (audio-track? t) (audio-items i) (track-items i))
     :selected-id #'arr-select.clip
     :selected-lane #'arr-select.lane
@@ -3842,8 +3953,8 @@
       :background-color timeline-background-color
       :title-bar-height clip-title-bar-height
       :item-label-font-size clip-label-font-size
-      :item-label-color clip-label-color
-      :item-content-color clip-label-color
+      :item-tint true
+      :item-tint-bright eseq.seq-core-state/arrangement-bright-clips
       :item-corner-radius clip-corner-radius
       :sidebar-width 0
       :header-height 0
@@ -3898,9 +4009,9 @@
   (let ((c g.color))
     (box
       :key (str "rack-header-" g.gid)
-      :height :fill :width header-width
+      :height :fill :width (header-width)
       :background-color :buffer-bg
-      :padding 0.3
+      :padding 0
       ;; Reorder (eseq-ssd6): the rack drags as a block; tracks or groups
       ;; dropped on it go where a drop on its grid header would.
       :drag-type (eseq.drum-rack-v2/group-drag-type g)
@@ -3909,22 +4020,22 @@
       :drop-types eseq.drum-rack-v2/reorder-drag-types
       :drop-meta (dict :kind "group" :gidx g.index)
       :on-drop (lambda (event) (eseq.drum-rack-v2/drop-reorder-on-group event g))
-      (h-stack :width :fill :gap 0.4 :align :center
-        (box :width 0.68 :height 2.0
-          :background "seqv-track-color-badge"
-          :track-r (rgb-part c 0)
-          :track-g (rgb-part c 1)
-          :track-b (rgb-part c 2))
-        (disclosure-button
-          :key (str "rack-collapse-" g.gid)
-          :width 1.55 :height 1.4
-          :collapsed g.collapsed
-          :col 0.9
-          :surface-alpha 1.0
-          :stroke-width 0.12
-          :focusable true
-          :on-click (lambda (x y region) (toggle! g.collapsed)))
-        (label g.name :font-size 10.5 :color :fg :bg :transparent)))))
+      ;; The tracks' name block, with nothing beside it: a rack mixes through
+      ;; its members and its bus.
+      (h-stack :width :fill :height :fill :gap 0 :align :start
+       (box :width 0 :flex 1 :height 1)
+      (box :width (+ header-name-width header-return-width 0.44) :height :fill :padding 0.2
+      (box :width :fill :height :fill
+        :background-color (color-rgba c 1.0)
+        :corner-radius (eseq.seq-core-state/radius header-slab-radius)
+        :padding header-slab-pad :v-align :start
+        (h-stack :gap 0.2 :align :center :height header-row-height
+          (box :background "arr-lane-chevron"
+            :key (str "rack-collapse-" g.gid)
+            :width 1.9 :height header-row-height
+            :collapsed #'g.collapsed
+            :on-click (lambda (event) (toggle! g.collapsed)))
+          (label g.name :font-size 10.5 :color :black :bg :transparent))))))))
 
 (def rack-row (g top?)
   (box :width :fill :border-color :bg :border-width 3
@@ -3936,11 +4047,12 @@
 
 ;; ── Buffer composition (spec 4.1) ──────────────────────────────────────────
 
-;; ── Audio input (docs/audio-tracks-spec.md §12) ────────────────────────────
-;; Under an audio track's header: what it records from, whether the input
-;; is heard through the track, and the level arriving. Arming the track
-;; (the dot in the header) opens the input; transport Record in this view
-;; then records it onto the lane.
+;; ── Track headers ──────────────────────────────────────────────────────────
+;; The arrangement's own (the step sequencer's rows have theirs). The I/O
+;; section holds what an audio track records from, whether that input is
+;; heard through the track (docs/audio-tracks-spec.md §12) and the track's
+;; output. Arming a track opens its input; transport Record in this view then
+;; records it onto the lane.
 
 (defcustom arrangement-audio-record-offset-ms 0
   :type :number :min -50 :max 50 :step 0.1
@@ -3965,45 +4077,319 @@
       (host-command "audio-track-set-input"
         (dict :track i :device (get o :device) :left (get o :left) :right (get o :right))))))
 
-;; Monitor modes cycle on click: heard while armed, always, never.
-(def next-monitor (mode)
-  (cond ((= mode "auto") "in") ((= mode "in") "off") (else "auto")))
+;; One of the header's rows, `n` from the top.
+(defmacro header-row (size &rest items)
+  `(h-stack :gap 0.25 :align :center :height ,size ,@items))
 
-(def monitor-label (mode)
-  (cond ((= mode "in") "In") ((= mode "off") "Off") (else "Auto")))
+(def monitor-modes '(("In" "in") ("Auto" "auto") ("Off" "off")))
 
-(def input-row (i t)
-  (let ((in t.audio-input)
-        (label (if (= t.audio-input nil) nil (get t.audio-input :label)))
-        (mode (if (= t.audio-input nil) nil (get t.audio-input :monitor))))
+(def monitor-button (t entry size)
+  (let ((label (nth entry 0))
+        (mode (nth entry 1))
+        (in t.audio-input))
+    (eseq.mixer/strip-button label
+      (and (not (= in nil)) (= (get in :monitor) mode))
+      :key (str "arr-audio-monitor-" t.tid "-" mode)
+      :width 2.7 :height (- size 0.1) :font-size 9
+      :on-click (lambda (event)
+        (unless (= t.audio-input nil)
+          (host-command "audio-track-set-monitor" (dict :track t.index :mode mode)))))))
+
+(def input-picker (t)
+  (let ((label (if (= t.audio-input nil) nil (get t.audio-input :label))))
     (sync-record-offset)
-    (h-stack :gap 0.4 :align :center :padding 0.3
-      (box :width 2.4)
-      (dropdown :key (str "arr-audio-input-" t.tid) :width 14.5 :height 1.15 :font-size 9
-        :bg-color :mixer-strip-bg :border-color :mixer-strip-selected-bg
-        :badge-color :transparent
-        :value (or label no-input-label)
-        :options (cons no-input-label (map |o| (get o :label) (input-options)))
-        :on-change |picked| (set-input! i picked))
-      (button (monitor-label mode)
-        :key (str "arr-audio-monitor-" t.tid)
-        :width 3.4 :height 1.15 :padding 0 :font-size 9
-        :border-color :transparent
-        :active (and (not (= in nil)) (get in :monitoring))
-        :background-color :sequencer-toggle-off-bg
-        :active-background-color :sequencer-solo-on-bg
-        :color :gray
-        :active-color :sequencer-solo-on-fg
-        :on-click |event|
-          (unless (= label nil)
-            (host-command "audio-track-set-monitor" (dict :track i :mode (next-monitor mode)))))
-      (box
-        :key (str "arr-audio-input-meter-" t.tid)
-        :width 6.5 :height 0.7
-        :background "seqv-track-volume-meter"
-        :level-l #'t.input-peak
-        :level-r #'t.input-peak
-        :volume 1.0))))
+    (dropdown :key (str "arr-audio-input-" t.tid)
+      :width (- header-io-width 0.6) :height 1.0 :font-size 9
+      :badge-color :transparent :border-color :transparent
+      :corner-radius (eseq.seq-core-state/radius 20)
+      :value (or label no-input-label)
+      :options (cons no-input-label (map |o| (get o :label) (input-options)))
+      :on-change |picked| (set-input! t.index picked))))
+
+(def output-picker (t)
+  (dropdown :key (str "arr-output-" t.tid)
+    :width (- header-io-width 0.6) :height 1.0 :font-size 9
+    :badge-color :transparent :border-color :transparent
+    :corner-radius (eseq.seq-core-state/radius 20)
+    :value (eseq.mixer/track-output-label t.output)
+    :options (eseq.mixer/track-output-options)
+    :on-change (lambda (v)
+      (let ((b (eseq.mixer/track-output-of v)))
+        (when (or b (= v "sends only")) (set! t.output b))))))
+
+;; One row of the I/O section, on the control rows' grid beside it.
+(def io-row (size item)
+  (box :width (- header-io-width 0.6) :height size :v-align :center item))
+
+;; An audio track: input, monitor, output. A MIDI track plays from every MIDI
+;; input and has no monitor of its own, so its output moves up a row.
+(def io-section (t rows size)
+  (let ((audio (audio-track? t))
+        ;; A grouped track goes to its group's bus, as in the mixer.
+        (output (lambda () (io-row size (if t.group (nothing) (output-picker t))))))
+    (v-stack :key (str "arr-io-" t.tid) :width (- header-io-width 0.6) :gap header-row-gap
+      (io-row size
+        (if audio
+          (input-picker t)
+          ;; Indented to the dropdowns' text.
+          (h-stack :gap 0 :align :center
+            (box :width 1.0 :height 1)
+            (label "All MIDI" :font-size 9 :color :dim :bg :transparent))))
+      (when (> rows 1)
+        (if audio
+          (io-row size
+            (h-stack :gap 0.2 :align :center
+              (each monitor-modes |entry| (monitor-button t entry size))
+              ;; The level arriving at the input, as a cell that fills.
+              (box :key (str "arr-audio-input-meter-" t.tid)
+                :width 1.0 :height (- size 0.1)
+                :background "arr-value-cell"
+                :fill #'t.input-peak)))
+          (output)))
+      (when (> rows 2)
+        (if audio (output) (io-row size (nothing)))))))
+
+;; Pulls the name block toward gray while its track is not heard (as
+;; `eseq.view-kit/dimmed`), over a plain background: a mute only repaints.
+(defwidget arr-name-dim
+  :width 12 :height 3
+  :state (track)
+  :shader
+  (sdf/fill (sdf/rect width height)
+    (rgba 0.10 0.10 0.11 (if (= track.audible 1) 0.0 0.66))))
+
+(def name-block (t height)
+  (let ((i t.index))
+    (box :key (str "color-badge-" i)
+      :width header-name-width :height height
+      :background-color (color-rgba t.color 1.0)
+      :background "arr-name-dim" :track t
+      :corner-radius (eseq.seq-core-state/radius header-slab-radius)
+      :padding header-slab-pad :v-align :start
+      :on-click (lambda (event) (eseq.sequencer/track-click event t))
+      (h-stack :gap 0.2 :align :center :height header-row-height
+        (box :key (str "select-" i)
+          :width (- header-name-width 2.8) :height 1
+          :background-color :transparent
+          ;; Drag the name onto another row to reorder (eseq-ssd6).
+          :drag-type "track-badge"
+          :drag-payload (dict :track i)
+          :on-click (lambda (event) (eseq.sequencer/track-click event t))
+          :on-double-click (lambda (event) (eseq.sequencer/open-piano-roll-for-track t))
+          ;; `:muted` is bound to audible (a binding cannot be negated), so
+          ;; the heard look is the muted one.
+          (badge t.name
+            :key (str "track-name-label-" i)
+            :icon (eseq.track-collapse/instrument-icon t.instrument-type)
+            :font-size 10.5 :width (- header-name-width 2.8) :height 1 :padding 0
+            :h-align :left
+            :background-color :transparent
+            :border-color :transparent
+            :highlight-color :transparent
+            :shadow-color :transparent
+            :muted #'t.audible
+            :color (rgba 0.80 0.80 0.83 1.0)
+            :muted-color :black
+            :bg :transparent))
+        (lane-collapse-toggle t)))))
+
+;; Arming an audio track with nothing to record shows the I/O section, where
+;; its input is picked.
+(def toggle-arm! (t)
+  (when (and (audio-track? t) (not t.armed) (= t.audio-input nil))
+    (set! arr-header.io true))
+  (toggle! t.armed))
+
+;; ── Value cells (Ableton's) ──
+;; A flat cell holding one centered number and nothing else: drag it, or type
+;; into it. `fill` (0..1) tints that much of it from the left; 0 for none.
+(def value-cell-width 4.6)
+
+(defwidget arr-value-cell
+  :width 4.6 :height 1.1
+  :state (fill)
+  :shader
+  (let ((cell (sdf/rounded-rect width height 0.55))
+        (edge (* width (- (* 2.0 (clamp fill 0.0 1.0)) 1.0))))
+    (sdf/layer
+      (sdf/fill cell (material :color :mixer-control-bg))
+      (sdf/fill (max cell (- x edge))
+        (material :color (if (> fill 0.001) (rgba 0.20 0.52 0.64 0.95) (rgba 0 0 0 0)))))))
+
+(def value-cell (key value size lo hi fill labels on-change)
+  (box :width value-cell-width :height size
+    :background "arr-value-cell" :fill fill
+    (number-picker :key key :width value-cell-width :height size :font-size 9.5
+      :noui true :text-align :center :text-color :fg
+      :value value :min lo :max hi :decimals 0 :value-labels labels
+      :on-change on-change)))
+
+;; The fader's scale (mixer_volume.rs): 0..1 runs evenly over -60..+6 dB, and
+;; its very bottom is silence.
+(def fader-min-db -60)
+(def fader-db-span 66)
+
+(def volume-cell (t size)
+  ;; Bound, not read: a moving level only repaints the cell.
+  (box :width value-cell-width :height size
+    :background "arr-value-cell" :fill #'t.volume
+    (number-picker :key (str "track-volume-control-" t.index)
+      :width value-cell-width :height size :font-size 9.5
+      :noui true :text-align :center :text-color :fg
+      :value #'t.volume :min 0 :max 1 :decimals 1
+      :value-scale fader-db-span :value-offset fader-min-db
+      :value-labels '((0 "-inf"))
+      :on-change (lambda (v) (set! t.volume v)))))
+
+(def pan-cell (t size)
+  (value-cell (str "arr-pan-" t.tid) (round (* 50 t.pan)) size -50 50 0 '((0 "C"))
+    (lambda (v) (set! t.pan (/ v 50)))))
+
+;; Bus A / Bus B, in that order, as the mixer's strips show.
+(def send-cells (t size)
+  (each (filter (lambda (s) (or (= s.bus.bid 1) (= s.bus.bid 2))) t.sends) |s|
+    (value-cell (str "arr-send-" t.tid "-" s.bus.bid) (round (* 100 s.amount)) size 0 100
+      s.amount '((0 "-inf"))
+      (lambda (v) (set! s.amount (/ v 100))))))
+
+;; One lane of a slim stereo meter: lit up to `level` from the bottom.
+(defmacro meter-lane (level cx)
+  `(let ((__y (/ y height))
+         (__lit (* height (- 1.0 (* 2.0 (clamp ,level 0.0 1.0)))))
+         (__bar (sdf/translate (* ,cx width) 0.0 (sdf/rounded-rect (* 0.40 width) height 0.12))))
+     (sdf/layer
+       (sdf/fill __bar (material :color (rgba 0.02 0.02 0.03 0.85)))
+       (sdf/fill (max __bar (- __lit y))
+         (material :color
+           (if (< __y -0.76) (rgba 0.95 0.28 0.22 1.0)
+             (if (< __y -0.40) (rgba 0.95 0.80 0.25 1.0) (rgba 0.22 0.82 0.40 1.0))))))))
+
+(defwidget arr-level-meter
+  :width 0.8 :height 3
+  :state (level-l level-r)
+  :shader
+  (sdf/layer
+    (eseq.arrangement/meter-lane level-l -0.55)
+    (eseq.arrangement/meter-lane level-r 0.55)))
+
+;; The override tile at a track header's right edge: what the track plays
+;; instead of the timeline. Lit in the track's color with the pattern's (or
+;; session clip's) number while something overrides the lane, and empty while
+;; the track follows the timeline. Stopped, it shows what Play will do. A
+;; click takes the pattern off, or brings the scene's back.
+(defwidget arr-override-tile
+  :width 2.6 :height 3.25
+  :state (lit)
+  :shader
+  (sdf/fill (sdf/rounded-rect width height 0.25)
+    (material :color (rgba 1 1 1 (if hit/hover (if (> lit 0.5) 0.14 0.07) 0.0)))))
+
+;; The cell of t its scene plays, else the playing one; nil without either.
+(def scene-cell (t)
+  (or (first (filter |c| c.assigned t.cells))
+      (first (filter |c| c.active t.cells))))
+
+(def toggle-override! (t)
+  (if (not (= t.overriding 0))
+    ;; Held: Play leaves the pattern off too.
+    (set! t.held true)
+    (let ((c (scene-cell t)))
+      (when c
+        ;; Only the hold kept Play from launching it: Play still will.
+        (if (and song.play-launches t.held)
+          (set! t.held false)
+          (host-command "launch-track-pattern"
+            (dict :track t.index :pattern-id c.pid :quantize (eseq.kinds/launch-quantize))))))))
+
+(def override-tile (t height)
+  (subtree :key (str "arr-override-" t.tid)
+    (let ((playing t.overriding)
+          (lit (not (= playing 0)))
+          ;; Launched, waiting for its bar: its number, not lit yet.
+          (coming (unless lit (first (filter |c| c.queued t.cells)))))
+      (box :key (str "back-to-song-" t.index) :width header-return-width :height height
+        :background-color (if lit t.color :mixer-control-bg)
+        :corner-radius (eseq.seq-core-state/radius header-slab-radius)
+        :background "arr-override-tile"
+        :lit (if lit 1 0)
+        :h-align :center :v-align :center
+        :on-click (lambda (event) (toggle-override! t))
+        (label (if lit (if (< playing 0) "–" (str playing)) (if coming (str coming.pid) ""))
+          :font-size 11 :color (if lit :black :dim) :bg :transparent)))))
+
+;; A full-height meter and two columns of cells:
+;;   arm  S   number
+;;   pan      volume
+;;   send A   send B
+(def controls-section (t rows size height)
+  (let ((i t.index))
+    (h-stack :width header-controls-width :gap 0.3 :align :start
+      (box :key (str "arr-meter-" t.tid) :width 0.8 :height (- height (* 2 header-pad))
+        :background "arr-level-meter"
+        :level-l #'t.peak-l
+        :level-r #'t.peak-r)
+      (v-stack :gap header-row-gap
+        (header-row size
+          (eseq.mixer/strip-button "R" #'t.armed
+            :key (str "arm-" i) :width 2.175 :height size
+            :color :black :active-bg eseq.mixer/arm-color
+            :on-click (eseq.sequencer/track-toggle-click t (lambda () (toggle-arm! t))))
+          (eseq.mixer/strip-button "S" #'t.soloed
+            :key (str "solo-" i) :width 2.175 :height size
+            :color :sequencer-solo-on-fg :active-bg :sequencer-solo-on-bg
+            :on-click (eseq.sequencer/track-toggle-click t (lambda () (toggle! t.soloed))))
+          (eseq.mixer/strip-button (str (eseq.kinds/track-number t)) #'t.audible
+            :key (str "mute-" i) :width value-cell-width :height size
+            :on-click (eseq.sequencer/track-toggle-click t (lambda () (toggle! t.muted)))))
+        (when (> rows 1)
+          (subtree :key (str "arr-mix-" t.tid)
+            (header-row size (pan-cell t size) (volume-cell t size))))
+        (when (> rows 2)
+          (subtree :key (str "arr-sends-" t.tid)
+            (h-stack :gap 0.25 :align :center :height size (send-cells t size))))))))
+
+(def header-body (t height)
+  (let ((rows (header-rows height))
+        (size (header-row-size height rows))
+        ;; The color slab and the return tile, a pair like a mixer clip and
+        ;; its launch button: the card's height less a hair all round.
+        (slab (- height (* 2 (+ header-inset 0.12)))))
+    (box :width :fill :height :fill :padding header-inset
+      (box :key (str "arr-header-card-" t.index)
+        :width :fill :height :fill
+        :selected (eseq.seq-core-state/track-selected-ref t)
+        :background-color :mixer-strip-bg
+        :selected-background-color :mixer-strip-selected-bg
+        :border-width 2
+        :border-color :mixer-strip-border
+        :selected-border-color :mixer-strip-selected-border
+        :corner-radius (eseq.seq-core-state/radius header-card-radius)
+        (h-stack :width :fill :height :fill :gap 0 :align :start
+          (box :width 0 :flex 1 :height :fill :v-align :center
+            (h-stack :gap 0 :align :center
+              (box :width (+ header-card-pad 0.2) :height 1)
+              (controls-section t rows size height)))
+          ;; The I/O section: a square, darker panel between the two, from
+          ;; the card's top border to its bottom one.
+          (when arr-header.io
+            (box :width header-io-width :height :fill :v-align :center
+              (box :width header-io-width :height (- height (* 2 header-inset) 0.12)
+                :background-color (rgba 0 0 0 0.26)
+                :h-align :center :v-align :center
+                (io-section t rows size))))
+          (box :width 0.18 :height 1)
+          (box :width (+ header-name-width header-return-width 0.55) :height :fill :v-align :center
+            (h-stack :gap 0.12 :align :center
+              (name-block t slab)
+              (override-tile t slab))))))))
+
+(def header-context-menu ()
+  (menu-of arr-header
+    (menu-item "I/O" :key "arr-header-menu-io"
+      :checked arr-header.io
+      :on-select (lambda (event)
+        (set! arr-header.open false)
+        (toggle! arr-header.io)))))
 
 (def track-header (i prev-t)
   (let ((t (track i))
@@ -4016,24 +4402,23 @@
     ;; vertical space from the collapsed strip.
     (box
       :key (str "track-header-" i)
-      :height height :width header-width
+      :height height :width (header-width)
       :overlay true
       ;; Drop a track's name (or a group) here to reorder (eseq-ssd6); the
       ;; name in the header is the drag source.
       :drop-hover-border-color :mixer-strip-selected-border
-      :drop-types eseq.drum-rack-v2/reorder-drag-types
+      ;; Everything else a mixer strip takes lands here too: an instrument,
+      ;; preset or sound replaces the track's, an effect joins its chain.
+      :drop-types (eseq.drum-rack-v2/with-reorder-drop-types
+                    (eseq.drum-rack-v2/track-kit-drop-types t (eseq.mixer/track-drop-types t)))
       :drop-meta (dict :kind "track" :track i)
-      :on-drop (lambda (event) (eseq.drum-rack-v2/drop-reorder-on-track event (track i)))
-      :selected (eseq.seq-core-state/track-selected-ref t)
+      :on-drop (lambda (event) (eseq.mixer/drop-on-track event))
       :background-color :buffer-bg
-      :selected-background-color :mixer-strip-selected-bg
       :on-click (lambda (event) (eseq.sequencer/track-click event t))
       :on-double-click (lambda (event) (eseq.sequencer/open-piano-roll-for-track t))
-      (if (and (audio-track? t) (>= height audio-input-row-min-height))
-        (v-stack :gap 0
-          (eseq.sequencer/track-header t true :toggle (lane-collapse-toggle t))
-          (input-row i t))
-        (eseq.sequencer/track-header t true :toggle (lane-collapse-toggle t)))
+      :on-right-click (lambda (event) (open-menu! arr-header event))
+      (subtree :key (str "arr-track-header-" t.tid)
+        (header-body t height))
       (box :width :fill :height :fill :v-align :end
         (lane-resize-handle t 1))
       (if (= prev-t nil)
@@ -4191,6 +4576,8 @@
       (rack-context-menu))
     (subtree :key "arr-audio-context-menu"
       (audio-context-menu))
+    (subtree :key "arr-header-context-menu"
+      (header-context-menu))
     (subtree :key "arr-audio-rename-modal"
       (audio-rename-modal))
     (subtree :key "arr-error-banner"
@@ -4200,7 +4587,7 @@
     (box :width :fill
       (h-stack :width :fill :align :start :gap 0
         (box :key "scene-header-spacer"
-          :width header-width :height scene-lane-height
+          :width (header-width) :height scene-lane-height
           (v-stack :width :fill :height :fill :align :start :gap 0
             (box :width :fill :height scene-ruler-band-height :v-align :end
               (h-stack :width :fill :align :end :gap 0
@@ -4210,11 +4597,7 @@
                 (arrangement-return-button)))
             (box :key "scene-row-header"
               :width :fill :height scene-row-band-height
-              :padding 0.5 :v-align :center
-              (h-stack :gap 0.6 :align :center
-                (box :key "arr-scene-icon" :width 2.4 :height 1.0
-                  :background "arr-scene-icon")
-                (label "Scenes" :font-size 9.5 :color :gray :bg :transparent)))))
+              (lane-card scene-row-band-height "arr-scene-icon" "arr-scene-icon" "Scenes"))))
         (subtree :key "arr-scene-row-lane"
           (h-stack :width 0 :flex 1 :align :start :gap 0
             (scene-lane)))))
@@ -4229,10 +4612,10 @@
         ;; to drop a sample / instrument / Sound to add a track.
         (h-stack :key "arr-grid-continuation-row"
           :width :fill :flex 1 :align :stretch :gap 0
-          (box :width header-width (new-track-drop-zone))
+          (box :width (header-width) (new-track-drop-zone))
           (continuation-lane "arr-grid-continuation" 0 0))))
     (h-stack :key "arr-bottom-ruler-row" :gap 0 :width :fill :align :start
-      (box :width header-width :height 1)
+      (box :width (header-width) :height 1)
       ;; Footer ruler: total height 1 cell, all of it header/ruler, so the
       ;; lane's content rect below the ruler is zero cells tall. The timeline
       ;; widget tolerates that degenerate content rect and simply draws the

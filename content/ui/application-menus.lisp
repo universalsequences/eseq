@@ -132,6 +132,14 @@
 (def toggle-show-all-tracks () :doc "Show every track, or only the tracks the viewed scene bank uses."
   :command "Show All Tracks" :group "View" :current all-tracks-shown?
   (eseq.scene-banks/toggle-show-all-tracks!))
+;; The knob in File > Customize…, kept across restarts. With other tweaks
+;; waiting there unsaved, it waits with them rather than saving them too.
+(def bright-clips? () eseq.seq-core-state/arrangement-bright-clips)
+(def toggle-bright-clips () :doc "Draw arrangement clips in their full color with dark names and notes, or a deep tint with bright ones."
+  :command "Bright Arrangement Clips" :group "View" :current bright-clips?
+  (let ((unsaved eseq.customize/customize-dirty))
+    (eseq.customize/set-knob "eseq.seq-core-state/arrangement-bright-clips" (not (bright-clips?)))
+    (if unsaved nil (eseq.customize/customize-save))))
 (def collapse-all-tracks () :doc "Fold every track row to its header." :command "Collapse All Tracks"
   :group "View"
   (eseq.sequencer/collapse-all-tracks))
@@ -446,6 +454,8 @@
     nil
     (dict :id "view-all-tracks" :label "Show All Tracks" :checked-when (lambda () (all-tracks-shown?))
       :on-select (lambda () (toggle-show-all-tracks)))
+    (dict :id "view-bright-clips" :label "Bright Arrangement Clips" :checked-when (lambda () (bright-clips?))
+      :on-select (lambda () (toggle-bright-clips)))
     (application-menu-entry "view-collapse" "Collapse All Tracks" "" (lambda () (collapse-all-tracks)))
     (application-menu-entry "view-reset" "Restore Default Layout" "" (lambda () (restore-default-layout)))
     nil

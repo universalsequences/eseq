@@ -1223,6 +1223,8 @@ pub enum LayoutSpec {
         min_height: Option<f32>,
         max_width: Option<f32>,
         max_height: Option<f32>,
+        /// The most rows it takes until its split is resized.
+        start_height: Option<f32>,
         collapse_threshold: Option<f32>,
         on_collapse: Option<Value>,
         expand_edge: Option<crate::tile::TileDropEdge>,

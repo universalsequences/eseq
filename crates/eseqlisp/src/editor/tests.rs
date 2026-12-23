@@ -11044,6 +11044,42 @@ fn fixed_pane_collapses_only_after_dragging_through_its_threshold() {
     );
 }
 
+/// `:start-height` caps a pane's rows until its split is dragged, in any
+/// window; the dragged size then holds, through a rebuild too.
+#[test]
+fn a_start_height_holds_until_the_split_is_dragged() {
+    let mut editor = Editor::new(Runtime::new(), EditorConfig::default());
+    let layout = r#"(set-layout (list :rows :remember "start-height-split"
+        0.4 "*top*" 0.6 (list :buf "*bottom*" :min-height 4 :start-height 10)))"#;
+    editor
+        .runtime_mut()
+        .eval_str(r#"(effect-buffer "*top*" (label "top")) (effect-buffer "*bottom*" (label "bottom"))"#)
+        .unwrap();
+    editor.runtime_mut().eval_str(layout).unwrap();
+    editor.refresh_runtime_side_effects();
+    let bottom = |editor: &mut Editor, rows: u16| {
+        editor.update_tile_rects(100, rows);
+        let id = editor.tile_showing_buffer_named("*bottom*").unwrap();
+        editor.tile_rect(id).unwrap()
+    };
+    let near = |height: f32, rows: f32| assert!((height - rows).abs() < 0.6, "{height} is not {rows}");
+    near(bottom(&mut editor, 40).height, 10.0);
+    near(bottom(&mut editor, 60).height, 10.0);
+    // Never past its share: a short window leaves the top its own.
+    near(bottom(&mut editor, 12).height, 7.2);
+
+    let top = bottom(&mut editor, 40).row;
+    assert!(editor.begin_tile_resize_drag(50.0, top, 0));
+    for kind in [MouseEventKind::Drag(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        editor.handle_tile_resize_drag(mouse_event(kind, 50, 20), 50.0, 20.0);
+    }
+    let dragged = bottom(&mut editor, 40).height;
+    assert!(dragged > 18.0, "{dragged}");
+    editor.runtime_mut().eval_str(layout).unwrap();
+    editor.refresh_runtime_side_effects();
+    near(bottom(&mut editor, 40).height, dragged);
+}
+
 #[test]
 fn tile_expand_edge_pulls_collapsed_pane_back_and_hands_off_drag() {
     let runtime = Runtime::new();

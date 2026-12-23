@@ -189,7 +189,8 @@ fn report(editor: &mut Editor, result: Result<String, String>) {
 /// (the mixer's clip stop, `stop-track-cell!`) a cell of the current scene
 /// stops its lane too, at the payload's `:quantize`: unquantized at once,
 /// else the cell clears now and a `TrackStop` launch silences the lane at
-/// the boundary. Returns the status to report. The live handler and the
+/// the boundary. While the arrangement plays, the stop hands the track back
+/// to it at once instead, and no cell changes. Returns the status to report. The live handler and the
 /// capture harness both run it.
 pub(crate) fn clear_scene_cell_command(app: &mut app::App, payload: Value) -> Result<String, String> {
     let payload = scene_cell_by_ids(app, payload).map_err(|error| format!("clear-scene-cell: {error}"))?;
@@ -203,16 +204,13 @@ pub(crate) fn clear_scene_cell_command(app: &mut app::App, payload: Value) -> Re
     let current = scene == app.state.current_scene_index();
     let mut quantize = LaunchQuantize::Off;
     if stop {
-        // During song playback authority the current scene's cells are the
-        // arrangement's rows: clearing one would retroactively silence the
-        // lane wherever a row resolves this scene (the same reason
-        // `set-scene-cell` delegates to an override launch).
-        if current && app.song_playback_authority_active() {
-            return Err("Clip stop is unavailable while the song plays".to_string());
-        }
-        // A capture records launches, and has no "this lane stops" event.
-        if app.pending_capture_active() {
-            return Err("Clip stop is unavailable while an arrangement capture records".to_string());
+        // Over the playing arrangement a clip is an override: stopping it
+        // hands the track back to the timeline, as the arrangement's lit
+        // override tile and an audio track's stop do. The scene keeps its
+        // cell: its cells are the arrangement's rows, and clearing one would
+        // silence the lane wherever a row resolves this scene.
+        if current && (app.song_playback_authority_active() || app.pending_capture_active()) {
+            return app.set_arrangement_hold(track, true);
         }
         quantize = payload_launch_quantize(&payload, app.state.is_playing())?;
     }
@@ -1164,6 +1162,23 @@ pub(super) fn handle(
                 report(editor, queued);
                 return;
             }
+            // Unquantized over the playing arrangement: the scheduler
+            // switches the lane at its frontier, and no other track's hits
+            // are dropped.
+            if app.song_playback_authority_active() {
+                let target = PatternLaunchTarget::TrackPattern { track, pattern: pattern_id };
+                match app.try_queue_live_pattern_launch(&target) {
+                    Ok(true) => {
+                        report(editor, Ok(format!("Track {}: clip {pattern_id}", app.track_number(track))));
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        report(editor, Err(format!("Track pattern launch failed: {error:?}")));
+                        return;
+                    }
+                }
+            }
             let launched = app.state.launch_track_pattern(
                 track,
                 PatternId(pattern_id),
@@ -1198,6 +1213,9 @@ pub(super) fn handle(
             // claim a lane, take lanes included) and record the launch into
             // an active arrangement capture.
             app.observe_manual_clip_launch(track, PatternId(pattern_id));
+            // Stopped too: the pattern plays over whatever is arranged there
+            // from the next Play (the arrangement's override tile).
+            app.state.latch_song_manual_override([track]);
             app.clear_session_clip_edit_focus_for_track(track);
 
             let ct = current_track_for_app(&mut app, &current_track).unwrap_or(track);

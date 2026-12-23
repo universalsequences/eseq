@@ -1619,6 +1619,45 @@ impl ProjectScenes {
         ids
     }
 
+    /// Per track, the patterns only their own entry saves: every one the
+    /// mixer shows that neither a scene cell nor a rack clip holds. One a
+    /// rack clip holds is still listed where `arrangement` plays it: an
+    /// arrangement clip can name a scene cell's pattern or a loose one, not
+    /// a rack clip's.
+    pub(crate) fn loose_patterns(
+        &self,
+        arrangement: &super::ProjectArrangement,
+        num_tracks: usize,
+    ) -> Vec<Vec<PatternId>> {
+        (0..num_tracks)
+            .map(|track| {
+                let in_rack_clip = |id: PatternId| {
+                    self.rack_banks.iter().any(|bank| {
+                        bank.members.iter().position(|member| *member == track).is_some_and(|at| {
+                            bank.clips.iter().any(|clip| clip.cells.get(at) == Some(&Some(id)))
+                        })
+                    })
+                };
+                let arranged = |id: PatternId| {
+                    arrangement
+                        .track_lanes
+                        .get(track)
+                        .is_some_and(|lane| lane.iter().any(|clip| clip.pattern_id == Some(id.0)))
+                };
+                self.visible_pattern_ids(track)
+                    .into_iter()
+                    .filter(|id| {
+                        !self
+                            .scenes
+                            .iter()
+                            .any(|scene| scene.cells.get(track).copied().flatten() == Some(*id))
+                    })
+                    .filter(|id| !in_rack_clip(*id) || arranged(*id))
+                    .collect()
+            })
+            .collect()
+    }
+
     fn is_visible_pattern(&self, track: usize, id: PatternId) -> bool {
         let Some(pool) = self.track_pools.get(track) else {
             return false;

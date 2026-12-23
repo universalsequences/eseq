@@ -447,8 +447,8 @@ impl SequencerState {
         crate::quantized_launch::QuantizedLaunchToken,
         crate::quantized_launch::QuantizedLaunchSubmitError,
     > {
-        // Session-mode quantized launches are applied by the scheduler
-        // itself (chunk split at the boundary, song-row semantics), which
+        // Quantized launches are applied by the scheduler itself (chunk
+        // split at the boundary, song-row semantics), which
         // needs the target prebuilt as a snapshot. A failed preflight falls
         // back to the legacy control-side apply so the launch error still
         // surfaces at the boundary.
@@ -488,15 +488,13 @@ impl SequencerState {
         )
     }
 
-    /// The prebuilt snapshot a scheduler-applied launch carries: only during
-    /// session playback (the scheduler applies launches only there). `None`
-    /// when stopped, during song playback, or when the target does not
-    /// preflight.
+    /// The prebuilt snapshot a scheduler-applied launch carries. `None` when
+    /// stopped or when the target does not preflight.
     pub fn session_launch_snapshot(
         &self,
         target: &crate::quantized_launch::PatternLaunchTarget,
     ) -> Option<Arc<SequencerSnapshot>> {
-        if !self.is_playing() || self.song_playback.shared().is_active() {
+        if !self.is_playing() {
             return None;
         }
         self.preflight_pattern_launch_snapshot(target)
@@ -830,6 +828,25 @@ impl SequencerState {
     /// patterns are inserted into the freshly rebuilt pattern pools with new
     /// pool ids; take ids are restored verbatim (song overrides reference
     /// them by stable id).
+    /// Add the patterns no scene plays to `track`'s rebuilt pool, in order,
+    /// each with its name and clip slot. Returns their ids.
+    pub(crate) fn install_loose_patterns(
+        &self,
+        patterns: Vec<(usize, Option<usize>, String, TrackPatternData)>,
+    ) -> Vec<Option<PatternId>> {
+        let mut scenes = self.pattern.scenes.lock().unwrap();
+        patterns
+            .into_iter()
+            .map(|(track, slot, name, data)| {
+                let pool = scenes.track_pools.get_mut(track)?;
+                let id = pool.insert(data);
+                pool.slots.insert(id, slot);
+                pool.set_name(id, name);
+                Some(id)
+            })
+            .collect()
+    }
+
     pub(crate) fn install_project_arrangement(
         &self,
         scene_cell_presence: &[Vec<bool>],
@@ -1026,10 +1043,11 @@ impl SequencerState {
             Vec<(u64, String, i32)>,
             Vec<(u64, String, i32)>,
             Option<(u64, u64)>,
+            Vec<(PatternId, (u64, u64))>,
         )],
     ) {
         let mut scenes = self.pattern.scenes.lock().unwrap();
-        for (track, (cells, patterns, takes, carriers, patch_meta, mix_meta, track_refs)) in
+        for (track, (cells, patterns, takes, carriers, patch_meta, mix_meta, track_refs, loose)) in
             track_sounds.iter().enumerate()
         {
             if track >= scenes.track_pools.len() {
@@ -1039,19 +1057,17 @@ impl SequencerState {
             let mut mix_map: HashMap<u64, MixId> = HashMap::new();
             // Patterns first: they carry the content, so their minted
             // entities become the canonical ones.
-            for (scene_idx, file_refs) in patterns.iter().enumerate() {
-                let Some((file_patch, file_mix)) = *file_refs else {
-                    continue;
-                };
-                let Some(pattern_id) = scenes
-                    .scenes
-                    .get(scene_idx)
-                    .and_then(|scene| scene.cells.get(track))
-                    .copied()
-                    .flatten()
-                else {
-                    continue;
-                };
+            let cell_patterns: Vec<_> = patterns
+                .iter()
+                .enumerate()
+                .filter_map(|(scene_idx, file_refs)| {
+                    let id = (*scenes.scenes.get(scene_idx)?.cells.get(track)?)?;
+                    Some((id, (*file_refs)?))
+                })
+                .collect();
+            for (pattern_id, (file_patch, file_mix)) in
+                cell_patterns.into_iter().chain(loose.iter().copied())
+            {
                 let Some(pool) = scenes.track_pools.get_mut(track) else {
                     continue;
                 };

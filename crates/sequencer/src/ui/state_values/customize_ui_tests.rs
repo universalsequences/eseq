@@ -153,6 +153,35 @@ fn customize_lists_the_mixer_clip_knob_under_its_module_and_edits_resize_the_mix
     );
 }
 
+/// View > Bright Arrangement Clips flips the knob both ways and saves it,
+/// unless other tweaks wait unsaved in the dialog.
+#[test]
+fn the_bright_clips_menu_item_flips_its_knob_and_saves_it() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    let saves = |editor: &mut eseqlisp::Editor| {
+        editor
+            .drain_host_commands()
+            .into_iter()
+            .filter(|command| {
+                matches!(command, eseqlisp::host::HostCommand::Custom { name, .. } if name == "save-custom-values")
+            })
+            .count()
+    };
+    saves(&mut editor);
+    let checked = "(eseq.application-menus/bright-clips?)";
+    let toggle = "(eseq.application-menus/toggle-bright-clips)";
+    assert_eq!(eval(&mut editor, checked), Value::Bool(false));
+    eval(&mut editor, toggle);
+    assert_eq!(eval(&mut editor, checked), Value::Bool(true));
+    assert_eq!(saves(&mut editor), 1);
+    // The host clears the flag once it has saved.
+    eval(&mut editor, "(set! eseq.customize/customize-dirty false)");
+    eval(&mut editor, "(eseq.customize/set-knob \"eseq.mixer/track-strip-width\" 14)");
+    eval(&mut editor, toggle);
+    assert_eq!(eval(&mut editor, checked), Value::Bool(false));
+    assert_eq!(saves(&mut editor), 0, "other unsaved tweaks are not saved along");
+}
+
 #[test]
 fn customize_lists_overrides_by_module_and_a_module_toggle_reverts_to_factory() {
     let mut editor = full_grid_editor_for_scroll_tests();

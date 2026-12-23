@@ -631,6 +631,9 @@ impl SchedulerDriver {
         // thread can stamp immediate launches with a
         // scheduler-derived audible beat (song capture, spec 8.2).
         state.set_scheduler_rendered_beats(rendered_total_beats);
+        self.lookahead_state.quantized_launches.set_grid_origin(
+            self.lookahead_state.song.as_ref().map_or(0.0, |song| song.song_beat_at(0.0)),
+        );
         state.quantized_launches().process_scheduler(
             &mut self.lookahead_state.quantized_launches,
             rendered_total_beats,

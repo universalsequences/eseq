@@ -823,9 +823,6 @@ impl App {
         len_steps: f64,
         merge_key: crate::app::history::MergeKey,
     ) -> Result<(), String> {
-        if self.song_edits_locked() {
-            return Err(super::song_edit::SONG_EDITS_LOCKED_ERROR.to_string());
-        }
         if !len_steps.is_finite() {
             return Err("Take length must be finite".to_string());
         }
@@ -933,9 +930,6 @@ impl App {
     /// pool and every arrangement clip playing it is removed, so those spans
     /// go silent. One undo entry restores both.
     pub fn song_take_delete(&mut self, track: usize, take_id: u64) -> Result<(), String> {
-        if self.song_edits_locked() {
-            return Err(super::song_edit::SONG_EDITS_LOCKED_ERROR.to_string());
-        }
         let take_id = TakeId(take_id);
         let scenes_before = self.capture_synchronized_scene_structure_state()?;
         let arrangement_before = self.state.committed_arrangement();
@@ -1002,9 +996,6 @@ impl App {
         start_beat: f64,
         end_beat: f64,
     ) -> Result<(TakeId, ClipId), String> {
-        if self.song_edits_locked() {
-            return Err(super::song_edit::SONG_EDITS_LOCKED_ERROR.to_string());
-        }
         if !start_beat.is_finite()
             || !end_beat.is_finite()
             || start_beat < 0.0
@@ -1123,9 +1114,6 @@ impl App {
         start_beat: f64,
         end_beat: f64,
     ) -> Result<TakeId, String> {
-        if self.song_edits_locked() {
-            return Err(super::song_edit::SONG_EDITS_LOCKED_ERROR.to_string());
-        }
         if !start_beat.is_finite() || !end_beat.is_finite() || start_beat < 0.0 {
             return Err("conversion region beats must be finite and non-negative".to_string());
         }

@@ -367,6 +367,16 @@ impl std::ops::DerefMut for TileTree {
     }
 }
 
+/// A stacked child's starting height (`:start-height`): at most `rows`, so it
+/// is content-sized in a tall window. It holds while the split still has the
+/// `ratio` its layout named; any resize gives it another.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StartHeight {
+    pub child: SplitSide,
+    pub rows: f32,
+    pub ratio: f32,
+}
+
 pub struct TileSplit {
     pub id: TileId,
     pub dir: SplitDir,
@@ -375,6 +385,8 @@ pub struct TileSplit {
     /// Stable opt-in identity used to restore a user-resized ratio when a
     /// declarative layout is rebuilt.
     pub remember_key: Option<String>,
+    /// How tall a child starts, until this split is given another ratio.
+    pub start_height: Option<StartHeight>,
     pub a: Box<TileNode>,
     pub b: Box<TileNode>,
 }
@@ -721,10 +733,10 @@ mod tests {
     fn a_leaf_moves_whole_beside_another() {
         let leaf = |id, buffer| TileNode::Leaf(TileLeaf::new(id, buffer));
         let mut tree = TileNode::Split(TileSplit {
-            id: 10, dir: SplitDir::Vertical, ratio: 0.5, gap: 1.0, remember_key: None,
+            id: 10, dir: SplitDir::Vertical, ratio: 0.5, gap: 1.0, remember_key: None, start_height: None,
             a: Box::new(leaf(1, 0)),
             b: Box::new(TileNode::Split(TileSplit {
-                id: 11, dir: SplitDir::Horizontal, ratio: 0.5, gap: 1.0, remember_key: None,
+                id: 11, dir: SplitDir::Horizontal, ratio: 0.5, gap: 1.0, remember_key: None, start_height: None,
                 a: Box::new(leaf(2, 1)),
                 b: Box::new(leaf(3, 2)),
             })),
@@ -862,14 +874,14 @@ mod tests {
             dir: SplitDir::Horizontal,
             ratio: 0.05,
             gap: 1.0,
-            remember_key: None,
+            remember_key: None, start_height: None,
             a: Box::new(TileNode::Leaf(transport)),
             b: Box::new(TileNode::Split(TileSplit {
                 id: 11,
                 dir: SplitDir::Horizontal,
                 ratio: 0.95,
                 gap: 1.0,
-                remember_key: None,
+                remember_key: None, start_height: None,
                 a: Box::new(TileNode::Leaf(sequencer)),
                 b: Box::new(TileNode::Leaf(fx)),
             })),
@@ -926,14 +938,14 @@ mod tests {
             dir: SplitDir::Horizontal,
             ratio: 0.5,
             gap: 1.0,
-            remember_key: None,
+            remember_key: None, start_height: None,
             a: Box::new(TileNode::Leaf(sequencer)),
             b: Box::new(TileNode::Split(TileSplit {
                 id: 11,
                 dir: SplitDir::Horizontal,
                 ratio: 0.5,
                 gap: 1.0,
-                remember_key: None,
+                remember_key: None, start_height: None,
                 a: Box::new(TileNode::Leaf(mixer)),
                 b: Box::new(TileNode::Leaf(fx)),
             })),
@@ -1556,7 +1568,7 @@ impl TileNode {
                     dir,
                     ratio: 0.5,
                     gap: 0.0,
-                    remember_key: None,
+                    remember_key: None, start_height: None,
                     a: Box::new(TileNode::Leaf(existing_leaf)),
                     b: Box::new(TileNode::Leaf(new_leaf)),
                 });
@@ -1650,7 +1662,7 @@ impl TileNode {
                     dir: edge.split_dir(),
                     ratio: 0.5,
                     gap,
-                    remember_key: None,
+                    remember_key: None, start_height: None,
                     a: Box::new(TileNode::Leaf(a)),
                     b: Box::new(TileNode::Leaf(b)),
                 });
@@ -1788,6 +1800,33 @@ impl TileSplit {
         ratio.clamp(0.0, 1.0)
     }
 
+    /// The ratio this split shows in `area`: its own, or the one its
+    /// `start_height` asks for, within its children's bounds.
+    pub fn effective_ratio(
+        &self,
+        area: Rect,
+        gap_px_per_unit: f32,
+        cell_w: f32,
+        cell_h: f32,
+    ) -> f32 {
+        let mut ratio = self.ratio;
+        if let Some(start) = self.start_height
+            && start.ratio == self.ratio
+            && self.dir == SplitDir::Horizontal
+        {
+            let gap = gap_to_cells(self.dir, self.gap, gap_px_per_unit, cell_w, cell_h);
+            let content = area.height - gap;
+            if content > 0.0 {
+                let share = start.rows / content;
+                ratio = match start.child {
+                    SplitSide::A => ratio.min(share),
+                    SplitSide::B => ratio.max(1.0 - share),
+                };
+            }
+        }
+        self.clamp_ratio(ratio, area, gap_px_per_unit, cell_w, cell_h)
+    }
+
     /// Divide `area` between children `a` and `b` using the non-destructively
     /// clamped effective ratio so transient small viewports never overwrite the
     /// split's stored target ratio.
@@ -1798,7 +1837,7 @@ impl TileSplit {
         cell_w: f32,
         cell_h: f32,
     ) -> (Rect, Rect) {
-        let ratio = self.clamp_ratio(self.ratio, area, gap_px_per_unit, cell_w, cell_h);
+        let ratio = self.effective_ratio(area, gap_px_per_unit, cell_w, cell_h);
         let gap = gap_to_cells(self.dir, self.gap, gap_px_per_unit, cell_w, cell_h);
         split_rect(area, self.dir, ratio, gap)
     }

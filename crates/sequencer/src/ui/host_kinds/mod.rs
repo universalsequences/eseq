@@ -372,6 +372,8 @@ pub(crate) mod f {
     /// An audio track's session clips as the Clip View edits them
     /// (docs/audio-session-clips-spec.md §7.1), or nil.
     pub(crate) const TRACK_AUDIO_SESSION: FieldKey = (TRACK, "audio-session");
+    /// The region of this track the clip editor shows, or nil: `{:cid :onsets}`.
+    pub(crate) const TRACK_EDITED_REGION: FieldKey = (TRACK, "edited-region");
     /// The source second an audio track's playing session clip is at, or nil.
     pub(crate) const TRACK_SESSION_POSITION: FieldKey = (TRACK, "session-position");
     /// Source second of the shown audio session clip while playing, else -1.
@@ -390,6 +392,8 @@ pub(crate) mod f {
     pub(crate) const TRACK_USED_BANKS: FieldKey = (TRACK, "used-banks");
     pub(crate) const TRACK_GOVERNED: FieldKey = (TRACK, "governed");
     pub(crate) const TRACK_LATCHED: FieldKey = (TRACK, "latched");
+    pub(crate) const TRACK_HELD: FieldKey = (TRACK, "held");
+    pub(crate) const TRACK_OVERRIDING: FieldKey = (TRACK, "overriding");
     pub(crate) const TRACK_PAD: FieldKey = (TRACK, "pad");
     pub(crate) const TRACK_MIDI_DEVICES: FieldKey = (TRACK, "midi-devices");
     pub(crate) const TRACK_VARIANTS: FieldKey = (TRACK, "variants");
@@ -992,6 +996,8 @@ pub(crate) mod f {
     pub(crate) const SONG_LOOP_START: FieldKey = (SONG, "loop-start");
     pub(crate) const SONG_LOOP_END: FieldKey = (SONG, "loop-end");
     pub(crate) const SONG_MANUAL_LATCH: FieldKey = (SONG, "manual-latch");
+    pub(crate) const SONG_OVERRIDING: FieldKey = (SONG, "overriding");
+    pub(crate) const SONG_PLAY_LAUNCHES: FieldKey = (SONG, "play-launches");
     pub(crate) const SONG_SCENE_LATCHED: FieldKey = (SONG, "scene-latched");
     pub(crate) const SONG_EDIT_ERROR: FieldKey = (SONG, "edit-error");
     pub(crate) const SONG_CAPTURE_FAILED: FieldKey = (SONG, "capture-failed");
@@ -1012,6 +1018,7 @@ pub(crate) mod f {
     pub(crate) const PENDING_LANE_TRACK: FieldKey = (PENDING_LANE, "track");
     pub(crate) const PENDING_LANE_START: FieldKey = (PENDING_LANE, "start");
     pub(crate) const PENDING_LANE_END: FieldKey = (PENDING_LANE, "end");
+    pub(crate) const PENDING_LANE_GROWING: FieldKey = (PENDING_LANE, "growing");
     pub(crate) const PENDING_LANE_NUM_STEPS: FieldKey = (PENDING_LANE, "num-steps");
     pub(crate) const PENDING_LANE_LENGTH: FieldKey = (PENDING_LANE, "length");
     pub(crate) const PENDING_LANE_EVENTS: FieldKey = (PENDING_LANE, "events");
@@ -1541,6 +1548,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_INPUT_PEAK, ":number", Model),
     (f::TRACK_AUDIO_RECORDING, ":any", Model),
     (f::TRACK_AUDIO_SESSION, ":any", Model),
+    (f::TRACK_EDITED_REGION, ":any", Model),
     (f::TRACK_SESSION_POSITION, ":any", Model),
     (f::TRACK_SHOWN_SESSION_POSITION, ":number", Model),
     (f::TRACK_SESSION_PROGRESS, ":any", Model),
@@ -1555,6 +1563,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_USED_BANKS, "(list-of bank)", Model),
     (f::TRACK_GOVERNED, ":int", Model),
     (f::TRACK_LATCHED, ":bool", Live),
+    (f::TRACK_HELD, ":bool", Model),
+    (f::TRACK_OVERRIDING, ":int", Model),
     // Drum racks (`racks`): the pads, grooves and pool at the rack sync
     // (the groups, the pool and the instances moved), the rack clips at the
     // rack clip sync (the scenes moved); `armed` and `triggered` live.
@@ -1656,6 +1666,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::SONG_LOOP_START, ":number", Model),
     (f::SONG_LOOP_END, ":number", Model),
     (f::SONG_MANUAL_LATCH, ":bool", Live),
+    (f::SONG_OVERRIDING, ":bool", Model),
+    (f::SONG_PLAY_LAUNCHES, ":bool", Model),
     (f::SONG_SCENE_LATCHED, ":bool", Live),
     (f::SONG_EDIT_ERROR, ":string", Model),
     (f::SONG_CAPTURE_FAILED, ":bool", Model),
@@ -1680,6 +1692,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PENDING_LANE_TRACK, "track", Model),
     (f::PENDING_LANE_START, ":number", Model),
     (f::PENDING_LANE_END, ":number", Model),
+    (f::PENDING_LANE_GROWING, ":bool", Model),
     (f::PENDING_LANE_NUM_STEPS, ":int", Model),
     (f::PENDING_LANE_LENGTH, ":number", Model),
     (f::PENDING_LANE_EVENTS, "(list-of (list-of :number))", Model),
@@ -3310,6 +3323,7 @@ impl HostKinds {
         sync_phase("sync-song-pushed", || self.sync_song_pushed(&mut pusher, app));
         sync_phase("sync-song-pending", || self.sync_song_pending(&mut pusher, app));
         sync_phase("sync-governed", || self.sync_governed(&mut pusher, app));
+        sync_phase("sync-overriding", || self.sync_overriding(&mut pusher, app));
         let note_syncs = self.shared.borrow().notes.syncs;
         sync_phase("sync-piano-roll", || self.sync_piano_roll(&mut pusher, app));
         sync_phase("sync-graph-model", || self.sync_graph_model(&mut pusher, app));

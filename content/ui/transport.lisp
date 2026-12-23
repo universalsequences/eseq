@@ -66,7 +66,7 @@
 (import eseq.application-menus)
 (import eseq.materials)
 
-(export transport-stop
+(export back-to-arrangement-icon back-to-arrangement! transport-stop
         seq-set-scene-launch-quantize
         seq-set-record-quantize
         seq-switch-pattern
@@ -623,45 +623,38 @@
             (max (max d1 d2) d3)))
         (material :color fg-col)))))
 
-;; Back to Arrangement: a theme-accent tile with a play triangle
-;; and three arrangement lanes beside it. Lights the moment a manual launch
-;; overrides the arrangement; fully transparent while nothing is latched.
+;; Back to Arrangement (above the arrangement's track headers, not in the
+;; transport): their override tile for every track at once. A light tile with
+;; the timeline's staggered clips while anything
+;; plays over the timeline, and just the faint clips while nothing does.
 (defwidget back-to-arrangement-icon
   :width 2.5 :height 1.8
-  :paint-margin 0.5
   :state (active)
   :shader
-  (if (= active 1)
+  (let ((ink (if (= active 1) (rgba 0.10 0.10 0.12 1.0)
+               (rgba 0.62 0.62 0.68 (if hit/hover 0.65 0.40)))))
     (sdf/layer
-      
-      (sdf/fill (sdf/rounded-rect (* 0.65 height) (* 0.65 height) 0.5)
-        (material
-          :lighting (lighting :edge-min -0.1015 :edge-max 0.9413
-            :light (vec3 -0.31 -0.851 1.3) :shininess 51.0)
-          :color
-          (eseq.materials/color-cell :arrangement-return-base :black)
-          ))      
-      (sdf/fill (sdf/rounded-rect (* 0.62 height) (* 0.62 height) 0.47)
-        (material
-          :lighting (lighting :edge-min -0.1015 :edge-max 0.9413
-            :light (vec3 -0.31 -0.851 1.3) :shininess 51.0)
-          :color
-          (+  (* 0.8 (eseq.materials/color-cell :arrangement-return-base :arrangement-return-base)) (rgba 0 0 0 0.2))
-          ))
-      (sdf/fill
-        (let ((p1x -0.54) (p1y -0.3) (p2x -0.54) (p2y 0.3) (p3x -0.09) (p3y 0.0))
-          (let ((d1 (- (* (- p2x p1x) (- y p1y)) (* (- p2y p1y) (- x p1x))))
-              (d2 (- (* (- p3x p2x) (- y p2y)) (* (- p3y p2y) (- x p2x))))
-              (d3 (- (* (- p1x p3x) (- y p3y)) (* (- p1y p3y) (- x p3x)))))
-            (max (max d1 d2) d3)))
-        (material :color :arrangement-return-fg))
-      (sdf/fill (sdf/translate 0.33 -0.24 (sdf/rounded-rect 0.24 0.05 0.03))
-        (material :color :arrangement-return-fg))
-      (sdf/fill (sdf/translate 0.33 0.0 (sdf/rounded-rect 0.24 0.05 0.03))
-        (material :color :arrangement-return-fg))
-      (sdf/fill (sdf/translate 0.33 0.24 (sdf/rounded-rect 0.24 0.05 0.03))
-        (material :color :arrangement-return-fg)))
-    (rgba 0 0 0 0)))
+      (sdf/fill (sdf/rounded-rect (* 0.94 width) (* 0.70 height) 0.4)
+        (material :color
+          (if (= active 1)
+            (if hit/hover (rgba 0.96 0.96 0.98 1.0) (rgba 0.84 0.84 0.88 1.0))
+            (rgba 0 0 0 0))))
+      (sdf/fill (sdf/translate -0.20 -0.30 (sdf/rounded-rect 0.36 0.09 0.05))
+        (material :color ink))
+      (sdf/fill (sdf/translate 0.20 0.0 (sdf/rounded-rect 0.36 0.09 0.05))
+        (material :color ink))
+      (sdf/fill (sdf/translate -0.06 0.30 (sdf/rounded-rect 0.36 0.09 0.05))
+        (material :color ink)))))
+
+;; Every track follows the timeline again. Where Play would launch the scene
+;; (nothing arranged at the cursor), the lit tracks are held off it as well,
+;; so that every tile goes dark.
+(def back-to-arrangement! ()
+  (when song.overriding
+    (when song.play-launches
+      (each (filter |t| (not (= t.overriding 0)) (eseq.kinds/tracks)) |t|
+        (set! t.held true)))
+    (when song.manual-latch (set! song.manual-latch false))))
 
 (defwidget rec-icon
   :width 2.5 :height 1.9
@@ -1104,8 +1097,8 @@
            "Record into arrangement: takes, audio, and scene/clip launches"
            "Record into patterns: overdub playing patterns (no arrangement recording)")))
 
-;; Pattern: a row of steps over a second (a loop of steps). Take: staggered
-;; lane bars (clips on an arrangement timeline).
+;; Pattern: a bar of steps, on and off. Take: staggered clips on an
+;; arrangement's lanes. Both fill the same square, in the same weight.
 (defwidget record-target-icon
   :width 3.0 :height 2.0
   :paint-margin 0.5
@@ -1113,29 +1106,21 @@
   :shader
   (if (= take 1)
     (sdf/layer
-      (sdf/fill (sdf/translate -0.256 -0.32 (sdf/rounded-rect 0.416 0.112 0.064))
+      (sdf/fill (sdf/translate -0.22 -0.33 (sdf/rounded-rect 0.38 0.11 0.09))
         (material :color :clock-fg))
-      (sdf/fill (sdf/translate 0.224 0 (sdf/rounded-rect 0.48 0.112 0.064))
+      (sdf/fill (sdf/translate 0.2 0 (sdf/rounded-rect 0.4 0.11 0.09))
         (material :color :clock-fg))
-      (sdf/fill (sdf/translate -0.096 0.32 (sdf/rounded-rect 0.32 0.112 0.064))
+      (sdf/fill (sdf/translate -0.06 0.33 (sdf/rounded-rect 0.34 0.11 0.09))
         (material :color :clock-fg)))
     (sdf/layer
-      (sdf/fill (sdf/translate -0.48 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+      (sdf/fill (sdf/translate -0.54 0 (sdf/rounded-rect 0.13 0.37 0.1))
         (material :color :clock-fg))
-      (sdf/fill (sdf/translate -0.16 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate 0.16 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate 0.48 -0.176 (sdf/rounded-rect 0.112 0.112 0.04))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate -0.48 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+      (sdf/fill (sdf/translate -0.18 0 (sdf/rounded-rect 0.13 0.37 0.1))
         (material :color :transport-led-dim))
-      (sdf/fill (sdf/translate -0.16 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
+      (sdf/fill (sdf/translate 0.18 0 (sdf/rounded-rect 0.13 0.37 0.1))
         (material :color :clock-fg))
-      (sdf/fill (sdf/translate 0.16 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
-        (material :color :transport-led-dim))
-      (sdf/fill (sdf/translate 0.48 0.176 (sdf/rounded-rect 0.112 0.112 0.04))
-        (material :color :clock-fg)))))
+      (sdf/fill (sdf/translate 0.54 0 (sdf/rounded-rect 0.13 0.37 0.1))
+        (material :color :transport-led-dim)))))
 
 (def record-target-toggle (key width height)
   (subtree :key key
@@ -1209,19 +1194,6 @@
             )
           )
         )
-      ;; Back to Arrangement (unified-transport spec; Ableton semantics):
-      ;; lights the moment a manual launch overrides the arrangement,
-      ;; SURVIVES transport stop, and clicking hands the latched lanes
-      ;; back to the arrangement. The box is ALWAYS laid out (the icon
-      ;; binds the latch, so a flip only repaints); the icon is
-      ;; transparent while nothing is latched, and the click guards at
-      ;; event time.
-      (subtree :key "transport-back-to-arrangement"
-        (box :debug-name "transport-back-to-arrangement"
-          :width 3.0 :height 2.0
-          :style transport-icon-style
-          :on-click |x y r| (when song.manual-latch (set! song.manual-latch false))
-          (back-to-arrangement-icon :width 3.0 :height 2.0 :active #'song.manual-latch)))
       (box :width 0.5))))
 
 ;; Hidden-drag takeover guard (as in step-param-grid): ignore a single large
@@ -1886,15 +1858,7 @@
       (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
         :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
         (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))
-      (record-target-toggle "titlebar-record-target" 2.97 2.03)
-      ;; Back to Arrangement: lit while a manual launch overrides the
-      ;; arrangement; a click hands the latched lanes back. Always laid
-      ;; out, so lighting it does not move the row.
-      (box :debug-name "titlebar-back-to-arrangement"
-        :width 2.97 :height 2.03
-        :style transport-icon-style
-        :on-click |x y r| (when song.manual-latch (set! song.manual-latch false))
-        (back-to-arrangement-icon :width 2.97 :height 2.03 :active #'song.manual-latch)))))
+      (record-target-toggle "titlebar-record-target" 2.97 2.03))))
 
 ;; The scenes panel: the playing scene's name, the viewed bank's pads (one
 ;; "add" pad after the last) and the banks.

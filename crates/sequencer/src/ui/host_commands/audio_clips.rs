@@ -113,7 +113,7 @@ pub(crate) fn parse_quantize(name: &str) -> Option<LaunchQuantize> {
     }
 }
 
-fn map_pair(map: &Map, key: &str) -> Option<(f64, f64)> {
+pub(super) fn map_pair(map: &Map, key: &str) -> Option<(f64, f64)> {
     value_pair(&map.get(key)?.borrow())
 }
 
@@ -269,7 +269,7 @@ fn clip_value(clip: &AudioClip) -> Value {
     Value::Map(map)
 }
 
-fn parse_edge_mode(map: &Map) -> EdgeMode {
+pub(super) fn parse_edge_mode(map: &Map) -> EdgeMode {
     match map_string(map, "edge").as_deref() {
         Some("zero-cross" | "zero_cross") => EdgeMode::ZeroCross,
         Some("hard-cut" | "hard_cut" | "hard") => EdgeMode::HardCut,

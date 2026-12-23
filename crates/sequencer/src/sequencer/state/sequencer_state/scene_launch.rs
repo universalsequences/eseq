@@ -361,6 +361,26 @@ impl SequencerState {
         names: &[String],
         instrument_types: &[InstrumentType],
     ) -> bool {
+        self.launch_track_pattern_with_epoch(
+            track, pattern_id, num_tracks, buffer_ids, sample_rates, names, instrument_types, true,
+        )
+    }
+
+    /// `launch_track_pattern`; the control-side mirror of a launch the
+    /// scheduler applied leaves the pattern epoch alone (see
+    /// `launch_scene_mirror`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_track_pattern_with_epoch(
+        &self,
+        track: usize,
+        pattern_id: PatternId,
+        num_tracks: usize,
+        buffer_ids: &[i32],
+        sample_rates: &[u32],
+        names: &[String],
+        instrument_types: &[InstrumentType],
+        bump_pattern_epoch: bool,
+    ) -> bool {
         if track >= num_tracks {
             return false;
         }
@@ -396,7 +416,9 @@ impl SequencerState {
         };
         data.restore_to(self, track);
         self.set_scene_silenced(track, false);
-        self.transport.pattern_epoch.fetch_add(1, Ordering::Relaxed);
+        if bump_pattern_epoch {
+            self.transport.pattern_epoch.fetch_add(1, Ordering::Relaxed);
+        }
         self.publish_scheduler_snapshot();
         true
     }
@@ -604,10 +626,12 @@ impl SequencerState {
                 stop_mask = vec![*track];
                 (self.current_scene_index(), Some(&stop_mask))
             }
-            // Override launches are only scheduled during song playback,
-            // where the scheduler's boundary machinery is inactive — the
-            // legacy control-side apply handles them at the boundary.
-            PatternLaunchTarget::TrackPattern { .. } => return None,
+            // A clip launch is a one-track launch too, of a pool pattern
+            // rather than the scene's cell.
+            PatternLaunchTarget::TrackPattern { track, .. } => {
+                stop_mask = vec![*track];
+                (self.current_scene_index(), Some(&stop_mask))
+            }
         };
         let staged = {
             let scenes = self.pattern.scenes.lock().unwrap();
@@ -626,7 +650,11 @@ impl SequencerState {
                     silenced.push(true);
                     continue;
                 }
-                let cell = scene.cells.get(track).copied().flatten();
+                let cell = match target {
+                    PatternLaunchTarget::TrackPattern { track: launched, pattern }
+                        if *launched == track => Some(PatternId(*pattern)),
+                    _ => scene.cells.get(track).copied().flatten(),
+                };
                 match cell {
                     Some(id) => {
                         let Some(data) = scenes

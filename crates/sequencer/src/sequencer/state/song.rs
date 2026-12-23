@@ -215,6 +215,8 @@ impl SongProjectContext for ProjectScenes {
 pub struct SerializedSongContext {
     pub scene_count: usize,
     pub track_count: usize,
+    /// `(track, id)` of the patterns no scene plays.
+    pub loose_patterns: Vec<(usize, u64)>,
     /// `(take_id, total_len_steps)` per track from the serialized take
     /// pools (takes spec 6.3). Empty for files predating takes.
     pub takes: Vec<Vec<(u64, u32)>>,
@@ -230,7 +232,9 @@ impl SongProjectContext for SerializedSongContext {
     }
 
     fn song_track_pattern_exists(&self, track: usize, pattern_id: u64) -> bool {
-        track < self.track_count && pattern_id >= 1 && pattern_id <= self.scene_count as u64
+        track < self.track_count
+            && ((pattern_id >= 1 && pattern_id <= self.scene_count as u64)
+                || self.loose_patterns.contains(&(track, pattern_id)))
     }
 
     fn song_track_take_len(&self, track: usize, take_id: u64) -> Option<u32> {
@@ -650,6 +654,7 @@ mod tests {
 
     fn ctx() -> SerializedSongContext {
         SerializedSongContext {
+            loose_patterns: Vec::new(),
             scene_count: 3,
             track_count: 2,
             takes: Vec::new(),

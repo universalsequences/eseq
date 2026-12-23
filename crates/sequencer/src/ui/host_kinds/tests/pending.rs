@@ -118,6 +118,7 @@ fn pending_fields_match_the_model() {
         Value::Number(content.scene_events.len() as f64)
     );
     for (i, (start, scene)) in content.scene_events.iter().enumerate() {
+        let scene = scene.expect("a launched scene");
         let code =
             format!("(let ((s (nth song.pending-scenes {i}))) (list s.index s.start s.scene))");
         let expected = format!("(list {i} {start} (nth (scenes) {scene}))");
@@ -148,7 +149,7 @@ fn pending_fields_match_the_model() {
             pattern_events_value(&launch.events)
         );
         let cell = format!("(let ((c (launch-at {i}))) (list c.cell.pid c.cell.track))");
-        let expected = format!("(list {} (track {}))", launch.pattern_id, launch.track);
+        let expected = format!("(list {} (track {}))", launch.pattern_id.expect("a launch"), launch.track);
         assert_eq!(h.eval_7d2(&cell), h.eval_7d2(&expected));
     }
 }
@@ -318,7 +319,7 @@ fn a_scene_reassignment_mid_capture_rebuilds_the_launches_it_expands() {
         "the starting clip names the newly assigned pattern"
     );
     let launch = &h.model_pending().0.track_events[0];
-    assert_eq!(launch.pattern_id, other.0);
+    assert_eq!(launch.pattern_id, Some(other.0));
     assert_eq!(
         h.launch_field(0, "events"),
         pattern_events_value(&launch.events)

@@ -1152,12 +1152,10 @@
 ;; meter/fader so the sequencer remains usable when the mixer is hidden.
 ;; Names and structural edits rebuild only this header. Mute/solo styling
 ;; uses bindings throughout, including the name, so it never rebuilds a tree.
-;; The arrangement draws its track headers with this one (`bare` true).
-;; `toggle`, when given, takes the bare header's spacer slot (the
-;; arrangement's lane collapse disclosure).
-(def track-header (t bare &key (toggle nil))
+;; The arrangement's headers are its own (eseq.arrangement/header-body).
+(def track-header (t bare)
   (subtree :key (str "seqv-track-header-" t.tid)
-    (track-header-body t bare toggle)))
+    (track-header-body t bare)))
 
 ;; A fader over x's (a track's or a bus's) stereo level meter, keyed `key`.
 (def volume-meter (key x on-click on-drag)
@@ -1231,7 +1229,7 @@
 ;; (eseq.effects.track-panels' strip-pattern-settings): they edit the
 ;; selected track.
 
-(def track-header-body (t bare &optional (toggle nil))
+(def track-header-body (t bare)
   (let ((i t.index)
         (c t.color))
     (box :background "seqv-track-container"
@@ -1251,7 +1249,7 @@
           :key (str "arm-" i)
           :active #'t.armed
           :on-click (track-toggle-click t (lambda () (toggle! t.armed))))
-        (if bare (if (= toggle nil) (box :width 1.55) toggle))
+        (if bare (box :width 1.55))
         (header-toggle (str (eseq.kinds/track-number t)) (str "mute-" i) #'t.muted
           :bg :control-on-bg :active-bg :sequencer-toggle-off-bg
           :color :control-on-fg :active-color :gray

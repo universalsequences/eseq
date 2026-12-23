@@ -2179,7 +2179,9 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
          a split's panes; on the root split it is also the margin to the window\n\
          edges unless :outer-gap gives that margin separately. Add :flush true on\n\
          a :buf pane to let that tile run through the outer gap to the window\n\
-         edges it touches while leaving other tiles inset.",
+         edges it touches while leaving other tiles inset. :start-height N on\n\
+         a :buf pane in a :rows split of two shows it at most N rows tall,\n\
+         whatever its ratio, until the split is resized.",
         |args, ctx| {
             let spec_val = args.first().ok_or("set-layout: expected spec argument")?;
             let spec = parse_layout_spec(spec_val).map_err(|e| format!("set-layout: {e}"))?;
@@ -3397,6 +3399,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             min_height: None,
             max_width: None,
             max_height: None,
+            start_height: None,
             collapse_threshold: None,
             on_collapse: None,
             expand_edge: None,
@@ -3426,6 +3429,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
             let mut min_height: Option<f32> = None;
             let mut max_width: Option<f32> = None;
             let mut max_height: Option<f32> = None;
+            let mut start_height: Option<f32> = None;
             let mut collapse_threshold: Option<f32> = None;
             let mut on_collapse = None;
             let mut expand_edge: Option<crate::tile::TileDropEdge> = None;
@@ -3496,6 +3500,11 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                             "max-height" => {
                                 if let Value::Number(n) = &*v {
                                     max_height = Some(*n as f32)
+                                }
+                            }
+                            "start-height" => {
+                                if let Value::Number(n) = &*v {
+                                    start_height = Some((*n as f32).max(0.0))
                                 }
                             }
                             "collapse-threshold" => {
@@ -3585,6 +3594,7 @@ pub(super) fn parse_layout_spec(val: &Value) -> Result<crate::runtime::LayoutSpe
                 min_height,
                 max_width,
                 max_height,
+                start_height,
                 collapse_threshold,
                 on_collapse,
                 expand_edge,

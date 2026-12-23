@@ -24453,45 +24453,6 @@ use panel_kinds_seed::*;
         );
     }
 
-    /// Back to Arrangement button (unified-transport spec; Ableton
-    /// semantics): the box is always laid out, the icon lights (active=1)
-    /// the moment the manual-override latch engages, and goes transparent
-    /// (active=0) when it clears.
-    #[test]
-    fn metal_seq_transport_back_to_arrangement_button_follows_the_latch() {
-        let mut editor = full_grid_editor_for_scroll_tests();
-        editor
-            .runtime_mut()
-            .eval_str(r#"(set-window-buffer "*transport*")"#)
-            .expect("switch to transport buffer");
-        editor.refresh_runtime_side_effects();
-
-        let icon_active = |editor: &mut eseqlisp::Editor| {
-            let layout = editor.widget_layout().expect("transport layout");
-            let button =
-                find_layout_node_by_debug_name(&layout, "transport-back-to-arrangement")
-                    .expect("the back-to-arrangement box is always laid out");
-            assert_finite_nonzero_rect(button, "transport-back-to-arrangement");
-            let icon = button
-                .children
-                .iter()
-                .find_map(|child| {
-                    find_layout_node_by_widget_type(child, "back-to-arrangement-icon")
-                })
-                .expect("latch icon");
-            layout_prop_number(icon, "active")
-        };
-        assert_eq!(icon_active(&mut editor), Some(0.0), "unlit while unlatched");
-
-        set_kind_field(&mut editor, "song", "manual-latch", Value::Bool(true));
-        editor.refresh_runtime_side_effects();
-        assert_eq!(icon_active(&mut editor), Some(1.0), "lit while latched");
-
-        set_kind_field(&mut editor, "song", "manual-latch", Value::Bool(false));
-        editor.refresh_runtime_side_effects();
-        assert_eq!(icon_active(&mut editor), Some(0.0), "unlit again after clearing");
-    }
-
     /// The transport Play controls route through the song transport state
     /// machine: `seq-toggle-play` emits the `song-transport-toggle-play`
     /// custom host command instead of toggling the transport atomic, and the
@@ -26738,7 +26699,7 @@ use panel_kinds_seed::*;
         assert_eq!(
             layout_prop_number(track_lane, "sidebar-width"),
             Some(0.0),
-            "the composed seqv-track-header plays the sidebar role"
+            "the arrangement's own track header plays the sidebar role"
         );
         assert_eq!(
             layout_prop_number(track_lane, "cursor-time"),
@@ -26781,19 +26742,22 @@ use panel_kinds_seed::*;
             find_layout_node_by_stable_key_suffix(&layout, "/track-header-0")
                 .expect("arrangement track header container");
         assert_finite_nonzero_rect(track_header, "arrangement track header container");
+        let card = find_layout_node_by_stable_key_suffix(&layout, "/arr-header-card-0")
+            .expect("the header's card");
         assert_eq!(
-            layout_prop_bool(track_header, "selected"),
+            layout_prop_bool(card, "selected"),
             Some(true),
             "the arrangement header uses the shared reactive track selection"
         );
         assert_eq!(
-            track_header.props.get("selected-background-color"),
+            card.props.get("selected-background-color"),
             Some(&Value::Keyword("mixer-strip-selected-bg".to_string())),
             "the selected arrangement header uses the sequencer row theme color"
         );
         assert!(
-            find_layout_node_by_stable_key(track_header, "seqv-track-header-0").is_some(),
-            "seqv-track-header is reused unchanged inside the selected arrangement header"
+            find_layout_node_by_stable_key(track_header, "arr-track-header-0").is_some()
+                && find_layout_node_by_stable_key(track_header, "seqv-track-header-0").is_none(),
+            "the arrangement draws its own header, not the step sequencer's"
         );
 
         // Shared-axis geometry: every lane spans the identical x-range, no
@@ -26952,7 +26916,9 @@ use panel_kinds_seed::*;
             let layout = editor.widget_layout().unwrap();
             let row = find_layout_node_by_stable_key_suffix(&layout, "/scene-lane").unwrap();
             let lane = find_layout_node_by_widget_type(row, "timeline").unwrap();
-            let col = lane.rect.col + lane.rect.width * 0.125;
+            // Beat 9 of the 64 shown: inside the bar that starts at 8, not on
+            // its edge, which rounding could put in the bar before.
+            let col = lane.rect.col + lane.rect.width * (9.0 / 64.0);
             let row = lane.rect.row + lane.rect.height * 0.8;
             for kind in [crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),
                          crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Right)] {
@@ -27046,9 +27012,11 @@ use panel_kinds_seed::*;
         let layout = editor.widget_layout().expect("arrangement layout");
         let header = find_layout_node_by_stable_key_suffix(&layout, "/track-header-1")
             .expect("track header container");
-        let header_body = find_layout_node_by_stable_key(header, "seqv-track-header-1")
+        let header_body = find_layout_node_by_stable_key(header, "arr-track-header-1")
             .expect("track header body");
-        let header_content = header_body.children.first().expect("track header content");
+        // The lowest row of controls at the default height (pan and sends).
+        let header_content = find_layout_node_by_stable_key_suffix(header_body, "/arr-pan-1")
+            .expect("track header's lowest control row");
         let header_body_bottom = header_body.rect.row + header_body.rect.height;
         let header_content_bottom = header_content.rect.row + header_content.rect.height;
         // The header body's padding is a taste decision (tightened to 0.1);
@@ -27136,13 +27104,15 @@ use panel_kinds_seed::*;
         let layout = editor.widget_layout().expect("arrangement layout");
         let header = find_layout_node_by_stable_key_suffix(&layout, "/track-header-1")
             .expect("track header container");
-        let header_body = find_layout_node_by_stable_key(header, "seqv-track-header-1")
+        let header_body = find_layout_node_by_stable_key(header, "arr-track-header-1")
             .expect("track header body");
         let color_badge = find_layout_node_by_stable_key_suffix(header, "/color-badge-1")
             .expect("color badge inside track header");
         let track_name = find_layout_node_by_stable_key_suffix(header, "/select-1")
             .expect("track name inside track header");
-        let header_content = header_body.children.first().expect("track header content");
+        // The lowest row of controls at the default height (pan and sends).
+        let header_content = find_layout_node_by_stable_key_suffix(header_body, "/arr-pan-1")
+            .expect("track header's lowest control row");
         let header_bottom = header.rect.row + header.rect.height;
         let header_body_bottom = header_body.rect.row + header_body.rect.height;
         let header_content_bottom = header_content.rect.row + header_content.rect.height;
@@ -27747,12 +27717,12 @@ use panel_kinds_seed::*;
             truthy(editor, "(eseq.arrangement/lane-collapsed? (eseq.kinds/track 0))")
         };
 
-        // 4.0 + 2.6 = 6.6 snaps onto the 0.75-cell ladder from 1.75: 6.25.
+        // 3.25 + 2.6 = 5.85 snaps onto the 0.75-cell ladder from 1.75: 5.5.
         drag_bottom_edge(&mut editor, 2.6);
-        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "snapped to {}", height0(&mut editor));
+        assert!((height0(&mut editor) - 5.5).abs() < 1e-6, "snapped to {}", height0(&mut editor));
         assert!(!collapsed0(&mut editor));
         let layout = editor.widget_layout().unwrap();
-        assert!((lane_of(&layout, 0).rect.height - 6.25).abs() < 0.01, "lane follows the drag");
+        assert!((lane_of(&layout, 0).rect.height - 5.5).abs() < 0.01, "lane follows the drag");
         assert!((lane_of(&layout, 1).rect.height as f64 - default_height).abs() < 0.01,
             "other tracks keep their height");
 
@@ -27773,7 +27743,74 @@ use panel_kinds_seed::*;
         editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
         editor.refresh_runtime_side_effects();
         assert!(!collapsed0(&mut editor));
-        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "restored {}", height0(&mut editor));
+        assert!((height0(&mut editor) - 5.5).abs() < 1e-6, "restored {}", height0(&mut editor));
+    }
+
+    /// Every kind of track draws one header: the same controls in the same
+    /// places, with the I/O section shown unless hidden. Arming an audio
+    /// track that has no input brings a hidden one back.
+    #[test]
+    fn metal_seq_arrangement_headers_are_uniform_and_arming_reveals_the_io_section() {
+        let mut editor = arrangement_region_editor(3, &[]);
+        {
+            let rt = editor.runtime_mut();
+            let id = kind_track(rt, 1);
+            set_field(rt, id, "instrument-type", Value::String("audio".into()));
+            rt.run_reactive_cycle();
+        }
+        editor.refresh_runtime_side_effects();
+        let offsets = |layout: &eseqlisp::layout::LayoutNode, i: usize| {
+            let header = find_layout_node_by_stable_key_suffix(layout, &format!("/track-header-{i}"))
+                .expect("track header");
+            ["mute", "solo", "arm", "track-volume-control", "arr-pan"].map(|key| {
+                let node = find_layout_node_by_stable_key_suffix(header, &format!("/{key}-{i}"))
+                    .unwrap_or_else(|| panic!("track {i} header has {key}"));
+                assert_finite_nonzero_rect(node, key);
+                (node.rect.col - header.rect.col, node.rect.row - header.rect.row)
+            })
+        };
+        let assert_uniform = |layout: &eseqlisp::layout::LayoutNode| {
+            for (audio, midi) in offsets(layout, 1).iter().zip(offsets(layout, 0)) {
+                assert!((audio.0 - midi.0).abs() < 0.01 && (audio.1 - midi.1).abs() < 0.01,
+                    "audio and MIDI headers line up: {audio:?} vs {midi:?}");
+            }
+        };
+        let layout = editor.widget_layout().unwrap();
+        assert_uniform(&layout);
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-io-1").is_some(),
+            "a project that says nothing shows the I/O section");
+        editor
+            .runtime_mut()
+            .eval_str("(let ((h eseq.arrangement/arr-header)) (set! h.io false))")
+            .expect("hide the I/O section");
+        editor.refresh_runtime_side_effects();
+        let layout = editor.widget_layout().unwrap();
+        assert_uniform(&layout);
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-io-1").is_none());
+        let lane_col = |layout: &eseqlisp::layout::LayoutNode| {
+            find_layout_node_by_stable_key_suffix(layout, "/track-lane-0").unwrap().rect.col
+        };
+        let closed_col = lane_col(&layout);
+
+        editor
+            .runtime_mut()
+            .register_native("seq-set-record-arm", |_args, _ctx| Ok(Value::Bool(true)));
+        editor
+            .runtime_mut()
+            .eval_str("(eseq.arrangement/toggle-arm! (eseq.kinds/track 1))")
+            .expect("arm the audio track");
+        editor.refresh_runtime_side_effects();
+        let layout = editor.widget_layout().unwrap();
+        for i in 0..3 {
+            let io = find_layout_node_by_stable_key_suffix(&layout, &format!("/arr-io-{i}"))
+                .expect("every track shows the I/O section");
+            assert_finite_nonzero_rect(io, "I/O section");
+        }
+        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-audio-input-1").is_some());
+        assert_uniform(&layout);
+        assert!(lane_col(&layout) > closed_col, "the lanes make room for it");
+        let saved = editor.runtime_mut().eval_str("(eseq.views/saved-state)").unwrap().unwrap();
+        assert!(eseqlisp::vm::format_lisp_value(&saved).contains("eseq.arrangement.show-io"));
     }
 
     /// Arrangement lane collapse and height ride the project's views state
@@ -27811,7 +27848,7 @@ use panel_kinds_seed::*;
             )
             .expect("resize track 2");
         assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6);
-        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "got {}", height(&mut editor, 2));
+        assert!((height(&mut editor, 2) - 6.25).abs() < 1e-6, "got {}", height(&mut editor, 2));
 
         // Save as the host does: printed into ProjectFile::views.
         let saved = editor.runtime_mut().eval_str("(eseq.views/saved-state)").unwrap().unwrap();
@@ -27834,14 +27871,14 @@ use panel_kinds_seed::*;
         editor.refresh_runtime_side_effects();
         assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6, "collapse restored");
         assert!((height(&mut editor, 1) - default_height).abs() < 1e-6);
-        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "height restored");
+        assert!((height(&mut editor, 2) - 6.25).abs() < 1e-6, "height restored");
         let layout = editor.widget_layout().unwrap();
         let lane = find_layout_node_by_widget_type(
             find_layout_node_by_stable_key_suffix(&layout, "/track-lane-2").unwrap(),
             "timeline",
         )
         .unwrap();
-        assert!((lane.rect.height as f64 - 7.0).abs() < 0.01, "the restored height lays out");
+        assert!((lane.rect.height as f64 - 6.25).abs() < 0.01, "the restored height lays out");
 
         // Uncollapsing restores the height the lane had before (the default).
         let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
@@ -34492,6 +34529,36 @@ use panel_kinds_seed::*;
             "*fx* content only has fractional border/padding overflow but smooth scroll changed; tile_id={fx_tile_id}, content_bottom={content_bottom:.3}, viewport={:.3}",
             fx_leaf.widget_viewport_height
         );
+    }
+
+    /// The mixer opens three clip rows tall, whatever the window, and the
+    /// step sequencer gets the rest.
+    #[test]
+    fn the_mixer_opens_three_clip_rows_tall() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        editor
+            .runtime_mut()
+            .eval_str("(do (set! eseq.seq-core-state/mixer-project-show-clips true) (eseq.seq-layout/refresh-current-layout))")
+            .unwrap();
+        editor.refresh_runtime_side_effects();
+        let Some(Value::Number(start)) =
+            editor.runtime_mut().eval_str("(eseq.mixer/tile-start-height)").unwrap()
+        else {
+            panic!("a start height with clips shown");
+        };
+        let mut sequencer = 0.0;
+        for rows in [60, 90] {
+            let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, rows);
+            let height = |name: &str| {
+                let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == name);
+                tile.unwrap_or_else(|| panic!("no {name} tile")).rect.height
+            };
+            let mixer = height("*mixer*");
+            assert!((mixer - start as f32).abs() < 0.6, "{rows} rows: {mixer} is not {start}");
+            let now = height("*sequencer*");
+            assert!(now > sequencer + 15.0, "{rows} rows: {now}");
+            sequencer = now;
+        }
     }
 
     #[test]

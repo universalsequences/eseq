@@ -996,6 +996,29 @@ pub fn stamp_scene_clips(
     from_beat: f64,
     to_beat: f64,
 ) -> Result<(), String> {
+    stamp_scene_lanes(arr, ctx, from_beat, to_beat, false)
+}
+
+/// [`stamp_scene_clips`] for edits of the scene lane (a dropped, changed or
+/// moved scene): a track lane with a take anywhere under a stamped span is
+/// left as it is there, since a take is a performance and not something the
+/// scene can print again.
+pub fn stamp_scene_clips_around_takes(
+    arr: &mut ProjectArrangement,
+    ctx: &dyn SongCompileContext,
+    from_beat: f64,
+    to_beat: f64,
+) -> Result<(), String> {
+    stamp_scene_lanes(arr, ctx, from_beat, to_beat, true)
+}
+
+fn stamp_scene_lanes(
+    arr: &mut ProjectArrangement,
+    ctx: &dyn SongCompileContext,
+    from_beat: f64,
+    to_beat: f64,
+    keep_takes: bool,
+) -> Result<(), String> {
     if !(to_beat > from_beat) {
         return Ok(());
     }
@@ -1008,6 +1031,13 @@ pub fn stamp_scene_clips(
             continue;
         }
         for track in 0..track_count {
+            if keep_takes
+                && arr.track_lanes[track]
+                    .iter()
+                    .any(|clip| clip.take_id.is_some() && clip.start_beat < end && clip.end_beat > start)
+            {
+                continue;
+            }
             occlude_span(arr, ctx, track, start, end)?;
             // A clip-bearing rack's member plays from the rack lane below;
             // a stamped clip here would override it (spec §2.1).
@@ -1098,14 +1128,14 @@ pub fn restamp_changed_scene_spans(
             }
             (_, changed) => {
                 if let Some((run_start, run_end, _)) = run.take() {
-                    stamp_scene_clips(arr, ctx, run_start, run_end)?;
+                    stamp_scene_clips_around_takes(arr, ctx, run_start, run_end)?;
                 }
                 run = changed.map(|now| (start, end, now));
             }
         }
     }
     if let Some((run_start, run_end, _)) = run {
-        stamp_scene_clips(arr, ctx, run_start, run_end)?;
+        stamp_scene_clips_around_takes(arr, ctx, run_start, run_end)?;
     }
     Ok(())
 }
@@ -1642,19 +1672,27 @@ fn apply_lowered_run(
     Ok(())
 }
 
+/// The file id of a track's `index`th loose pattern: after the ids its scene
+/// cells take.
+pub fn loose_pattern_file_id(scene_count: usize, index: usize) -> u64 {
+    (scene_count + index) as u64 + 1
+}
+
 /// Translate a live committed arrangement into the id domain the project
 /// loader rebuilds (spec 10) — the sibling of `song_for_serialization`, with
 /// the same "scene index + 1" mapping and the same refusal to save a
 /// reference the project format cannot persist.
 ///
 /// Pools are reconstructed from scene cells on load, so track `t`'s cell in
-/// scene `j` becomes `PatternId(j + 1)`. A clip referencing a pattern that is
-/// in no scene cell is not persisted by the project format at all, so saving
-/// it is rejected — naming the clip and its track — rather than silently
-/// dropped. Take clips need no mapping: take ids are stable across save/load.
+/// scene `j` becomes `PatternId(j + 1)`, and `loose[t]`
+/// (`ProjectScenes::loose_patterns`) takes the ids after the scenes'
+/// ([`loose_pattern_file_id`]). A clip whose pattern is in neither names
+/// nothing the file holds, so saving it is rejected, naming the clip and its
+/// track, rather than silently dropped. Take clips need no mapping: take ids are stable across save/load.
 pub fn arrangement_for_serialization(
     arrangement: &ProjectArrangement,
     scenes: &ProjectScenes,
+    loose: &[Vec<PatternId>],
 ) -> Result<ProjectArrangement, String> {
     let mut serialized = arrangement.clone();
     for (track, lane) in serialized.track_lanes.iter_mut().enumerate() {
@@ -1664,15 +1702,20 @@ pub fn arrangement_for_serialization(
                 continue;
             };
             let live_id = PatternId(live_raw);
-            let scene_idx = scenes
+            let file_id = scenes
                 .scenes
                 .iter()
                 .position(|scene| scene.cells.get(track).copied().flatten() == Some(live_id))
+                .map(|scene| scene as u64 + 1)
+                .or_else(|| {
+                    let index = loose.get(track)?.iter().position(|id| *id == live_id)?;
+                    Some(loose_pattern_file_id(scenes.scenes.len(), index))
+                })
                 .ok_or_else(|| {
                     format!(
                         "Track {} clip {} (beats {}-{}) references pattern {} which is not \
-                         assigned to any scene cell and cannot be saved; assign it to a scene \
-                         cell or change the clip",
+                         in the track's pattern pool and cannot be saved; delete or change the \
+                         clip",
                         track + 1,
                         idx + 1,
                         clip.start_beat,
@@ -1680,7 +1723,7 @@ pub fn arrangement_for_serialization(
                         live_raw
                     )
                 })?;
-            clip.pattern_id = Some(scene_idx as u64 + 1);
+            clip.pattern_id = Some(file_id);
         }
     }
     // Rack clip ids are stable across save/load, but a reload may reissue a
@@ -1971,7 +2014,7 @@ mod tests {
         let song = compile_ok(&arr, &scenes);
         let first = row_at(&song, 0.0);
         assert_eq!(override_for(first, 1).and_then(|over| over.pattern_id), None);
-        let saved = arrangement_for_serialization(&arr, &scenes).expect("save");
+        let saved = arrangement_for_serialization(&arr, &scenes, &[]).expect("save");
         assert_eq!(saved.rack_lanes[&RACK], vec![rack_clip(1, 8.0, 16.0, b, 0.0)]);
     }
 
@@ -2628,6 +2671,27 @@ mod tests {
         );
     }
 
+    /// A dropped or moved scene never writes over a take: that lane keeps
+    /// what it has under the span, the others get the scene's patterns.
+    #[test]
+    fn stamping_around_takes_leaves_a_take_lane_alone() {
+        let scenes = test_scenes();
+        let mut take = clip(0, 4.0, 12.0, 1);
+        take.pattern_id = None;
+        take.take_id = Some(9);
+        let mut arr = arrangement(vec![ev(0.0, 0)], vec![vec![take], Vec::new()], 16.0);
+        stamp_scene_clips_around_takes(&mut arr, &scenes, 0.0, 16.0).expect("stamps");
+        assert_eq!(arr.track_lanes[0], vec![take]);
+        assert_eq!(arr.track_lanes[1].len(), 1);
+        // Away from the take the lane stamps as usual.
+        arr.scene_lane.push(ev(12.0, 1));
+        stamp_scene_clips_around_takes(&mut arr, &scenes, 12.0, 16.0).expect("stamps");
+        assert_eq!(arr.track_lanes[0].len(), 2);
+        // Placing the scene's patterns outright still replaces it.
+        stamp_scene_clips(&mut arr, &scenes, 0.0, 16.0).expect("stamps");
+        assert!(arr.track_lanes[0].iter().all(|clip| clip.take_id.is_none()));
+    }
+
     /// Stamping TRUNCATES, like every other clip write (spec 14, locked): a
     /// re-stamp replaces whatever is under its span.
     #[test]
@@ -2891,22 +2955,31 @@ mod tests {
         let arr = valid_arrangement();
         // In the rebuilt-shape pools the ids already equal scene index + 1,
         // so serialization is the identity here.
-        let serialized = arrangement_for_serialization(&arr, &scenes).expect("serializable");
+        let serialized = arrangement_for_serialization(&arr, &scenes, &[]).expect("serializable");
         assert_eq!(serialized, arr);
     }
 
     #[test]
-    fn arrangement_for_serialization_rejects_pattern_not_in_any_scene_cell() {
+    fn arrangement_for_serialization_maps_loose_patterns_after_the_scenes() {
         let mut scenes = test_scenes();
         // Fork a pattern into track 1's pool without assigning it to a cell.
         let source = scenes.track_pools[1].get(PatternId(1)).unwrap();
         let orphan = scenes.track_pools[1].insert(source);
         let mut arr = valid_arrangement();
         arr.track_lanes[1] = vec![clip(1, 16.0, 24.0, orphan.0)];
-        let err = arrangement_for_serialization(&arr, &scenes).unwrap_err();
+        // Saved as a loose pattern, it takes the first id after the scenes'.
+        let loose = scenes.loose_patterns(&arr, 2);
+        assert_eq!(loose, vec![vec![], vec![orphan]]);
+        let saved = arrangement_for_serialization(&arr, &scenes, &loose).expect("saves");
+        assert_eq!(
+            saved.track_lanes[1][0].pattern_id,
+            Some(scenes.scenes.len() as u64 + 1)
+        );
+        // One the file holds nowhere is refused by name.
+        let err = arrangement_for_serialization(&arr, &scenes, &[]).unwrap_err();
         assert!(err.contains("Track 2 clip 1"), "{err}");
         assert!(err.contains("beats 16-24"), "{err}");
-        assert!(err.contains("not assigned"), "{err}");
+        assert!(err.contains("not in the track's pattern pool"), "{err}");
     }
 
     #[test]
@@ -2918,7 +2991,7 @@ mod tests {
             ArrClip::new_take(ClipId(4), 8.0, 12.0, take.0, 2.0),
         ];
         arr.next_clip_id = 5;
-        let serialized = arrangement_for_serialization(&arr, &scenes).expect("serializable");
+        let serialized = arrangement_for_serialization(&arr, &scenes, &[]).expect("serializable");
         assert_eq!(serialized.track_lanes[0], arr.track_lanes[0]);
     }
 
@@ -2934,7 +3007,7 @@ mod tests {
         arr.track_lanes[0][0].offset_steps = 5.0;
         let live_song = compile_arrangement(&arr, &scenes).expect("live compile");
 
-        let serialized = arrangement_for_serialization(&arr, &scenes).expect("serializable");
+        let serialized = arrangement_for_serialization(&arr, &scenes, &[]).expect("serializable");
         let json = serde_json::to_string(&serialized).expect("serialize");
         let loaded: ProjectArrangement = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(loaded, serialized);
@@ -2959,6 +3032,7 @@ mod tests {
         );
         let live = compile_arrangement(&arr, &test_scenes()).expect("live compile");
         let serialized_ctx = SerializedSongContext {
+            loose_patterns: Vec::new(),
             scene_count: 3,
             track_count: 2,
             takes: Vec::new(),

@@ -5405,6 +5405,138 @@
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// User repro: launching a clip onto a blank track while the arrangement
+    /// plays. The clip's first step must sound on the launch's own bar line,
+    /// not a loop later, the capture must start there, and the launch must
+    /// not drop the other tracks' hits.
+    #[test]
+    fn a_clip_launched_over_the_arrangement_sounds_from_its_boundary() {
+        use crate::quantized_launch::{LaunchQuantize, PatternLaunchTarget, QuantizedLaunchOwner};
+        use crate::scheduler::scheduled_event::{ScheduledEventKind, ScheduledEventQueue};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ask { Clip, Scene, LiveClip }
+        let mut failures = Vec::new();
+        // (what is launched, the cursor Play starts from, when it is asked
+        // for, when it lands): all in timeline beats.
+        for (ask, cursor, asked, lands) in [
+            (Ask::Clip, 0.0, 1.0, 4.0),
+            (Ask::Clip, 2.0, 5.0, 8.0),
+            (Ask::Scene, 0.0, 1.0, 4.0),
+            // Unquantized: at once, in phase, from the next step it has.
+            (Ask::LiveClip, 0.0, 5.0, 5.0),
+        ] {
+            for drain_every in [1_usize, 5] {
+                let graph = TestLiveGraph::new("clip-over-arrangement-boundary-test");
+                // Track 1 is blank in scene 1 and hits steps 1 and 9 in
+                // scene 2; track 2 plays quarters in both.
+                let mut blank = crate::sequencer::PatternSnapshot::new_default(2, &[]);
+                for step in [0, 4, 8, 12] {
+                    blank.track_bits[1][0] |= 1 << step;
+                }
+                let mut clip = blank.clone();
+                clip.track_bits[0][0] = 1 | 1 << 8;
+                let state = Arc::new(SequencerState::new(
+                    2, vec![default_empty_effect_chain(), default_empty_effect_chain()]));
+                state.replace_pattern_repository(vec![blank, clip], 0);
+                let mut app = test_app_from_state(&graph, state);
+                app.tracks = vec!["Track 1".to_string(), "Track 2".to_string()];
+                app.track_registry =
+                    crate::sequencer::TrackRegistry::for_legacy_track_count(2).unwrap();
+                app.state.resync_live_grid_to_current_scene();
+                app.arr_replace_rows(vec![crate::app::song_edit::SongRowSpec {
+                    start_beat: 0.0, scene: 0, overrides: Vec::new(),
+                }], 32.0, false).expect("one-row arrangement");
+                app.arrangement_cursor_beat = cursor;
+                app.state.transport.record_into_takes
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                app.song_transport_play(true).expect("record over the arrangement");
+                let pattern = app.state.scene_track_pattern_id(1, 0).expect("scene 2's cell").0;
+
+                let queue = Arc::new(ScheduledEventQueue::<4096>::new());
+                let mut driver = crate::scheduler::SchedulerDriver::new(
+                    Arc::clone(&app.state), 48_000, 512, Arc::clone(&queue));
+                let spq = 48_000.0 * 60.0 / app.state.latest_scheduler_snapshot().transport.bpm as f64;
+                let end_beat = 14.0;
+                let end = ((end_beat - cursor) * spq) as u64;
+                let mut hits: Vec<(usize, u64, u64)> = Vec::new();
+                let mut epochs: Vec<(u64, u64)> = Vec::new();
+                let (mut rendered, mut pass, mut launched) = (0_u64, 0_usize, false);
+                while rendered < end {
+                    epochs.push((rendered, app.state.latest_scheduler_snapshot().transport.pattern_epoch));
+                    driver.advance(rendered, rendered + 2048, crate::scheduler::SchedulerInput::Offline);
+                    while let Some(event) = queue.pop_owned() {
+                        if let ScheduledEventKind::ResolvedTrigger { track, .. } = &event.kind {
+                            hits.push((*track, event.sample_time, event.pattern_epoch));
+                        }
+                    }
+                    pass += 1;
+                    if pass % drain_every == 0 {
+                        for result in app.drain_due_pattern_launches() {
+                            result.expect("launch applies");
+                        }
+                    }
+                    if !launched && rendered as f64 / spq + cursor >= asked {
+                        launched = true;
+                        let clip = PatternLaunchTarget::TrackPattern { track: 0, pattern };
+                        match ask {
+                            Ask::Clip => { app.state.schedule_quantized_pattern_launch(clip,
+                                LaunchQuantize::Bar, QuantizedLaunchOwner::TrackClip(0)).unwrap(); }
+                            Ask::Scene => { app.state.schedule_quantized_pattern_launch(
+                                PatternLaunchTarget::Scene { scene: 1 },
+                                LaunchQuantize::Bar, QuantizedLaunchOwner::Transport).unwrap(); }
+                            Ask::LiveClip => assert!(
+                                app.try_queue_live_pattern_launch(&clip).expect("launch")),
+                        }
+                    }
+                    rendered += 512;
+                }
+                let epoch_at = |sample: u64| epochs.iter().filter(|(at, _)| *at <= sample)
+                    .last().map(|(_, e)| *e).unwrap_or(0);
+                // The audio callback drops hits stamped with another epoch.
+                let heard = |track: usize| hits.iter()
+                    .filter(|(t, s, e)| *t == track && *e == epoch_at(*s))
+                    .map(|(_, s, _)| ((*s as f64 / spq + cursor) * 1000.0).round() / 1000.0)
+                    .filter(|beat| *beat < end_beat - 0.5)
+                    .collect::<Vec<_>>();
+                let every = |step: f64, from: f64| (0..)
+                    .map(|n| f64::from(n) * step)
+                    .skip_while(|beat| *beat < from)
+                    .take_while(|beat| *beat < end_beat - 0.5)
+                    .collect::<Vec<_>>();
+                let case = format!("{ask:?} cursor={cursor} drain_every={drain_every}");
+                if heard(0) != every(2.0, lands) {
+                    failures.push(format!("{case}: the clip sounds at {:?}", heard(0)));
+                }
+                if heard(1) != every(1.0, cursor) {
+                    failures.push(format!("{case}: the other track sounds at {:?}", heard(1)));
+                }
+                if ask != Ask::LiveClip {
+                    let captured = app.with_pending_capture(|pending| pending.track_events
+                        .iter().find(|event| event.1 == 0).map(|event| event.0)).flatten();
+                    if captured.is_none_or(|beat| (beat - lands).abs() > 1e-6) {
+                        failures.push(format!("{case}: captured at {captured:?}"));
+                    }
+                }
+                // What was recorded plays as it was heard: the clip opens at
+                // the step that sounded there.
+                app.state.set_scheduler_rendered_beats(end_beat - cursor);
+                app.song_transport_stop().expect("commits");
+                let arrangement = app.state.committed_arrangement().expect("an arrangement");
+                let clip = arrangement.track_lanes[0].iter()
+                    .find(|clip| clip.pattern_id == Some(pattern))
+                    .expect("the launched clip");
+                let heard_step = clip.start_beat * 4.0 % 16.0;
+                if (clip.offset_steps - heard_step).abs() > 1e-6 {
+                    failures.push(format!("{case}: the clip at {} opens at step {}, heard {heard_step}",
+                        clip.start_beat, clip.offset_steps));
+                }
+                graph.process_block();
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     fn recorded_process_configuration_restores_stable_instance_and_lane_state() {
         let graph = TestLiveGraph::new("recorded-process-config-test");

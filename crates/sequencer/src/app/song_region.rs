@@ -700,7 +700,6 @@ impl App {
         clipboard: &ArrangementClipboard,
         dest_beat: f64,
     ) -> Result<String, String> {
-        self.require_song_edit_unlocked()?;
         if clipboard.is_empty() {
             return Err("The arrangement clipboard is empty".to_string());
         }
@@ -764,7 +763,6 @@ impl App {
     /// and the part that stays is untouched. Either way the song grows by
     /// `len`. Take sources duplicate as fresh clones exactly as paste's do.
     pub fn song_region_duplicate(&mut self) -> Result<String, String> {
-        self.require_song_edit_unlocked()?;
         let region = self
             .song_region_selection
             .ok_or_else(|| "No arrangement region is selected".to_string())?;
@@ -878,7 +876,6 @@ impl App {
     /// written, or an overlapping move (a delta smaller than the region) would
     /// erase the clips it had just placed.
     pub fn song_region_move(&mut self, delta_beats: f64) -> Result<String, String> {
-        self.require_song_edit_unlocked()?;
         if !delta_beats.is_finite() {
             return Err(format!(
                 "Region move delta must be a finite beat count (got {delta_beats})"
@@ -1344,7 +1341,6 @@ impl App {
     /// The cleared span goes SILENT (spec 6.2): the clips are gone from the
     /// timeline and nothing plays there — which is the point of deleting.
     pub fn song_region_delete(&mut self) -> Result<String, String> {
-        self.require_song_edit_unlocked()?;
         let region = self
             .song_region_selection
             .ok_or_else(|| "No arrangement region is selected".to_string())?;
@@ -1708,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn region_edits_are_allowed_during_song_playback_and_locked_during_capture() {
+    fn region_edits_are_allowed_during_song_playback_and_capture() {
         let mut playback = app_with_song();
         playback
             .song_transport_play(false)
@@ -1738,13 +1734,9 @@ mod tests {
             .song_transport_play(true)
             .expect("arrangement capture starts");
         capture.set_song_region(SongRegionSelection::new(0, 1, 4.0, 8.0));
-        let error = capture
+        capture
             .song_region_move(12.0)
-            .expect_err("capture owns the pending arrangement splice");
-        assert_eq!(
-            error,
-            "song editing is unavailable during arrangement capture"
-        );
+            .expect("region move succeeds during capture");
     }
 
     /// 5.1: a clip the copy boundary cuts into stores its offset ADVANCED to

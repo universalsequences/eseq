@@ -650,6 +650,10 @@ impl App {
                 return Err(error);
             }
         };
+        if clip.is_some() {
+            // The clip claims the track, as a pattern launch does.
+            self.clear_arrangement_hold(track);
+        }
         let quantize = options.quantize.unwrap_or(LaunchQuantize::Bar);
         let mut launch = SessionLaunch {
             token,
@@ -1263,12 +1267,25 @@ impl App {
     /// Spores' rig) is not the scenes' to stop. A scene launch selects
     /// nothing: the clip selected stays. Returns each track's error.
     pub fn audio_clips_launch_scene(&mut self, scene: SceneId, options: impl Fn() -> ClipLaunchOptions) -> Vec<String> {
+        self.audio_clips_launch_scene_except(scene, &Default::default(), options)
+    }
+
+    /// [`Self::audio_clips_launch_scene`], leaving the `skip` tracks alone.
+    pub(crate) fn audio_clips_launch_scene_except(
+        &mut self,
+        scene: SceneId,
+        skip: &std::collections::HashSet<TrackId>,
+        options: impl Fn() -> ClipLaunchOptions,
+    ) -> Vec<String> {
         let selection = self.audio_clip_selection();
         let mut errors = Vec::new();
         for track in 0..self.tracks.len() {
             let Some(stable) = self.audio_clip_track_id(track) else {
                 continue;
             };
+            if skip.contains(&stable) {
+                continue;
+            }
             if self.audio_clips.store.clips(stable).iter().all(|clip| clip.scenes.is_empty()) {
                 continue;
             }

@@ -640,13 +640,20 @@ fn mixer_progressive_hiding_internal_separator_and_three_pane_resize() {
         .unwrap();
     editor.refresh_runtime_side_effects();
 
-    // 1. At comfortable full mixer height (~17 rows): sends, pan, full buttons,
-    //    meter, mod ports, and track badge are all visible, and mod ports have
-    //    vertical breathing room above the track badge.
+    // 1. Dragged from its three-clip-row start to a comfortable full height
+    //    (~20 rows): sends, pan, full buttons, meter, mod ports, and track badge
+    //    are all visible, and mod ports have vertical breathing room above the
+    //    track badge.
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let start = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile").rect;
+    let (x, y) = (start.col + start.width * 0.5, start.row - 0.3);
+    pointer_at(&mut editor, MouseEventKind::Down(MouseButton::Left), (x, y));
+    pointer_at(&mut editor, MouseEventKind::Drag(MouseButton::Left), (x, y - 6.0));
+    pointer_at(&mut editor, MouseEventKind::Up(MouseButton::Left), (x, y - 6.0));
     let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
     let mix_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
     let mix_h_before_sep = mix_tile.rect.height;
-    assert!(mix_h_before_sep >= 14.0, "startup mixer with clips should be roomy: {mix_h_before_sep}");
+    assert!(mix_h_before_sep >= 14.0, "the dragged mixer should be roomy: {mix_h_before_sep}");
     let layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
     assert!(find_layout_node_by_stable_key_suffix(layout, "/track-0-send-1").is_some(), "sends visible when full");
     assert!(find_layout_node_by_stable_key_suffix(layout, "/track-pan-0").is_some(), "pan visible when full");
@@ -909,7 +916,7 @@ fn piano_roll_collapses_when_dragged_to_zero_and_fx_keeps_upper_panel() {
 }
 
 #[test]
-fn default_startup_mixer_height_shows_all_strip_elements_including_sends() {
+fn default_startup_mixer_height_shows_every_strip_element_but_sends_with_clips() {
     for clips in [false, true] {
         for transport_row in [false, true] {
             let mut editor = full_grid_editor_for_scroll_tests();
@@ -934,14 +941,31 @@ fn default_startup_mixer_height_shows_all_strip_elements_including_sends() {
                 .find(|t| t.frame.buffer_name == "*mixer*")
                 .expect("mixer tile");
             let layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
-            let send = find_layout_node_by_stable_key_suffix(layout, "/track-0-send-1")
-                .unwrap_or_else(|| {
-                    panic!(
-                        "sends knob should be visible at startup (clips={clips}, transport_row={transport_row}, mixer_h={})",
-                        mix_tile.rect.height
-                    )
-                });
-            assert_finite_nonzero_rect(send, "startup send knob");
+            // With clips the mixer starts just tall enough for three clip
+            // rows; sends come in once it is dragged taller.
+            let send = find_layout_node_by_stable_key_suffix(layout, "/track-0-send-1");
+            assert_eq!(
+                send.is_some(),
+                !clips,
+                "sends at startup (clips={clips}, transport_row={transport_row}, mixer_h={})",
+                mix_tile.rect.height
+            );
+            if clips {
+                let grid = find_layout_node_by_stable_key(layout, "mixer-v2-track-pattern-grid-0")
+                    .expect("clip grid visible at startup");
+                let Value::Number(rows) = editor
+                    .runtime_mut()
+                    .eval_str("(* 3 (+ 1.3125 0.07) (eseq.mixer/clip-cell-scale))")
+                    .unwrap()
+                    .unwrap()
+                else {
+                    panic!("three rows' height");
+                };
+                let spare = grid.rect.height - rows as f32;
+                // Borders and padding are fixed in pixels, so they weigh more
+                // in this test's small cells than in the app's.
+                assert!((-0.4..0.4).contains(&spare), "three clip rows fit: {spare} spare");
+            }
             let pan = find_layout_node_by_stable_key_suffix(layout, "/track-pan-0")
                 .expect("pan knob visible at startup");
             assert_finite_nonzero_rect(pan, "startup pan knob");

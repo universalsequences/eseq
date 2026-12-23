@@ -109,6 +109,9 @@ struct TimelineItem {
     /// `:fades` — an audio region's fade and crossfade handles
     /// ([`fades::ItemFades`]); `None` draws and offers none.
     fades: Option<fades::ItemFades>,
+    /// `:dimmed`: a tinted item recedes into the lane (what it holds is not
+    /// what plays).
+    dimmed: bool,
 }
 
 /// What kind of clip an item represents (docs/arrangement-timeline-ui-spec.md
@@ -336,6 +339,12 @@ struct TimelineView {
     /// The ink drawn over an item body: note dots and ring-glyph ticks at
     /// full strength, ring guides faint.
     item_content_color: crate::backend::Color,
+    /// `:item-tint`: items are tinted badges ([`item_tint`]) rather than
+    /// flat fills of their color; the label and content colors are unused.
+    item_tint: bool,
+    /// `:item-tint-bright`: the tint swapped, a full-color fill with deep
+    /// ink of the same hue.
+    item_tint_bright: bool,
     loop_color: crate::backend::Color,
     loop_visible: bool,
     /// `:loop-brace`: the band row draws the loop brace instead of the
@@ -792,7 +801,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             "double-click-items", "band-slide", "window-marker", "window-span", "window-repeat",
             "lane-scroll", "lane-center", "lane-height", "scroll-viewport-height", "scroll-mode",
             "scroll-passthrough", "title-bar-height", "collapsed", "item-corner-radius", "item-color",
-            "item-label-color", "item-label-font-size", "item-content-color", "loop-color",
+            "item-label-color", "item-label-font-size", "item-content-color", "item-tint", "item-tint-bright", "loop-color",
             "loop-visible", "loop-brace", "loop-brace-style", "loop-start", "loop-end", "loop-on",
             "open-ended", "cursor-color", "cursor-marker-visible", "cursor-line-visible", "cursor-blink",
             "cursor-marker-scale", "cursor-marker-width-scale", "cursor-marker-height-scale",
@@ -1472,6 +1481,7 @@ fn build_primitives(
     }
     view.view_start = pixel_snapped_view_start(&view, viewport.cell_w);
     let content = view.content_rect();
+    let lane_color = view.background_color.unwrap_or(theme::BUFFER_BG());
     let mut primitives = Vec::new();
 
     if view.header_height > 0.0 {
@@ -2078,7 +2088,19 @@ fn build_primitives(
         let Some((x, y, width, height)) = view.metal_item_rect(item) else {
             continue;
         };
-        let item_color = item.color.unwrap_or(view.item_color);
+        let hue = item.color.unwrap_or(view.item_color);
+        let (item_color, label_color, content_color) = if view.item_tint {
+            let (fill, ink) = item_tint(hue, lane_color, item.dimmed, view.item_tint_bright);
+            (fill, ink, ink)
+        } else {
+            (hue, view.item_label_color, view.item_content_color)
+        };
+        // Ink over the lit body, which is one light color for every item.
+        let lit_ink = if view.item_tint {
+            readable_ink(hue, SELECTED_ITEM_BODY_COLOR, SELECTED_ITEM_BODY_COLOR)
+        } else {
+            content_color
+        };
         // Ableton clip anatomy (docs/arrangement-region-editing-spec.md 3.1):
         // title bar and body share the clip's one color and are read apart by
         // a 1px hairline, not by a shade change. Without a title bar the item
@@ -2312,7 +2334,7 @@ fn build_primitives(
                         text: label.clone(),
                         font_size: view.item_label_font_size,
                         scale: 1.0,
-                        fg: view.item_label_color,
+                        fg: label_color,
                         bg: if view.collapsed { body_color } else { item_color },
                         face: crate::ui::glyph_atlas::TextFace::Regular,
                         fade_width: 0.0,
@@ -2322,22 +2344,60 @@ fn build_primitives(
             }
         }
         if !view.collapsed {
-            push_item_content_primitives(
-                &mut primitives,
-                &view,
-                item,
-                content_rect,
-                title_bar,
-                loops_segmented,
-                viewport,
-            );
+            let mut push_content = |ink, clip: Option<(f32, f32)>| {
+                if let Some((x0, x1)) = clip {
+                    primitives.push(GpuPrimitive::PushClipRect(Rect {
+                        row: y,
+                        col: x0,
+                        width: x1 - x0,
+                        height,
+                    }));
+                }
+                push_item_content_primitives(
+                    &mut primitives,
+                    &view,
+                    item,
+                    content_rect,
+                    title_bar,
+                    loops_segmented,
+                    ink,
+                    viewport,
+                );
+                if clip.is_some() {
+                    primitives.push(GpuPrimitive::PopClipRect);
+                }
+            };
+            // The part of the clip a region lights takes the lit ink.
+            let lit = region_span
+                .map(|(x0, x1)| (x0.max(x), x1.min(x + width)))
+                .filter(|(x0, x1)| view.item_tint && x1 > x0);
+            match lit {
+                _ if body_color != item_color => push_content(lit_ink, None),
+                Some((x0, x1)) => {
+                    if x0 > x {
+                        push_content(content_color, Some((x, x0)));
+                    }
+                    push_content(lit_ink, Some((x0, x1)));
+                    if x1 < x + width {
+                        push_content(content_color, Some((x1, x + width)));
+                    }
+                }
+                None => push_content(content_color, None),
+            }
             if let Some(item_fades) = item.fades.as_ref() {
                 fades::push_fades(
                     &mut primitives,
                     &view,
                     item,
                     item_fades,
-                    item_color,
+                    hue,
+                    if !view.item_tint {
+                        fades::CURVE_INK
+                    } else if body_color != item_color {
+                        lit_ink
+                    } else {
+                        content_color
+                    },
                     timeline_hover_fade_for(node.widget_id, &item.id),
                     viewport,
                 );
@@ -2726,6 +2786,93 @@ const SELECTED_ITEM_BODY_COLOR: crate::backend::Color = crate::backend::Color {
     a: 1.0,
 };
 
+/// How far a tinted item's fill moves from the lane toward its color: the
+/// most of this range its ink still reads on.
+const ITEM_TINT: std::ops::RangeInclusive<f32> = 0.22..=0.36;
+const DIMMED_ITEM_TINT: f32 = 0.14;
+/// A bright item's ink as a fraction of its own color, and how far its fill
+/// moves from the lane when dimmed.
+const BRIGHT_ITEM_INK: f32 = 0.34;
+const DIMMED_BRIGHT_ITEM_TINT: f32 = 0.45;
+/// The least contrast (WCAG ratio) between a tinted item and its ink.
+const ITEM_INK_CONTRAST: f32 = 4.2;
+
+fn relative_luminance(c: crate::backend::Color) -> f32 {
+    let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    crate::backend::Color { r: linear(c.r), g: linear(c.g), b: linear(c.b), a: 1.0 }.luma()
+}
+
+fn contrast_ratio(a: crate::backend::Color, b: crate::backend::Color) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `hue` as ink on `fill`: itself where it reads, else moved toward white or
+/// black (away from `ground`, the surface the fill sits on) just until it
+/// does.
+fn readable_ink(
+    hue: crate::backend::Color,
+    fill: crate::backend::Color,
+    ground: crate::backend::Color,
+) -> crate::backend::Color {
+    use crate::backend::Color;
+    let hue = Color { a: 1.0, ..hue };
+    let end = if contrast_ratio(Color::WHITE, ground) >= contrast_ratio(Color::BLACK, ground) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    (0..=20)
+        .map(|step| hue.mix(end, step as f32 / 20.0))
+        .find(|ink| contrast_ratio(*ink, fill) >= ITEM_INK_CONTRAST)
+        .unwrap_or(end)
+}
+
+/// A tinted item's (fill, ink), as a macOS calendar event wears its
+/// calendar's color: the fill is the lane tinted with the color, and what is
+/// written on it is the color itself. A see-through color (a drag preview)
+/// is its own fill. `bright` swaps the two: the fill is the color, and the ink
+/// a deep shade of it.
+fn item_tint(
+    hue: crate::backend::Color,
+    lane: crate::backend::Color,
+    dimmed: bool,
+    bright: bool,
+) -> (crate::backend::Color, crate::backend::Color) {
+    let lane = crate::backend::Color { a: 1.0, ..lane };
+    if hue.a < 1.0 {
+        return (hue, readable_ink(hue, lane.mix(hue, hue.a), lane));
+    }
+    // Mixing with the grey lane washes a color out, so the fill mixes a
+    // purer one: the hue less half of its own grey.
+    let grey = hue.r.min(hue.g).min(hue.b) * 0.5;
+    let peak = hue.r.max(hue.g).max(hue.b);
+    let gain = if peak > grey { peak / (peak - grey) } else { 1.0 };
+    let pure = crate::backend::Color {
+        r: (hue.r - grey) * gain,
+        g: (hue.g - grey) * gain,
+        b: (hue.b - grey) * gain,
+        a: 1.0,
+    };
+    if bright {
+        let deep = crate::backend::Color::BLACK.mix(pure, BRIGHT_ITEM_INK);
+        let ink = readable_ink(deep, hue, crate::backend::Color::WHITE);
+        let fill = if dimmed { lane.mix(hue, DIMMED_BRIGHT_ITEM_TINT) } else { hue };
+        return (fill, ink);
+    }
+    let (least, most) = (*ITEM_TINT.start(), *ITEM_TINT.end());
+    let fill = (0..=9)
+        .map(|step| lane.mix(pure, most + (least - most) * step as f32 / 9.0))
+        .find(|fill| contrast_ratio(hue, *fill) >= ITEM_INK_CONTRAST)
+        .unwrap_or_else(|| lane.mix(pure, least));
+    let ink = readable_ink(hue, fill, lane);
+    if dimmed {
+        let fill = lane.mix(pure, DIMMED_ITEM_TINT);
+        return (fill, fill.mix(ink, 0.5));
+    }
+    (fill, ink)
+}
+
 /// Minimum on-screen item width (px) below which item content is skipped
 /// entirely — narrower than this the dots/bars would only alias
 /// (docs/arrangement-timeline-ui-spec.md 7.3). Waveforms are exempt.
@@ -2833,6 +2980,7 @@ fn item_cycle_width_px(
 /// when it has one. Rounded title-barred clips express visible repeats through
 /// their abutting fill segments; square or bar-less hosts retain the explicit
 /// separator rule.
+#[allow(clippy::too_many_arguments)]
 fn push_item_content_primitives(
     primitives: &mut Vec<GpuPrimitive>,
     view: &TimelineView,
@@ -2840,6 +2988,7 @@ fn push_item_content_primitives(
     rect: (f32, f32, f32, f32),
     title_bar: Option<(f32, f32)>,
     loop_segments_enabled: bool,
+    ink: crate::backend::Color,
     viewport: super::WidgetViewport,
 ) {
     let (x, y, width, height) = rect;
@@ -2903,7 +3052,7 @@ fn push_item_content_primitives(
             let dot_width = (3.0 / viewport.cell_w).min(width);
             let dot_height = (3.0 / viewport.cell_h).min(height);
             let inner_height = (height - dot_height).max(0.0);
-            let dot_color = view.item_content_color.with_alpha(0.78);
+            let dot_color = ink.with_alpha(if view.item_tint { 1.0 } else { 0.78 });
             // One partial source cycle can straddle the left edge, hence the
             // extra iteration beyond the number of complete visible cycles.
             // Non-wrapping content (takes) never repeats: one pass only, so
@@ -2954,7 +3103,7 @@ fn push_item_content_primitives(
             }
         }
         Some(TimelineItemContent::Rings { rings, .. }) => {
-            push_ring_glyphs(primitives, view, item, rect, rings, viewport);
+            push_ring_glyphs(primitives, view, item, rect, rings, ink, viewport);
         }
         Some(TimelineItemContent::Waveform { sample, channels, offset, span, loop_window, gain, reversed }) => {
             let Some((body_y, body_height)) = item_body(rect, title_bar, viewport) else {
@@ -2968,18 +3117,18 @@ fn push_item_content_primitives(
                     for (channel, row_y) in [(left, body_y), (right, body_y + row_height + gap)] {
                         push_waveform_columns(
                             primitives, view, item, rect, (row_y, row_height), channel, *offset, *span,
-                            *loop_window, *gain, *reversed, viewport,
+                            *loop_window, *gain, *reversed, ink, viewport,
                         );
                     }
                 }
                 _ => push_waveform_columns(
                     primitives, view, item, rect, (body_y, body_height), sample, *offset, *span,
-                    *loop_window, *gain, *reversed, viewport,
+                    *loop_window, *gain, *reversed, ink, viewport,
                 ),
             }
         }
         Some(TimelineItemContent::Curve(points)) => {
-            push_curve_area(primitives, view, item, rect, title_bar, points, viewport);
+            push_curve_area(primitives, view, item, rect, title_bar, points, ink, viewport);
         }
         // Inline peak lists are parsed but unused: audio items name their
         // sample instead (`Waveform`).
@@ -3052,6 +3201,7 @@ impl UnclampedTimeAxis {
 /// anti-aliased line along it. The curve is linear between its points, so
 /// the geometry is its breakpoints inside the item's visible body plus the
 /// two visible edges, whatever the zoom.
+#[allow(clippy::too_many_arguments)]
 fn push_curve_area(
     primitives: &mut Vec<GpuPrimitive>,
     view: &TimelineView,
@@ -3059,6 +3209,7 @@ fn push_curve_area(
     rect: (f32, f32, f32, f32),
     title_bar: Option<(f32, f32)>,
     points: &[(f64, f64)],
+    ink: crate::backend::Color,
     viewport: super::WidgetViewport,
 ) {
     let span = item.end - item.start;
@@ -3090,8 +3241,8 @@ fn push_curve_area(
         bottoms.push([px, bottom]);
     }
     let mut mesh = super::stroke::ShadedMesh::new();
-    mesh.push_band(&tops, &bottoms, view.item_content_color.with_alpha(0.22));
-    mesh.push_polyline(&tops, view.item_content_color.with_alpha(0.9), viewport, 0.75);
+    mesh.push_band(&tops, &bottoms, ink.with_alpha(0.22));
+    mesh.push_polyline(&tops, ink.with_alpha(0.9), viewport, 0.75);
     mesh.push_into(primitives);
 }
 
@@ -3114,6 +3265,7 @@ fn push_waveform_columns(
     loop_window: Option<(f64, f64)>,
     gain: f32,
     reversed: bool,
+    ink: crate::backend::Color,
     viewport: super::WidgetViewport,
 ) {
     let duration = sample.duration_seconds;
@@ -3128,7 +3280,7 @@ fn push_waveform_columns(
         return;
     }
     let seconds_per_col = span / (item_x1 - item_x0) as f64;
-    let color = view.item_content_color.with_alpha(0.82);
+    let color = ink.with_alpha(0.82);
     let transparent = crate::backend::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
     // Source passes as (item-relative seconds where it starts, source start,
     // source end): straight through, or folded at the loop.
@@ -3243,6 +3395,7 @@ fn push_ring_glyphs(
     item: &TimelineItem,
     (x, y, width, height): (f32, f32, f32, f32),
     rings: &[Vec<f64>],
+    ink: crate::backend::Color,
     viewport: super::WidgetViewport,
 ) {
     let hitting = || {
@@ -3267,8 +3420,8 @@ fn push_ring_glyphs(
     anchors.extend(item_cycle_separator_xs(view, item, viewport));
     let right = x + width;
     let row = y + height * 0.5;
-    let guide = view.item_content_color.with_alpha(0.35);
-    let tick = view.item_content_color.with_alpha(0.85);
+    let guide = ink.with_alpha(0.35);
+    let tick = ink.with_alpha(0.85);
     let inner_fraction = 0.34_f32;
     let ring_radius = |index: usize| {
         if count == 1 {
@@ -3448,6 +3601,8 @@ impl TimelineView {
                 "item-content-color",
                 crate::backend::Color { r: 0.02, g: 0.025, b: 0.03, a: 1.0 },
             ),
+            item_tint: props.get("item-tint").and_then(as_bool).unwrap_or(false),
+            item_tint_bright: props.get("item-tint-bright").and_then(as_bool).unwrap_or(false),
             loop_color: resolve_named_color(props, "loop-color", theme::BLUE()),
             loop_visible: props.get("loop-visible").and_then(as_bool).unwrap_or(true),
             loop_brace: loop_brace::parse(props),
@@ -6412,6 +6567,7 @@ fn get_items(props: &HashMap<String, Value>) -> Vec<TimelineItem> {
                 grow: map.get("grow").and_then(as_bool).unwrap_or(false),
                 cycle_beats: map.get("content").and_then(parse_cycle_beats),
                 fades: map.get("fades").and_then(fades::parse_fades),
+                dimmed: map.get("dimmed").and_then(as_bool).unwrap_or(false),
             })
         })
         .map(|mut item| {
@@ -9020,6 +9176,113 @@ mod tests {
                 .is_empty(),
             "sub-5px loop cycles must collapse to one continuous fill"
         );
+    }
+
+    /// Tinted items read on dark and light lanes alike, whatever the color,
+    /// and stay on the lane's side: deep on a dark lane, pale on a light one.
+    #[test]
+    fn tinted_item_ink_reads_on_its_fill() {
+        use crate::backend::Color;
+        let hues = [
+            (0.93, 0.36, 0.58), (0.97, 0.89, 0.36), (0.46, 0.88, 0.46), (0.38, 0.52, 0.96),
+            (0.52, 0.56, 0.62), (0.1, 0.1, 0.4), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0),
+        ];
+        for lane in [Color::rgb(0.113, 0.113, 0.126), Color::rgb(0.99, 0.99, 0.99)] {
+            for (r, g, b) in hues {
+                let hue = Color::rgb(r, g, b);
+                let (fill, ink) = item_tint(hue, lane, false, false);
+                assert!(contrast_ratio(ink, fill) >= ITEM_INK_CONTRAST, "{hue:?} on {lane:?}");
+                assert_eq!(fill.luma() < 0.5, lane.luma() < 0.5, "{hue:?} on {lane:?}: {fill:?}");
+                let (dim_fill, dim_ink) = item_tint(hue, lane, true, false);
+                assert!(contrast_ratio(dim_ink, dim_fill) < contrast_ratio(ink, fill));
+                // Swapped, the clip is the color itself and its ink a shade
+                // of it, readable unless the color is itself near black.
+                let (fill, ink) = item_tint(hue, lane, false, true);
+                assert_eq!(fill, hue);
+                assert!(ink.luma() <= fill.luma());
+                if relative_luminance(hue) > 0.17 {
+                    assert!(contrast_ratio(ink, fill) >= ITEM_INK_CONTRAST, "{hue:?}: {ink:?}");
+                }
+            }
+        }
+        // A bright color is its own ink on a dark lane.
+        let yellow = Color::rgb(0.97, 0.89, 0.36);
+        assert_eq!(item_tint(yellow, Color::rgb(0.113, 0.113, 0.126), false, false).1, yellow);
+    }
+
+    /// A region lights part of a tinted clip: the notes inside it are drawn
+    /// in an ink that reads on the light body, the rest in the clip's own.
+    #[test]
+    fn a_region_over_a_tinted_clip_switches_the_notes_ink_inside_it() {
+        let number = |v: f64| number_value(v);
+        let props = HashMap::from([
+            (
+                "items".to_string(),
+                list_value_raw(vec![map_value_raw(vec![
+                    ("id", number(1.0)),
+                    ("lane", number(0.0)),
+                    ("start", number(0.0)),
+                    ("end", number(16.0)),
+                    ("color", list_value_raw(vec![number(0.93), number(0.36), number(0.58)])),
+                    ("content", map_value_raw(vec![(
+                        "dots",
+                        list_value_raw(vec![map_value_raw(vec![
+                            ("offset", number(0.25)), ("value", number(0.5)), ("width", number(0.5)),
+                        ])]),
+                    )])),
+                ])]),
+            ),
+            ("item-tint".to_string(), bool_value(true)),
+            ("title-bar-height".to_string(), number(1.0)),
+            ("header-height".to_string(), number(0.0)),
+            ("view-start".to_string(), number(0.0)),
+            ("view-duration".to_string(), number(16.0)),
+            ("selection-rect-style".to_string(), keyword_value("region")),
+            ("selection-rect".to_string(), map_value_raw(vec![
+                ("time-a", number(8.0)), ("time-b", number(16.0)), ("lane-a", number(0.0)), ("lane-b", number(0.0)),
+            ])),
+        ]);
+        let node = LayoutNode {
+            widget_id: 1,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "timeline".to_string(),
+            rect: Rect { row: 0.0, col: 0.0, width: 160.0, height: 5.0 },
+            props,
+            children: Vec::new(),
+            focusable: false,
+            animation: Default::default(),
+        };
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 1920.0,
+            vp_h: 1080.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 12.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let hue = crate::backend::Color::rgb(0.93, 0.36, 0.58);
+        let lit = readable_ink(hue, SELECTED_ITEM_BODY_COLOR, SELECTED_ITEM_BODY_COLOR);
+        assert_ne!(lit, hue);
+        let (mut clip, mut notes) = (None, Vec::new());
+        for primitive in build_primitives(&node, viewport) {
+            match primitive {
+                GpuPrimitive::PushClipRect(rect) => clip = Some((rect.col, rect.col + rect.width)),
+                GpuPrimitive::PopClipRect => clip = None,
+                GpuPrimitive::Quad(quad) if quad.color == lit || quad.color == hue => {
+                    notes.push((quad.color == lit, clip));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(notes, vec![(false, Some((0.0, 80.0))), (true, Some((80.0, 160.0)))]);
     }
 
     #[test]

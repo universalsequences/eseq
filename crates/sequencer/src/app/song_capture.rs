@@ -58,6 +58,9 @@ pub struct CapturedSongState {
     /// Racks the performer has launch authority over, as `touched` is for
     /// tracks: a scene launch claims every rack it resolved.
     pub touched_racks: BTreeSet<u64>,
+    /// The scene lane is the arrangement's again from this boundary (Back to
+    /// Arrangement during the take), until the next scene launch.
+    pub scene_released: bool,
 }
 
 /// The resolved launch identity of one captured event.
@@ -72,12 +75,22 @@ pub(crate) enum CaptureLaunchKind {
     /// the moment the launch became audible. A rack clip launch repoints
     /// the scene and relaunches it, so it arrives here too, carrying the
     /// clip that was actually heard.
+    ///
+    /// `except` is the tracks the launch left alone: those held on the
+    /// arrangement when Play launched the scene itself. It claims no lane
+    /// there, so the capture writes the scene but none of their patterns.
     Scene {
         scene: usize,
         rack_clips: Vec<(u64, Option<RackClipId>)>,
+        except: Vec<usize>,
     },
     /// A masked track-pattern launch: installs these per-track overrides.
     Tracks { overrides: Vec<(usize, PatternId)> },
+    /// The performer handed these tracks (and racks) back to the
+    /// arrangement: from here the capture writes nothing on their lanes, so
+    /// what was arranged there, or silence, stays. `scene`: the scene lane
+    /// too (the global Back to Arrangement).
+    Release { tracks: Vec<usize>, racks: Vec<u64>, scene: bool },
 }
 
 /// One audible launch observed at the central seam, with its authoritative
@@ -207,26 +220,27 @@ fn consolidate(initial: &CapturedSongState, events: &[CaptureLaunchEvent]) -> Ve
             .iter()
             .rev()
             .find_map(|event| match &event.kind {
-                CaptureLaunchKind::Scene { scene, rack_clips } => Some((*scene, rack_clips)),
-                CaptureLaunchKind::Tracks { .. } => None,
+                CaptureLaunchKind::Scene { scene, rack_clips, except } => Some((*scene, rack_clips, except)),
+                CaptureLaunchKind::Tracks { .. } | CaptureLaunchKind::Release { .. } => None,
             });
+        let mut scene_released = previous.scene_released && last_scene.is_none();
         let mut touched = previous.touched.clone();
         let mut touched_racks = previous.touched_racks.clone();
         let rack_clips = match last_scene {
-            Some((_, launched)) => {
+            Some((_, launched, _)) => {
                 touched_racks.extend(launched.iter().map(|(group_id, _)| *group_id));
                 launched.iter().copied().collect()
             }
             None => previous.rack_clips.clone(),
         };
-        let (scene, mut overrides) = match last_scene.map(|(scene, _)| scene) {
-            Some(scene) => {
+        let (scene, mut overrides) = match last_scene.map(|(scene, _, except)| (scene, except)) {
+            Some((scene, except)) => {
                 // A scene launch claims EVERY lane (takes spec 10, rev 5),
                 // takes included: the launch stops the take and the scene
                 // plays. Only lanes from the launch beat ONWARD are
                 // affected — the splice's left edge is the launch, so the
                 // part of a take before it is untouched.
-                touched.extend(0..crate::sequencer::MAX_TRACKS);
+                touched.extend((0..crate::sequencer::MAX_TRACKS).filter(|track| !except.contains(track)));
                 (scene, BTreeMap::new())
             }
             None => (
@@ -235,11 +249,24 @@ fn consolidate(initial: &CapturedSongState, events: &[CaptureLaunchEvent]) -> Ve
             ),
         };
         for event in group {
-            if let CaptureLaunchKind::Tracks { overrides: pairs } = &event.kind {
-                for (track, pattern) in pairs {
-                    overrides.insert(*track, *pattern);
-                    touched.insert(*track);
+            match &event.kind {
+                CaptureLaunchKind::Tracks { overrides: pairs } => {
+                    for (track, pattern) in pairs {
+                        overrides.insert(*track, *pattern);
+                        touched.insert(*track);
+                    }
                 }
+                CaptureLaunchKind::Release { tracks, racks, scene } => {
+                    for track in tracks {
+                        overrides.remove(track);
+                        touched.remove(track);
+                    }
+                    for rack in racks {
+                        touched_racks.remove(rack);
+                    }
+                    scene_released |= scene;
+                }
+                CaptureLaunchKind::Scene { .. } => {}
             }
         }
         let state = CapturedSongState {
@@ -249,6 +276,7 @@ fn consolidate(initial: &CapturedSongState, events: &[CaptureLaunchEvent]) -> Ve
             touched,
             rack_clips,
             touched_racks,
+            scene_released,
         };
         if boundary <= 0.0 {
             // A launch audible exactly at the capture start replaces the
@@ -273,6 +301,7 @@ fn consolidate(initial: &CapturedSongState, events: &[CaptureLaunchEvent]) -> Ve
             && earlier.touched == later.touched
             && earlier.rack_clips == later.rack_clips
             && earlier.touched_racks == later.touched_racks
+            && earlier.scene_released == later.scene_released
     });
     rows
 }
@@ -326,6 +355,7 @@ impl App {
                 touched,
                 rack_clips,
                 touched_racks,
+                scene_released: false,
             },
             events: Vec::new(),
             pushes: Vec::new(),
@@ -382,6 +412,7 @@ impl App {
                 rack_clips: self
                     .state
                     .with_scenes(|scenes| scene_rack_pointers(scenes, *scene)),
+                except: Vec::new(),
             },
             PatternLaunchTarget::SceneTracks { scene, tracks } => CaptureLaunchKind::Tracks {
                 overrides: tracks
@@ -411,6 +442,86 @@ impl App {
             kind,
         });
         // The second writer of provisional content (spec 3.3).
+        self.pending_revision = self.pending_revision.wrapping_add(1);
+    }
+
+    /// Record what the performer had launched before the capture began, from
+    /// the capture's start: those lanes play the launches, not the
+    /// arrangement, so the pass has to write them. A no-op once Play's own
+    /// scene launch has been recorded, which claims the same lanes.
+    pub(crate) fn capture_standing_launches(&mut self, raw_beats: f64) {
+        let Some(take) = self.song_capture_take.as_ref() else {
+            return;
+        };
+        if take.event_count() > 0 {
+            return;
+        }
+        let beat = (take.timeline_start_beat + raw_beats).max(0.0);
+        let latched = self.state.song_manual_latch_mask();
+        let scene = self.state.song_scene_latch().then(|| self.state.current_scene_index());
+        let mut except = Vec::new();
+        let mut overrides = Vec::new();
+        for track in 0..self.tracks.len() {
+            if track >= 64 || latched >> track & 1 == 0 {
+                except.push(track);
+                continue;
+            }
+            // Its rack's clip carries a member, as for any launch.
+            if self.state.with_scenes(|scenes| scenes.rack_member_slot(track).is_some()) {
+                continue;
+            }
+            let cell = scene.and_then(|scene| self.state.scene_track_pattern_id(scene, track));
+            match self.state.effective_track_pattern_id(track) {
+                Some(pattern) if Some(pattern) != cell => overrides.push((track, pattern)),
+                // Stopped by hand: the scene's pattern is not what sounds.
+                None if cell.is_some() => except.push(track),
+                _ => {}
+            }
+        }
+        let mut kinds = Vec::new();
+        if let Some(scene) = scene {
+            let rack_clips = self.launched_rack_clips(scene, &except);
+            kinds.push(CaptureLaunchKind::Scene { scene, rack_clips, except });
+        }
+        if !overrides.is_empty() {
+            kinds.push(CaptureLaunchKind::Tracks { overrides });
+        }
+        if kinds.is_empty() {
+            return;
+        }
+        if let Some(take) = self.song_capture_take.as_mut() {
+            take.events.extend(kinds.into_iter().map(|kind| CaptureLaunchEvent { beat, kind }));
+        }
+        self.pending_revision = self.pending_revision.wrapping_add(1);
+    }
+
+    /// Scene `scene`'s rack clips, without the racks whose members are all
+    /// in `except`.
+    fn launched_rack_clips(&self, scene: usize, except: &[usize]) -> Vec<(u64, Option<RackClipId>)> {
+        let mut rack_clips = self.state.with_scenes(|scenes| scene_rack_pointers(scenes, scene));
+        rack_clips.retain(|(group_id, _)| {
+            !self.groups.iter().any(|group| {
+                group.id == *group_id
+                    && !group.members.is_empty()
+                    && group.members.iter().all(|member| except.contains(member))
+            })
+        });
+        rack_clips
+    }
+
+    /// Record Play's own launch of `scene` with the `held` tracks left out,
+    /// in place of the events past `events_before` (the track launches that
+    /// made it audible). A rack held as a whole keeps its lane too.
+    pub(crate) fn capture_scene_launch_except(&mut self, scene: usize, held: Vec<usize>, events_before: usize) {
+        let rack_clips = self.launched_rack_clips(scene, &held);
+        let Some(take) = self.song_capture_take.as_mut() else {
+            return;
+        };
+        take.events.truncate(events_before);
+        take.events.push(CaptureLaunchEvent {
+            beat: take.timeline_start_beat,
+            kind: CaptureLaunchKind::Scene { scene, rack_clips, except: held },
+        });
         self.pending_revision = self.pending_revision.wrapping_add(1);
     }
 
@@ -455,6 +566,12 @@ impl App {
             return;
         }
         take.pushes_revision = take.pushes_revision.wrapping_add(1);
+        // The record clock is re-anchored by every audio callback, so a step
+        // can read slightly earlier than the one before it. A curve must run
+        // forward (the arrangement refuses it otherwise), so hold it there.
+        let beat = (open.as_ref())
+            .and_then(|push| push.points.last())
+            .map_or(beat, |last| beat.max(last.beat));
         match step {
             ScenePushStep::Begin { target_scene, value } => {
                 if let Some(open) = open {
@@ -485,6 +602,8 @@ impl App {
     /// launch is the intentional way to take a lane over — it claims the
     /// lane even when it is playing a take.
     pub fn observe_manual_clip_launch(&mut self, track: usize, pattern_id: PatternId) {
+        // A launch ends the track's hold on the arrangement.
+        self.clear_arrangement_hold(track);
         if self.song_playback_authority_active() {
             self.state.latch_song_manual_override([track]);
         }
@@ -501,6 +620,35 @@ impl App {
         // Same event list as `record_song_capture_launch`, so the same
         // counter: leaving it out would freeze the provisional surface after
         // a manual clip launch.
+        self.pending_revision = self.pending_revision.wrapping_add(1);
+    }
+
+    /// Record that the performer handed `tracks` back to the arrangement
+    /// (their lit override tile, or Back to Arrangement for all of them and
+    /// the `scene`): what the capture was writing there ends now, as what
+    /// was sounding does. Call once their latch is cleared. No-op unless a
+    /// capture take is active.
+    pub(crate) fn observe_arrangement_release(&mut self, tracks: Vec<usize>, scene: bool) {
+        if self.song_capture_take.is_none() || tracks.is_empty() && !scene {
+            return;
+        }
+        // A rack's lane plays all its members: it ends with the last one.
+        let latched = self.state.song_manual_latch_mask();
+        let racks = (self.groups.iter())
+            .filter(|group| {
+                group.members.iter().any(|member| tracks.contains(member))
+                    && (group.members.iter()).all(|&member| member >= 64 || latched >> member & 1 == 0)
+            })
+            .map(|group| group.id)
+            .collect();
+        let raw_beats = self.state.record_beats_now();
+        let Some(take) = self.song_capture_take.as_mut() else {
+            return;
+        };
+        take.events.push(CaptureLaunchEvent {
+            beat: (take.timeline_start_beat + raw_beats).max(0.0),
+            kind: CaptureLaunchKind::Release { tracks, racks, scene },
+        });
         self.pending_revision = self.pending_revision.wrapping_add(1);
     }
 
@@ -582,6 +730,8 @@ impl App {
         let punch_in = take
             .events
             .iter()
+            // Handing a lane back before launching anything writes nothing.
+            .filter(|event| !matches!(event.kind, CaptureLaunchKind::Release { .. }))
             .map(|event| event.beat)
             .chain(take.pushes.iter().filter_map(|push| push.points.first().map(|point| point.beat)))
             .min_by(|a, b| a.partial_cmp(b).expect("capture beats are finite"));
@@ -610,6 +760,7 @@ impl App {
         // the first launch) captures nothing splicable; committing it would
         // write a stray scene event with no audible span behind it.
         let punch_in = punch_in.filter(|punch_in| end_beat > *punch_in);
+        let mut push_error: Option<String> = None;
         let arrangement = match punch_in {
             None => {
                 // No launches performed: nothing to splice; the committed
@@ -634,16 +785,20 @@ impl App {
                     &scene_launch_beats,
                     punch_in,
                     end_beat,
-                    take.timeline_start_beat,
                 )?;
-                splice_captured_pushes(&mut arrangement, &take.pushes, punch_in, end_beat)?;
+                // Pushes the arrangement would refuse are dropped on their
+                // own: they must not take the recording down with them.
+                let mut pushed = arrangement.clone();
+                match splice_captured_pushes(&mut pushed, &take.pushes, punch_in, end_beat)
+                    .and_then(|()| pushed.validate_scene_pushes(scenes.scenes.len()))
+                {
+                    Ok(()) => arrangement = pushed,
+                    Err(error) => push_error = Some(error),
+                }
                 arrangement
             }
         };
 
-        // Guarded like every other authoring path; a no-op stop above returns
-        // before reaching it, exactly as the row primitive's check did.
-        self.require_song_edit_unlocked()?;
         if !has_pending_takes {
             let before = previous;
             self.commit_arrangement_edit("Capture arrangement", before, Some(arrangement))
@@ -658,8 +813,9 @@ impl App {
                 .committed_arrangement()
                 .map(|arrangement| arrangement.end_beat)
                 .unwrap_or(0.0);
-            return Ok(format!(
-                "Arrangement capture committed: {row_count} row(s), end beat {end:.3}"
+            return Ok(with_push_error(
+                format!("Arrangement capture committed: {row_count} row(s), end beat {end:.3}"),
+                push_error,
             ));
         }
         // Everything fallible that does NOT need the recorded notes is done:
@@ -674,7 +830,7 @@ impl App {
         let restore = session.clone();
         let pending = session.into_pending();
         match self.commit_capture_with_takes(arrangement, previous, pending) {
-            Ok(status) => Ok(status),
+            Ok(status) => Ok(with_push_error(status, push_error)),
             Err(error) => {
                 self.take_recording = Some(restore);
                 Err(error)
@@ -699,7 +855,6 @@ impl App {
         scene_launch_beats: &[f64],
         punch_in: f64,
         stop_beat: f64,
-        record_clock_origin: f64,
     ) -> Result<ProjectArrangement, String> {
         let punch_out = stop_beat.max(punch_in);
         // The captured state governing `P`, re-based to start exactly there,
@@ -726,13 +881,6 @@ impl App {
                 ..state.clone()
             });
         }
-        // The scene the ARRANGEMENT marks as the region opens — the baseline
-        // the captured scene changes are measured against. `None` when the
-        // region opens on an unscened span (empty-arrangement spec 4.1), so
-        // the performance's first scene launch always differs and writes its
-        // marker.
-        let baseline_scene = previous.scene_at_beat(punch_in);
-
         let mut arrangement = previous.clone();
         arrangement.end_beat = previous.end_beat.max(punch_out);
         Self::splice_scene_lane(
@@ -740,7 +888,6 @@ impl App {
             previous,
             &states,
             scene_launch_beats,
-            baseline_scene,
             punch_out,
         );
         for track in 0..arrangement.track_lanes.len() {
@@ -750,7 +897,6 @@ impl App {
                 track,
                 &states,
                 punch_out,
-                record_clock_origin,
             )?;
         }
         let racks: BTreeSet<u64> = states
@@ -763,7 +909,6 @@ impl App {
                 group_id,
                 &states,
                 punch_out,
-                record_clock_origin,
             )?;
         }
         Ok(arrangement)
@@ -777,66 +922,75 @@ impl App {
     /// captured change onward: a scene launch claims every lane (takes spec
     /// 10), so from there the performance owns the backdrop, while before it
     /// the lanes the performer never touched must keep the scene changes they
-    /// were playing. At `Q` the pre-existing scene resumes.
+    /// were playing. The performance owns it until `Q`, or until the
+    /// performer hands the scene back (`scene_released`); there the
+    /// pre-existing scene resumes.
     fn splice_scene_lane(
         arrangement: &mut ProjectArrangement,
         previous: &ProjectArrangement,
         states: &[CapturedSongState],
         scene_launch_beats: &[f64],
-        baseline_scene: Option<usize>,
         punch_out: f64,
     ) {
-        let mut captured_events: Vec<SceneEvent> = Vec::new();
-        let mut effective = baseline_scene;
+        // Each span the performance owns: its scene changes, and its end.
+        let mut spans: Vec<(Vec<SceneEvent>, f64)> = Vec::new();
+        let mut owned = false;
+        // The scene the ARRANGEMENT marks as the region opens — the baseline
+        // the captured scene changes are measured against. `None` when the
+        // region opens on an unscened span (empty-arrangement spec 4.1), so
+        // the performance's first scene launch always differs and writes its
+        // marker.
+        let mut effective = states.first().and_then(|state| previous.scene_at_beat(state.start_beat));
         for state in states {
+            if state.scene_released {
+                if let Some((_, end)) = spans.last_mut().filter(|_| owned) {
+                    *end = state.start_beat;
+                }
+                owned = false;
+                effective = previous.scene_at_beat(state.start_beat);
+                continue;
+            }
             let launched = scene_launch_beats
                 .iter()
                 .any(|beat| *beat == state.start_beat);
             if launched && Some(state.scene) != effective {
-                captured_events.push(SceneEvent {
+                let event = SceneEvent {
                     start_beat: state.start_beat,
                     scene: state.scene,
-                });
+                };
+                match spans.last_mut().filter(|_| owned) {
+                    Some((events, _)) => events.push(event),
+                    None => spans.push((vec![event], punch_out)),
+                }
+                owned = true;
                 effective = Some(state.scene);
             }
         }
-        let Some(splice_start) = captured_events.first().map(|event| event.start_beat) else {
-            return;
-        };
-        // Resolved against the ORIGINAL lane, before anything is removed.
-        let restore_scene = previous.scene_at_beat(punch_out);
-
-        let mut lane: Vec<SceneEvent> = previous
-            .scene_lane
-            .iter()
-            .copied()
-            .filter(|event| event.start_beat < splice_start || event.start_beat >= punch_out)
-            .collect();
-        lane.extend(captured_events.iter().copied());
-        // Restore event at `Q`: the pre-existing scene resumes. It is omitted
-        // when the performance left that very scene in effect — the lane
-        // holds changes only, and a redundant event would re-anchor every
-        // backdrop lane's phase at `Q` (an event's beat IS its phase anchor,
-        // spec 7). Where the pre-existing backdrop phase differs anyway,
-        // `restore_lane_at_punch_out` carries it on a clip instead.
-        if punch_out < arrangement.end_beat {
-            if let Some(scene) = restore_scene {
-                if Some(scene) != effective
-                    && !lane.iter().any(|event| event.start_beat == punch_out)
-                {
-                    lane.push(SceneEvent {
-                        start_beat: punch_out,
-                        scene,
-                    });
+        for (events, end) in spans {
+            let start = events[0].start_beat;
+            let last = events.last().map(|event| event.scene);
+            let lane = &mut arrangement.scene_lane;
+            lane.retain(|event| event.start_beat < start || event.start_beat >= end);
+            lane.extend(events);
+            // Restore event at the span's end: the pre-existing scene
+            // resumes. It is omitted when the performance left that very
+            // scene in effect — the lane holds changes only, and a redundant
+            // event would re-anchor every backdrop lane's phase there (an
+            // event's beat IS its phase anchor, spec 7). Resolved against
+            // the ORIGINAL lane.
+            if end < arrangement.end_beat {
+                if let Some(scene) = previous.scene_at_beat(end) {
+                    if Some(scene) != last && !lane.iter().any(|event| event.start_beat == end) {
+                        lane.push(SceneEvent { start_beat: end, scene });
+                    }
                 }
             }
+            lane.sort_by(|a, b| {
+                a.start_beat
+                    .partial_cmp(&b.start_beat)
+                    .expect("scene event beats are finite")
+            });
         }
-        lane.sort_by(|a, b| {
-            a.start_beat
-                .partial_cmp(&b.start_beat)
-                .expect("scene event beats are finite")
-        });
-        arrangement.scene_lane = lane;
     }
 
     /// Decompose one lane's captured launches into clips over `[T, Q)`, where
@@ -851,15 +1005,12 @@ impl App {
     /// A touched lane's launches become clips: each state's resolved source
     /// (the explicit launch else the captured scene's cell — a scene launch
     /// stamps every lane it claims) with the free-run offset
-    /// `steps(beat - record_clock_origin) mod L` stamped (takes spec 7.2),
-    /// opened where it first differs and closed where the lane changes again
-    /// or at `Q`. The offset is measured in the RECORD CLOCK's domain — the
-    /// clock the launched lanes audibly free-ran against — not the
-    /// arrangement timeline: a capture that starts at the cursor (record
-    /// over a committed song) has record-clock zero at the cursor beat, and
-    /// stamping timeline beats there would rotate any pattern whose real
-    /// cycle doesn't divide the cursor position (timebase/sync p-locks). A
-    /// state resolving to nothing (an empty scene cell) opens no clip: the
+    /// `steps(beat) mod L` stamped (takes spec 7.2), opened where it first
+    /// differs and closed where the lane changes again or at `Q`. The beat
+    /// is the arrangement's own, wherever the capture started: launched
+    /// lanes play anchored to song beat zero
+    /// (`SongPlaybackRuntime::song_zero_clock_anchor`), and any other origin
+    /// would play the recording back rotated. A state resolving to nothing (an empty scene cell) opens no clip: the
     /// lane is genuinely silent there. At `Q` the pre-existing clips resume
     /// — `occlude_span` left-trimmed and re-stamped whatever the region cut
     /// into, so nothing has to be materialized to restore them.
@@ -870,29 +1021,42 @@ impl App {
         track: usize,
         states: &[CapturedSongState],
         punch_out: f64,
-        record_clock_origin: f64,
     ) -> Result<bool, String> {
-        let Some(first) = states
-            .iter()
-            .position(|state| state.touched.contains(&track))
-        else {
-            return Ok(false);
-        };
-        let touched_beat = states[first].start_beat;
-        if touched_beat >= punch_out {
-            return Ok(false);
+        let spans = claimed_spans(states, punch_out, |state| state.touched.contains(&track));
+        for (first, last, end) in &spans {
+            self.splice_captured_span(
+                arrangement,
+                scenes,
+                track,
+                &states[*first..*last],
+                *end,
+            )?;
         }
-        occlude_span(arrangement, scenes, track, touched_beat, punch_out)?;
+        Ok(!spans.is_empty())
+    }
+
+    /// One stretch of `track`'s lane the performer held without a break:
+    /// `states` are the captured states inside it, `end` where it was handed
+    /// back (or `Q`).
+    fn splice_captured_span(
+        &self,
+        arrangement: &mut ProjectArrangement,
+        scenes: &ProjectScenes,
+        track: usize,
+        states: &[CapturedSongState],
+        punch_out: f64,
+    ) -> Result<(), String> {
+        occlude_span(arrangement, scenes, track, states[0].start_beat, punch_out)?;
 
         let mut clips: Vec<ArrClip> = Vec::new();
         let mut open: Option<ArrClip> = None;
-        for state in &states[first..] {
+        for state in states {
             let beat = state.start_beat;
             if beat >= punch_out {
                 break;
             }
             let desired =
-                self.captured_lane_resolution(scenes, track, state, beat, record_clock_origin);
+                self.captured_lane_resolution(scenes, track, state, beat);
             if let Some(clip) = open.as_ref() {
                 if lane_resolution_matches(&stamped_clip_override(scenes, track, clip, beat), desired)
                 {
@@ -927,15 +1091,14 @@ impl App {
             clip.id = arrangement.allocate_clip_id()?;
             insert_clip_sorted(arrangement, track, clip);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// What `track` played at `beat` during the performance: the explicit
     /// launch if the performer made one, else the captured scene's cell, with
     /// the free-run phase stamped (takes spec 7.2 — every audible launched
-    /// pattern free-runs against the RECORD CLOCK, whose zero is
-    /// `record_clock_origin` on the arrangement timeline, so its position is
-    /// `steps(beat - record_clock_origin) mod L`). `None` when the lane
+    /// pattern is anchored to song beat zero, so its position is
+    /// `steps(beat) mod L`). `None` when the lane
     /// resolved to nothing, and for a member of a clip-bearing rack with no
     /// explicit launch: its rack lane carries it
     /// (docs/arrangement-rack-lanes-spec.md §4).
@@ -945,7 +1108,6 @@ impl App {
         track: usize,
         state: &CapturedSongState,
         beat: f64,
-        record_clock_origin: f64,
     ) -> Option<(u64, f64)> {
         let pattern_id = match state
             .overrides
@@ -962,7 +1124,7 @@ impl App {
         };
         Some((
             pattern_id,
-            self.advanced_offset(track, pattern_id, 0.0, beat - record_clock_origin),
+            self.advanced_offset(track, pattern_id, 0.0, beat),
         ))
     }
 
@@ -1086,6 +1248,14 @@ impl App {
     }
 }
 
+/// The commit's status, saying so when its scene pushes were left out.
+fn with_push_error(status: String, push_error: Option<String>) -> String {
+    match push_error {
+        Some(error) => format!("{status}; scene pushes were not recorded: {error}"),
+        None => status,
+    }
+}
+
 /// Write the take's scene pushes onto the push lane (epic eseq-vum0): each
 /// captured gesture becomes one region, its curve thinned to its shape, and
 /// replaces only what it covers. Recorded pushes keep replaying during the
@@ -1133,8 +1303,8 @@ fn scene_rack_pointers(scenes: &ProjectScenes, scene: usize) -> Vec<(u64, Option
 /// `T` is the first boundary the performer had authority over the rack
 /// (docs/arrangement-rack-lanes-spec.md §4). The rack lane's analogue of
 /// `splice_captured_lane`: each change of the rack's clip opens a rack-lane
-/// clip anchored on the record clock's zero, the same free-run every
-/// captured pattern lane is stamped against, and a silent rack opens none.
+/// clip anchored on song beat zero, the same phase every captured pattern
+/// lane is stamped with, and a silent rack opens none.
 /// The lane is created when the rack has none, which hands its members to
 /// it wherever their own lanes are empty.
 fn splice_captured_rack_lane(
@@ -1142,22 +1312,49 @@ fn splice_captured_rack_lane(
     group_id: u64,
     states: &[CapturedSongState],
     punch_out: f64,
-    record_clock_origin: f64,
 ) -> Result<(), String> {
-    let Some(first) = states
-        .iter()
-        .position(|state| state.touched_racks.contains(&group_id))
-    else {
-        return Ok(());
-    };
-    let touched_beat = states[first].start_beat;
-    if touched_beat >= punch_out {
-        return Ok(());
+    let claimed = |state: &CapturedSongState| state.touched_racks.contains(&group_id);
+    for (first, last, end) in claimed_spans(states, punch_out, claimed) {
+        splice_captured_rack_span(arrangement, group_id, &states[first..last], end)?;
     }
-    occlude_rack_span(arrangement, group_id, touched_beat, punch_out)?;
+    Ok(())
+}
+
+/// The stretches of a lane the performer held without a break, as (first
+/// state, one past the last, end beat): each from the state that claimed it
+/// to the one that handed it back, or to `punch_out`.
+fn claimed_spans(
+    states: &[CapturedSongState],
+    punch_out: f64,
+    claimed: impl Fn(&CapturedSongState) -> bool,
+) -> Vec<(usize, usize, f64)> {
+    let mut spans = Vec::new();
+    let mut first = None;
+    for (index, state) in states.iter().enumerate() {
+        match (first, claimed(state)) {
+            (None, true) if state.start_beat < punch_out => first = Some(index),
+            (Some(from), false) => {
+                spans.push((from, index, state.start_beat.min(punch_out)));
+                first = None;
+            }
+            _ => {}
+        }
+    }
+    spans.extend(first.map(|from| (from, states.len(), punch_out)));
+    spans
+}
+
+/// [`splice_captured_rack_lane`] over one unbroken claim of the rack.
+fn splice_captured_rack_span(
+    arrangement: &mut ProjectArrangement,
+    group_id: u64,
+    states: &[CapturedSongState],
+    punch_out: f64,
+) -> Result<(), String> {
+    occlude_rack_span(arrangement, group_id, states[0].start_beat, punch_out)?;
     let mut clips: Vec<RackArrClip> = Vec::new();
     let mut open: Option<RackArrClip> = None;
-    for state in &states[first..] {
+    for state in states {
         let beat = state.start_beat;
         if beat >= punch_out {
             break;
@@ -1176,7 +1373,7 @@ fn splice_captured_rack_lane(
             start_beat: beat,
             end_beat: punch_out,
             rack_clip,
-            anchor_beat: record_clock_origin,
+            anchor_beat: 0.0,
         });
     }
     clips.extend(open);
@@ -1228,6 +1425,7 @@ mod tests {
             touched: std::collections::BTreeSet::new(),
             rack_clips: BTreeMap::new(),
             touched_racks: BTreeSet::new(),
+            scene_released: false,
         }
     }
 
@@ -1249,6 +1447,7 @@ mod tests {
             kind: CaptureLaunchKind::Scene {
                 scene,
                 rack_clips: Vec::new(),
+                except: Vec::new(),
             },
         }
     }

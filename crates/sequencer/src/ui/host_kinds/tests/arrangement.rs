@@ -998,3 +998,19 @@ fn song_capture_failure_and_existence_follow_the_model() {
     h.sync();
     assert_eq!(h.eval_7d("song.exists"), Value::Bool(true));
 }
+
+#[test]
+fn arming_a_track_for_takes_holds_it_on_the_next_tick() {
+    let mut h = Harness::new();
+    h.sync();
+    let held = |h: &mut Harness| h.track_field(0, "held");
+    h.shared.record_armed.lock().unwrap()[0] = true;
+    h.tick();
+    assert_eq!(held(&mut h), Value::Bool(false), "Pattern recording keeps the pattern");
+    h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.tick();
+    assert_eq!(held(&mut h), Value::Bool(true));
+    h.shared.record_armed.lock().unwrap()[0] = false;
+    h.tick();
+    assert_eq!(held(&mut h), Value::Bool(false));
+}

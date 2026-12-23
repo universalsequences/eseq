@@ -56,6 +56,7 @@
         drop-sample-on-track
         drop-sample-new-track
         drop-on-track
+        track-drop-types
         drop-effect-on-bus
         launch-track-pattern
         select-prev-channel
@@ -986,6 +987,16 @@
 ;;     rows + stop + compact meter; below that, meters hide into pure clips.
 (def two-clip-rows-height ()
   (+ (* (+ (* 2 audio-slot-height) audio-slot-gap) (clip-cell-scale)) 0.02))
+
+;; The height the *mixer* tile starts at (eseq.seq-layout; dragging its edge
+;; sets another): three clip rows over everything else a strip shows, which
+;; takes 10.6 at the stock meter section. Nil without clips: no row to fit.
+(def tile-start-height ()
+  (if (compact?)
+    nil
+    (+ 5.2 (eseq.seq-core-state/effective-meter-section-height)
+       (* 3 (+ audio-slot-height audio-slot-gap) (clip-cell-scale))
+       (if eseq.seq-core-state/mixer-project-show-devices (+ 0.4 (eseq.seq-core-state/effective-devices-height)) 0))))
 
 (def clips-with-stop-min ()
   (+ (two-clip-rows-height) 1.0))
@@ -2817,9 +2828,9 @@
 ;; binding, so only the label, the clip grid and the mod ports ever re-render.
 (def track-strip (t &optional (mx nil))
   (let ((clips? (if mx (mx-clips? mx) (not (compact?))))
-        (depth (track-nesting-depth t))
-        (max-depth (mixer-max-group-depth))
-        (has-output? (not t.group)))
+      (depth (track-nesting-depth t))
+      (max-depth (mixer-max-group-depth))
+      (has-output? (not t.group)))
     (track-frame t track-strip-width
       (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
       (track-strip-props t)
@@ -2828,8 +2839,10 @@
         ;; bus); the container provides the color above.
         (if t.group
           nil
-          (box :width :fill :min-container-height (output-min-strip-h clips? depth max-depth)
-            (track-output-dropdown t)))
+          (list
+            (box :height 0.05)
+            (box :width :fill :min-container-height (output-min-strip-h clips? depth max-depth)
+              (track-output-dropdown t))))
         (if mx
           (track-fill-slot t mx)
           (if (compact?)
@@ -2844,10 +2857,10 @@
             (subtree :key (str "mixer-v2-track-clip-stop-" t.index)
               (track-clip-stop-bar t 0.95))))
         (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth has-output?) sends-section-height
-              (strip-top-spacer mx depth max-depth has-output?) nil
-              (box :width :fill :height sends-section-height :h-align :center :v-align :center
-                (track-sends-row t)))
-            (track-sends-section t (sends-min-strip-h-in mx clips? depth max-depth has-output?)))
+            (strip-top-spacer mx depth max-depth has-output?) nil
+            (box :width :fill :height sends-section-height :h-align :center :v-align :center
+              (track-sends-row t)))
+          (track-sends-section t (sends-min-strip-h-in mx clips? depth max-depth has-output?)))
         (strip-resize-divider (str "mixer-clip-split-" t.index) mx depth max-depth has-output?)
         (subtree :key (str "mixer-v2-meter-section-" t.index)
           (apply box
@@ -2880,9 +2893,9 @@
                   (box :flex 1 :height 1)
                   (track-meter-control t))))))
         (or (spaced-band (mod-ports-min-strip-h clips? depth max-depth has-output?) mod-port-row-height
-              nil (strip-bottom-spacer depth max-depth) (mod-port-row t))
-            (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth has-output?)
-              (mod-port-row t)))
+            nil (strip-bottom-spacer depth max-depth) (mod-port-row t))
+          (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth has-output?)
+            (mod-port-row t)))
         (subtree :key (str "mixer-v2-strip-label-" t.index)
           (strip-label t))))))
 
@@ -3548,6 +3561,7 @@
       :on-click (lambda (event) (select-bus b))
       :on-double-click (lambda (event) (show-fx-for-bus b))
       (v-stack :gap 0.08 :width :fill :height :fill :justify :end
+        (box :height 0.05)
         (box :width :fill :min-container-height (output-min-strip-h clips? 0 max-depth)
           (bus-output-dropdown b))
         (if mx
@@ -3799,6 +3813,7 @@
       :drop-meta (dict :kind "bus" :bus bus-idx)
       :on-drop (lambda (event) (drop-on-group-header event g))
       (v-stack :gap 0.08 :width :fill :align :center :height :fill :justify :end
+        (box :height 0.05)
         (box :width :fill :min-container-height (output-min-strip-h clips? depth max-depth)
           (bus-output-dropdown b))
         ;; Where a plain track strip shows its pattern grid, a clip-bearing
@@ -3834,10 +3849,10 @@
             (box :width :fill :height 0.95 :bg :transparent
               :min-container-height (clip-stop-min-strip-h depth max-depth))))
         (or (spaced-band (sends-min-strip-h-in mx clips? depth max-depth true) sends-section-height
-              (strip-top-spacer mx depth max-depth true true) nil
-              (box :width :fill :height sends-section-height :bg :transparent))
-            (box :width :fill :height sends-section-height :bg :transparent
-              :min-container-height (sends-min-strip-h-in mx clips? depth max-depth true)))
+            (strip-top-spacer mx depth max-depth true true) nil
+            (box :width :fill :height sends-section-height :bg :transparent))
+          (box :width :fill :height sends-section-height :bg :transparent
+            :min-container-height (sends-min-strip-h-in mx clips? depth max-depth true)))
         (strip-resize-divider (str "mixer-clip-split-group-" g.gid) mx depth max-depth true)
         (subtree :key (str "mixer-v2-group-meter-section-" g.gid)
           (if b
@@ -3856,9 +3871,9 @@
             (apply box (meter-section-props mx clips? depth max-depth true))))
         (let ((ports (if b (bus-mod-port-row b) (box :height mod-port-row-height))))
           (or (spaced-band (mod-ports-min-strip-h clips? depth max-depth true) mod-port-row-height
-                nil (strip-bottom-spacer depth max-depth true) ports)
-              (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth true)
-                ports)))
+              nil (strip-bottom-spacer depth max-depth true) ports)
+            (box :width :fill :min-container-height (mod-ports-min-strip-h clips? depth max-depth true)
+              ports)))
         (box :width :fill :height 0.88 :padding 0
           :background-color :transparent
           :key (str "group-badge-" g.gid)

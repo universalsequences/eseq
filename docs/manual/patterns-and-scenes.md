@@ -35,8 +35,13 @@ While the transport is stopped:
 While the transport is playing:
 
 1. The track switches at the next launch boundary (see Launch quantization below) and takes the pattern's sound.
-2. The scene is left unchanged. The launch is an **override**, and **Back to Arrangement** in the transport lights.
+2. The scene is left unchanged. The launch is an **override**, and **Back to Arrangement**, above the arrangement view's track headers, lights.
 3. The override lasts, through Stop, until you click **Back to Arrangement**. See [Arrangement](arrangement).
+
+The square under the track's cells stops it:
+
+- While the transport is playing, it hands the track back to the arrangement at once, exactly as clicking the track's lit tile in the arrangement view does. The scene is left unchanged. The square is lit only while there is a launched pattern to stop.
+- While the transport is stopped, it empties the current scene's cell for that track, so the scene plays nothing there. Command-Z undoes it.
 
 No other track changes. To change every track at once, launch a scene. To change which pattern a scene chooses, click the cell while the transport is stopped.
 

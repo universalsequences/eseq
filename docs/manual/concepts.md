@@ -158,7 +158,7 @@ In the example, set scene 1 at bar 1 and scene 2 at bar 9, then use Place Scene 
 
 ## One transport
 
-Session and arrangement share one transport. While the timeline plays, launching a pattern or a scene by hand overrides the timeline, and clicking a pattern cell launches it without editing the scene. **Back to Arrangement** in the transport hands control back to the timeline.
+Session and arrangement share one transport. While the timeline plays, launching a pattern or a scene by hand overrides the timeline, and clicking a pattern cell launches it without editing the scene. **Back to Arrangement**, above the track headers in the arrangement view, hands control back to the timeline.
 
 Play always starts the arrangement. If every lane is empty at the cursor, as in a new project, eseq launches the current scene instead. An override lasts, even through Stop, until you click Back to Arrangement. See [Arrangement](arrangement).
 

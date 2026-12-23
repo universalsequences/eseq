@@ -5,9 +5,9 @@
 
 use crate::*;
 
-use sequencer::app::audio_tracks::{AudioRegionPatch, BounceToAudioSpec, FadeHandle, Place};
+use sequencer::app::audio_tracks::{AudioRegionPatch, BounceToAudioSpec, FadeHandle, Place, RangeEdit};
 use sequencer::bounce::job::{ExportJob, ExportJobSettings, WorkerStatus};
-use sequencer::sequencer::{ChannelMode, ClipId, WarpMode};
+use sequencer::sequencer::{ChannelMode, ClipId, FadeDirection, WarpMode};
 use std::cell::RefCell;
 
 use super::song::{clip_ids, payload_map, require_number, require_whole};
@@ -24,6 +24,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "audio-region-duplicate",
     "audio-regions-delete",
     "audio-region-set",
+    "audio-region-edit",
+    "audio-region-edit-range",
     "audio-regions-normalize",
     "audio-region-audition",
     "audio-consolidate",
@@ -321,11 +323,37 @@ fn run(name: &str, payload: &Value, app: &mut app::App) -> Result<String, String
                     .filter(|v| v.is_finite() && *v >= 0.0)
                     .map(|v| v.round() as u64),
                 warp_markers: super::audio_clips::map_warp_markers(map, "warp-marker-frames"),
+                source_offset: map_number(map, "start-frame").map(|v| v.max(0.0).round() as u64),
+                loop_frames: super::audio_clips::map_pair(map, "loop-frames")
+                    .map(|(start, end)| (start.max(0.0).round() as u64, end.max(0.0).round() as u64)),
             };
             if patch != AudioRegionPatch::default() {
                 app.audio_regions_update(&ids, patch, map_bool(map, "live"))?;
             }
             Ok("Audio region updated".to_string())
+        }
+        // The clip editor shows this region (no :id: none).
+        "audio-region-edit" => {
+            app.set_edited_audio_region(map_number(map, "id").filter(|id| *id >= 0.0).map(|id| ClipId(id as u64)));
+            Ok(String::new())
+        }
+        "audio-region-edit-range" => {
+            let (edit, message) = match map_string(map, "op").as_deref() {
+                Some("reverse") => (RangeEdit::Reverse, "Reversed selection"),
+                Some("silence") => (RangeEdit::Silence, "Silenced selection"),
+                Some("fade-in") => (RangeEdit::Fade(FadeDirection::In), "Faded selection in"),
+                Some("fade-out") => (RangeEdit::Fade(FadeDirection::Out), "Faded selection out"),
+                Some("normalize") => (RangeEdit::Normalize, "Normalized selection"),
+                other => return Err(format!("unknown range edit {other:?}")),
+            };
+            app.audio_region_edit_range(
+                region_id(map)?,
+                require_number(map, "start")?,
+                require_number(map, "end")?,
+                edit,
+                super::audio_clips::parse_edge_mode(map),
+            )?;
+            Ok(message.to_string())
         }
         "audio-regions-normalize" => {
             let ids = if map.contains_key("ids") {

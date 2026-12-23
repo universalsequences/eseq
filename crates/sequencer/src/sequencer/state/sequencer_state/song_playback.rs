@@ -563,6 +563,11 @@ impl SequencerState {
         scenes.pin_track_override_to_effective(track)
     }
 
+    /// `mask` without the tracks that never latch (audio tracks).
+    pub(crate) fn latchable_lanes(&self, mask: u64) -> u64 {
+        mask & !self.audio_track_lanes.load(Ordering::Acquire)
+    }
+
     /// Latch specific tracks (a manual track launch during song playback).
     /// Latch-exempt tracks (audio tracks) are skipped.
     pub fn latch_song_manual_override(&self, tracks: impl IntoIterator<Item = usize>) {

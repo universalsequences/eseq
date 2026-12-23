@@ -129,6 +129,7 @@ impl App {
         }
         self.recording_kind = Some(RecordingKind::Capture);
         self.begin_song_capture_take(self.active_song_start_beat.unwrap_or(0.0));
+        self.capture_standing_launches(self.state.record_beats_now());
         self.set_song_transport_mode(SongTransportMode::ArrangementCapture);
         true
     }
@@ -242,7 +243,93 @@ impl App {
         // a SELF-WRITE, so the live-recorded content persists into the pool
         // instead of being skipped as stale and lost at the stop resync.
         self.state.pin_track_override_to_effective(track);
+        self.clear_arrangement_hold(track);
         true
+    }
+
+    /// Whether `track` is kept on the arrangement (`arrangement_held`).
+    pub fn arrangement_hold(&self, track: usize) -> bool {
+        self.track_registry
+            .id_at(track)
+            .is_some_and(|id| self.arrangement_held.contains(&id))
+    }
+
+    /// The held tracks as a bitmask.
+    pub fn arrangement_hold_mask(&self) -> u64 {
+        if self.arrangement_held.is_empty() {
+            return 0;
+        }
+        (0..self.tracks.len().min(64))
+            .filter(|&track| self.arrangement_hold(track))
+            .fold(0, |mask, track| mask | 1 << track)
+    }
+
+    pub(crate) fn clear_arrangement_hold(&mut self, track: usize) {
+        if let Some(id) = self.track_registry.id_at(track) {
+            self.arrangement_held.remove(&id);
+            self.take_arm_holds.remove(&id);
+        }
+    }
+
+    /// Arming for takes turns the track's pattern off: with the Take |
+    /// Pattern toggle on Take, each track of `armed` that was not armed at
+    /// the last call is held on the arrangement (`set_arrangement_hold`).
+    /// Disarming it, or switching to Pattern, ends a hold arming set. Only
+    /// the change acts, so a launch or a click on an armed track stands.
+    pub fn sync_take_arm_holds(&mut self, armed: impl IntoIterator<Item = usize>) {
+        let armed: std::collections::HashSet<_> = if self.record_target_kind() == RecordingKind::Capture {
+            armed
+                .into_iter()
+                .filter(|&track| track < self.tracks.len())
+                .filter_map(|track| self.track_registry.id_at(track))
+                .collect()
+        } else {
+            Default::default()
+        };
+        if armed == self.take_armed {
+            return;
+        }
+        let before = std::mem::replace(&mut self.take_armed, armed.clone());
+        for id in before.difference(&armed) {
+            if self.take_arm_holds.remove(id) {
+                self.arrangement_held.remove(id);
+            }
+        }
+        for id in armed.difference(&before) {
+            if self.arrangement_held.contains(id) {
+                continue;
+            }
+            let Some(track) = self.track_registry.index_of(*id) else {
+                continue;
+            };
+            match self.set_arrangement_hold(track, true) {
+                Ok(_) => {
+                    self.take_arm_holds.insert(*id);
+                }
+                Err(error) => eprintln!("arming for takes: {error}"),
+            }
+        }
+    }
+
+    /// Keep `track` on the arrangement, playing or stopped: hands it back
+    /// if a launch has it, and keeps Play's own scene launch off it, so a
+    /// take can be recorded without the scene's pattern underneath. `false`
+    /// lets Play bring the scene in there again.
+    pub fn set_arrangement_hold(&mut self, track: usize, on: bool) -> Result<String, String> {
+        let id = self
+            .track_registry
+            .id_at(track)
+            .filter(|_| track < self.tracks.len())
+            .ok_or_else(|| format!("Track {} does not exist", track + 1))?;
+        if !on {
+            self.clear_arrangement_hold(track);
+            return Ok(format!("Track {}: Play may launch its pattern", track + 1));
+        }
+        if self.state.arrangement_override_mask() >> track.min(63) & 1 == 1 {
+            self.back_to_song_track(track)?;
+        }
+        self.arrangement_held.insert(id);
+        Ok(format!("Track {}: arrangement only, its pattern stays off", track + 1))
     }
 
     /// A track created while the song is the playback authority is invisible
@@ -289,6 +376,10 @@ impl App {
         let _ = self.state.quantized_launches().cancel_all();
         let released_latch = self.state.song_manual_latch_mask();
         self.state.clear_song_manual_latch();
+        self.observe_arrangement_release(
+            (0..self.tracks.len().min(64)).filter(|track| released_latch >> track & 1 == 1).collect(),
+            true,
+        );
         if !self.song_playback_authority_active() {
             // The latch survives transport stop (Ableton's Back to
             // Arrangement): clearing it while stopped hands the latched
@@ -349,7 +440,12 @@ impl App {
         if self.state.song_manual_latch_mask() >> track.min(63) & 1 == 0 {
             return Ok(format!("Track {} is not manually overridden", track + 1));
         }
+        // Nor may a launch still waiting for its bar take the lane again.
+        let _ = self.state.quantized_launches().cancel_owner(
+            crate::quantized_launch::QuantizedLaunchOwner::TrackClip(track as u32),
+        );
         self.state.clear_song_manual_latch_track(track);
+        self.observe_arrangement_release(vec![track], false);
         // The latch survives Stop, and so does the lane's lit return button:
         // stopped, hand the lane's live grid back to the scene as
         // `back_to_song` does, so the next Play follows the arrangement.
@@ -436,6 +532,7 @@ impl App {
             // moment the transport flips, and a latch applied after that
             // misses every step-1 event on the first pass.
             self.auto_latch_selected_scene_on_silent_start();
+            self.capture_standing_launches(0.0);
             self.state.start_playback();
             return Ok(SongTransportMode::ArrangementCapture);
         }
@@ -455,6 +552,83 @@ impl App {
         self.prepare_song_playback(0.0, Some(end_beat))?;
         self.state.start_playback();
         Ok(())
+    }
+
+    /// Whether Play, pressed now, would launch the current scene because
+    /// nothing is arranged at the cursor: the stopped-transport forecast of
+    /// `auto_latch_selected_scene_on_silent_start`.
+    pub fn play_would_launch_scene(&self) -> bool {
+        if self.transport_engaged() {
+            return false;
+        }
+        let beat = self.arrangement_cursor_beat;
+        self.state.with_committed_arrangement(|arrangement| {
+            let Some(arrangement) = arrangement else {
+                return true;
+            };
+            let covers = |start: f64, end: f64| start <= beat && beat < end;
+            let arranged = beat < arrangement.end_beat
+                && (arrangement.scene_lane.iter().any(|event| event.start_beat <= beat)
+                    || arrangement
+                        .track_lanes
+                        .iter()
+                        .flatten()
+                        .any(|clip| covers(clip.start_beat, clip.end_beat))
+                    || arrangement
+                        .rack_lanes
+                        .values()
+                        .flatten()
+                        .any(|clip| covers(clip.start_beat, clip.end_beat)));
+            // The launch checks past-the-end starts for audio too.
+            let audio_ahead = arrangement.audio_lanes.iter().enumerate().any(|(track, lane)| {
+                self.is_audio_track(track) && lane.iter().any(|region| region.end_beat > beat)
+            });
+            !arranged && !audio_ahead
+        })
+    }
+
+    /// What each track plays over the timeline, or will once Play is
+    /// pressed: 0 for nothing (it follows the timeline), a pattern's or
+    /// session clip's id, or -1 for a launch that plays nothing there.
+    pub fn arrangement_overrides(&self) -> Vec<i64> {
+        let mask = self.state.arrangement_override_mask();
+        let forecast = self.play_would_launch_scene();
+        if mask == 0 && !forecast {
+            return vec![0; self.tracks.len()];
+        }
+        let held = self.arrangement_hold_mask();
+        let scene = self.state.current_scene_index();
+        let scene_id = self.state.current_scene_id();
+        (0..self.tracks.len())
+            .map(|track| {
+                let bit = |mask: u64| track < 64 && mask >> track & 1 == 1;
+                let audio = self.audio_clip_track_id(track);
+                if bit(mask) {
+                    let playing = if audio.is_some() {
+                        self.audio_clip_current_launch(track).map_or(0, |launch| launch.clip)
+                    } else {
+                        self.state
+                            .track_pattern_cells(track)
+                            .iter()
+                            .find(|cell| cell.active_effective)
+                            .map_or(0, |cell| cell.pattern_id.0)
+                    };
+                    return if playing == 0 { -1 } else { playing as i64 };
+                }
+                if !forecast || bit(held) {
+                    return 0;
+                }
+                match audio {
+                    Some(id) => scene_id
+                        .and_then(|scene| self.audio_clip_store().clip_for_scene(id, scene))
+                        .map_or(0, |clip| clip.0 as i64),
+                    None => self
+                        .state
+                        .scene_track_pattern_id(scene, track)
+                        .map_or(0, |pattern| pattern.0 as i64),
+                }
+            })
+            .collect()
     }
 
     /// Auto-latch on a silent start (unified-transport spec 4.1): when the
@@ -513,15 +687,46 @@ impl App {
         //
         // Best-effort: a scene that cannot launch (no cells yet) leaves the
         // silent arrangement playing, which is the pre-latch state anyway.
-        let _ = self.apply_pattern_launch_at(
-            &crate::quantized_launch::PatternLaunchTarget::Scene { scene },
-            Some(0.0),
-            false,
-        );
+        //
+        // Tracks held on the arrangement stay out of it: the others launch
+        // the scene's patterns (the scene itself already is the current one),
+        // and a capture records the scene without the held lanes.
+        let held = self.arrangement_hold_mask();
+        let events_before = self.song_capture_take.as_ref().map_or(0, |take| take.event_count());
+        let target = if held == 0 {
+            Some(crate::quantized_launch::PatternLaunchTarget::Scene { scene })
+        } else {
+            let tracks: Vec<usize> = (0..self.tracks.len().min(64))
+                .filter(|&track| {
+                    held >> track & 1 == 0
+                        && !self.is_audio_track(track)
+                        && self.state.scene_track_pattern_id(scene, track).is_some()
+                })
+                .collect();
+            (!tracks.is_empty())
+                .then_some(crate::quantized_launch::PatternLaunchTarget::SceneTracks { scene, tracks })
+        };
+        if let Some(target) = target {
+            let _ = self.apply_pattern_launch_at(&target, Some(0.0), false);
+        }
+        if held != 0 {
+            // As for a whole scene launch: the scene is the performer's
+            // while any lane is.
+            if self.state.song_manual_latch_mask() != 0 {
+                self.state.latch_song_scene_override();
+            }
+            let held = (0..self.tracks.len().min(64)).filter(|track| held >> track & 1 == 1).collect();
+            self.capture_scene_launch_except(scene, held, events_before);
+        }
         // The scene's audio clips join its patterns, as a scene launch
         // plays them.
         if let Some(scene_id) = self.state.current_scene_id() {
-            for error in self.audio_clips_launch_scene(scene_id, super::audio_clips::ClipLaunchOptions::now) {
+            let held = self.arrangement_held.clone();
+            for error in self.audio_clips_launch_scene_except(
+                scene_id,
+                &held,
+                super::audio_clips::ClipLaunchOptions::now,
+            ) {
                 eprintln!("audio clip: {error}");
             }
         }
@@ -1228,7 +1433,6 @@ mod tests {
         assert_eq!(mode, SongTransportMode::SongPlayback);
         assert_eq!(app.recording_kind, Some(RecordingKind::Overdub));
         assert!(!app.take_recording_active(), "notes overdub, not take");
-        assert!(!app.song_edits_locked(), "arrangement edits stay unlocked");
         assert!(app.song_capture_take.is_none(), "no arrangement capture opens");
 
         // Launching a scene during Pattern recording plays/latches live
@@ -1426,10 +1630,6 @@ mod tests {
         let mode = app.song_transport_play(false).expect("play succeeds");
         assert_eq!(mode, SongTransportMode::SongPlayback);
         assert!(app.state.is_playing());
-        assert!(
-            !app.song_edits_locked(),
-            "ordinary song editing stays available during playback"
-        );
         assert!(app.active_runtime_song.is_some());
         assert_eq!(app.song_transport_mode.binding_str(), "song-playback");
         // Row zero was applied as the launch state.
@@ -1439,7 +1639,6 @@ mod tests {
         assert_eq!(status.as_deref(), Some("Song playback stopped"));
         assert_eq!(app.song_transport_mode, SongTransportMode::Stopped);
         assert!(!app.state.is_playing());
-        assert!(!app.song_edits_locked());
         assert!(app.active_runtime_song.is_none());
     }
 
@@ -1751,7 +1950,6 @@ mod tests {
         let mode = app.song_transport_play(true).expect("capture starts");
         assert_eq!(mode, SongTransportMode::ArrangementCapture);
         assert!(app.state.is_playing());
-        assert!(app.song_edits_locked(), "song edits lock during capture");
         assert!(
             app.active_runtime_song.is_some(),
             "capture runs ON TOP of song playback (takes spec 9.3)"
@@ -2207,7 +2405,7 @@ mod tests {
     }
 
     #[test]
-    fn song_edit_primitives_are_available_in_playback_but_locked_during_capture() {
+    fn song_edit_primitives_are_available_in_playback_and_during_capture() {
         let mut app = app_with_song();
         app.song_transport_play(false).expect("play succeeds");
         app.arr_set_loop(true)
@@ -2216,16 +2414,9 @@ mod tests {
 
         record_into_takes(&app);
         app.song_transport_play(true).expect("capture starts");
-        let error = app
-            .arr_set_loop(false)
-            .expect_err("capture owns the arrangement splice");
-        assert_eq!(
-            error,
-            "song editing is unavailable during arrangement capture"
-        );
+        app.arr_set_loop(false).expect("capture allows arrangement edits");
         let _ = app.song_transport_stop();
-        app.arr_set_loop(false)
-            .expect("editing unlocks after capture stops");
+        assert!(!app.state.committed_arrangement().unwrap().loop_enabled);
     }
 
     #[test]
@@ -2696,6 +2887,184 @@ mod tests {
             "the clip is the launch"
         );
         app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    #[test]
+    fn a_held_track_stays_out_of_plays_own_scene_launch_and_out_of_the_capture() {
+        let mut app = test_app_two_tracks();
+        app.track_registry = crate::sequencer::TrackRegistry::for_legacy_track_count(2).unwrap();
+        app.arr_clear().expect("start from an empty arrangement");
+
+        // Ahead of time, while stopped with nothing latched.
+        app.set_arrangement_hold(0, true).expect("hold track 1");
+        start_capture(&mut app);
+        assert_eq!(app.state.song_manual_latch_mask(), 0b10, "only track 2 plays its pattern");
+        app.state.set_scheduler_rendered_beats(8.0);
+        app.song_transport_stop().expect("stop commits");
+        let arrangement = app.state.committed_arrangement().unwrap();
+        assert!(
+            arrangement.track_lanes[0].iter().all(|clip| clip.pattern_id.is_none()),
+            "the silent pattern was not written: {:?}",
+            arrangement.track_lanes[0]
+        );
+        assert!(arrangement.track_lanes[1].iter().any(|clip| clip.pattern_id.is_some()));
+        assert_eq!(arrangement.scene_lane.len(), 1, "the scene itself is recorded");
+        assert_eq!((arrangement.scene_lane[0].start_beat, arrangement.scene_lane[0].scene), (0.0, 0));
+
+        // The hold outlives Stop; handing a latched track back holds it too.
+        app.arr_clear().unwrap();
+        app.state.set_scheduler_rendered_beats(0.0);
+        app.song_transport_play(false).expect("play");
+        assert_eq!(app.state.song_manual_latch_mask(), 0b10);
+        app.set_arrangement_hold(1, true).expect("hold track 2 mid-play");
+        assert_eq!(app.state.song_manual_latch_mask(), 0);
+        app.song_transport_stop().unwrap();
+        app.song_transport_play(false).expect("play again");
+        assert_eq!(app.state.song_manual_latch_mask(), 0, "every track is held");
+        app.song_transport_stop().unwrap();
+
+        // Letting go, or launching, brings the pattern back.
+        app.set_arrangement_hold(1, false).unwrap();
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::SceneTracks {
+            scene: 1,
+            tracks: vec![0],
+        })
+        .expect("launch on the held track");
+        assert_eq!(app.arrangement_hold_mask(), 0);
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    /// Launches made before Play sound through the pass, so they are recorded
+    /// from its start, over whatever the arrangement had there.
+    #[test]
+    fn a_capture_records_the_scene_launched_before_play() {
+        let mut app = app_with_song();
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 2 }).expect("launch");
+        start_capture(&mut app);
+        app.state.set_scheduler_rendered_beats(4.0);
+        app.song_transport_stop().expect("stop commits");
+        let arrangement = app.state.committed_arrangement().unwrap();
+        assert_eq!((arrangement.scene_lane[0].start_beat, arrangement.scene_lane[0].scene), (0.0, 2));
+        let clip = arrangement.track_lanes[0][0];
+        assert_eq!((clip.start_beat, clip.end_beat, clip.pattern_id), (0.0, 4.0, Some(3)));
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    #[test]
+    fn a_capture_records_a_pattern_launched_before_play_and_no_scene() {
+        let mut app = app_with_song();
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::SceneTracks { scene: 2, tracks: vec![0] })
+            .expect("launch");
+        let scenes = app.state.committed_arrangement().unwrap().scene_lane;
+        start_capture(&mut app);
+        app.state.set_scheduler_rendered_beats(4.0);
+        app.song_transport_stop().expect("stop commits");
+        let arrangement = app.state.committed_arrangement().unwrap();
+        assert_eq!(arrangement.scene_lane, scenes, "no scene was launched");
+        assert_eq!(arrangement.track_lanes[0][0].pattern_id, Some(3));
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    /// Record engaged mid-pass takes over what already plays from there on.
+    #[test]
+    fn punching_in_records_what_was_already_launched_from_there() {
+        let mut app = app_with_song();
+        app.set_arrangement_view_visible(true);
+        record_into_takes(&app);
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 2 }).expect("launch");
+        app.state.set_scheduler_rendered_beats(0.0);
+        app.song_transport_play(false).expect("play");
+        app.state.set_scheduler_rendered_beats(2.0);
+        app.set_song_record_engaged(true).expect("punch in");
+        app.state.set_scheduler_rendered_beats(6.0);
+        app.song_transport_stop().expect("stop commits");
+        let arrangement = app.state.committed_arrangement().unwrap();
+        assert!(arrangement.scene_lane.iter().any(|event| (event.start_beat, event.scene) == (2.0, 2)));
+        assert!(arrangement.track_lanes[0]
+            .iter()
+            .any(|clip| (clip.start_beat, clip.end_beat, clip.pattern_id) == (2.0, 6.0, Some(3))));
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    /// The arrangement stays editable while it records: the edit is kept, is
+    /// its own undo step, and the pass lands on the edited arrangement.
+    #[test]
+    fn edits_made_while_capturing_survive_the_stop_commit() {
+        let mut app = test_app_two_tracks();
+        app.track_registry = crate::sequencer::TrackRegistry::for_legacy_track_count(2).unwrap();
+        app.arr_clear().unwrap();
+        let clip = app
+            .arr_clip_create(1, 0.0, 4.0, crate::sequencer::LaneSource::Pattern(PatternId(1)), 0.0)
+            .expect("a clip to play");
+        let depth = app.history.undo_len();
+        start_capture(&mut app);
+        let before = app.active_runtime_song.clone().unwrap();
+        app.arr_clip_resize(clip, 0.0, 12.0).expect("resize while recording");
+        assert_eq!(app.history.undo_len(), depth + 1);
+        assert!(
+            !Arc::ptr_eq(&before, app.active_runtime_song.as_ref().unwrap()),
+            "the playing song follows the edit"
+        );
+        app.state.set_scheduler_rendered_beats(2.0);
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::SceneTracks { scene: 1, tracks: vec![0] })
+            .expect("launch");
+        app.state.set_scheduler_rendered_beats(8.0);
+        app.song_transport_stop().expect("stop commits");
+        let resized = |app: &App| {
+            let arrangement = app.state.committed_arrangement().unwrap();
+            arrangement.track_lanes[1].iter().any(|clip| (clip.start_beat, clip.end_beat) == (0.0, 12.0))
+        };
+        assert!(resized(&app), "the edit is kept");
+        assert_eq!(app.state.committed_arrangement().unwrap().track_lanes[0].len(), 1, "and so is the pass");
+        let _ = crate::app::edit::undo(&mut app);
+        assert!(resized(&app), "undoing the recording leaves the edit");
+        assert!(app.state.committed_arrangement().unwrap().track_lanes[0].is_empty());
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    #[test]
+    fn a_capture_with_every_track_held_still_records_the_scene() {
+        let mut app = test_app_two_tracks();
+        app.track_registry = crate::sequencer::TrackRegistry::for_legacy_track_count(2).unwrap();
+        app.arr_clear().unwrap();
+        app.set_arrangement_hold(0, true).unwrap();
+        app.set_arrangement_hold(1, true).unwrap();
+        start_capture(&mut app);
+        assert_eq!(app.state.song_manual_latch_mask(), 0);
+        app.state.set_scheduler_rendered_beats(8.0);
+        app.song_transport_stop().expect("stop commits");
+        let arrangement = app.state.committed_arrangement().unwrap();
+        assert_eq!(arrangement.scene_lane.len(), 1);
+        assert!(arrangement.track_lanes.iter().flatten().all(|clip| clip.pattern_id.is_none()));
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    #[test]
+    fn arming_for_takes_holds_the_track_until_it_disarms_or_launches() {
+        let mut app = test_app_two_tracks();
+        app.track_registry = crate::sequencer::TrackRegistry::for_legacy_track_count(2).unwrap();
+        // Pattern target: arming overdubs, so the pattern keeps playing.
+        app.sync_take_arm_holds([0]);
+        assert_eq!(app.arrangement_hold_mask(), 0);
+        // Switching to Take holds what is armed, and hands it back.
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+        record_into_takes(&app);
+        app.sync_take_arm_holds([0]);
+        assert_eq!(app.arrangement_hold_mask(), 0b01);
+        assert_eq!(app.state.song_manual_latch_mask(), 0b10);
+        app.sync_take_arm_holds([]);
+        assert_eq!(app.arrangement_hold_mask(), 0, "disarming ends it");
+        // A launch on an armed track stands: record over its pattern.
+        app.sync_take_arm_holds([0]);
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::SceneTracks { scene: 1, tracks: vec![0] })
+            .unwrap();
+        app.sync_take_arm_holds([0]);
+        assert_eq!(app.arrangement_hold_mask(), 0);
+        // A hold the performer set outlives arming.
+        app.set_arrangement_hold(1, true).unwrap();
+        app.sync_take_arm_holds([1]);
+        app.sync_take_arm_holds([]);
+        assert_eq!(app.arrangement_hold_mask(), 0b10);
     }
 
     #[test]
@@ -3283,14 +3652,13 @@ mod tests {
 
     /// The user-reported repro: a committed song, arrangement-record started
     /// AT THE CURSOR (record-clock zero = cursor beat), and an unquantized
-    /// scene launch of a p-locked pattern. The launched lane audibly
-    /// free-runs against the RECORD clock, so the stamp must be
-    /// `steps(beat - cursor)`, not `steps(timeline_beat)` — on a pattern
+    /// scene launch of a p-locked pattern. A launched lane plays anchored to
+    /// song beat zero wherever Play started, so the stamp must be
+    /// `steps(timeline_beat)`, not `steps(beat - cursor)` — on a pattern
     /// whose real cycle (5.0 here) doesn't divide the cursor position, the
-    /// two differ and the timeline-domain stamp plays back rotated and off
-    /// the sync grid.
+    /// two differ and the wrong one plays back rotated and off the sync grid.
     #[test]
-    fn capture_from_cursor_stamps_record_clock_phase_for_plocked_pattern() {
+    fn capture_from_cursor_stamps_the_timeline_phase_for_plocked_pattern() {
         use crate::sequencer::{PatternId, PatternSnapshot, StepParam, Timebase};
         let mut app = test_app_two_tracks();
         let mut snapshots = vec![
@@ -3333,13 +3701,13 @@ mod tests {
                 .expect("scene 1's cell pattern")
                 .step_geometry()
         });
-        // What the performer heard: free-run 1.3 beats into the record
-        // clock. What the timeline-domain stamp would wrongly claim: 5.3.
-        let heard = geometry.steps_at_beats(1.3);
-        let timeline_stamp = geometry.steps_at_beats(5.3);
+        // What the performer heard: song beat 5.3. What a record-clock stamp
+        // would wrongly claim: 1.3 beats in.
+        let heard = geometry.steps_at_beats(5.3);
+        let record_clock_stamp = geometry.steps_at_beats(1.3);
         assert!(
-            (heard - timeline_stamp).abs() > 0.5,
-            "fixture must discriminate the two domains: {heard} vs {timeline_stamp}"
+            (heard - record_clock_stamp).abs() > 0.5,
+            "fixture must discriminate the two domains: {heard} vs {record_clock_stamp}"
         );
 
         let arrangement = app
@@ -3353,7 +3721,7 @@ mod tests {
         assert_eq!(clip.pattern_id, Some(2));
         assert!(
             (clip.offset_steps - heard).abs() < 1e-6,
-            "clip stamped {} but the performer heard record-clock phase {}",
+            "clip stamped {} but the performer heard phase {}",
             clip.offset_steps,
             heard
         );
@@ -3459,6 +3827,75 @@ mod tests {
                     .all(|over| over.track != 0 || over.take_id.is_none())),
             "the scene replaced the take for the whole punch region"
         );
+        app.state.set_scheduler_rendered_beats(0.0);
+    }
+
+    /// Track 1's clips as (start, end, pattern).
+    fn lane_clips(app: &App, track: usize) -> Vec<(f64, f64, Option<u64>)> {
+        app.state.committed_arrangement().expect("an arrangement").track_lanes[track]
+            .iter()
+            .map(|clip| (clip.start_beat, clip.end_beat, clip.pattern_id))
+            .collect()
+    }
+
+    /// User repro: launch a clip while recording, then take it off again. The
+    /// capture stops writing it where it stopped sounding, on a blank lane
+    /// (silence follows) and over arranged clips (they resume), and a second
+    /// launch opens a second clip.
+    #[test]
+    fn a_track_handed_back_during_a_capture_stops_being_written() {
+        for arranged in [false, true] {
+            let mut app = app_with_song();
+            if !arranged {
+                app.arr_clear().expect("an empty arrangement");
+                app.set_arrangement_hold(0, true).expect("a blank track");
+            }
+            start_capture(&mut app);
+            assert_eq!(app.state.song_manual_latch_mask(), 0);
+            for (beat, launch) in [(1.0, true), (3.0, false), (5.0, true), (6.0, false)] {
+                app.state.set_scheduler_rendered_beats(beat);
+                if launch {
+                    app.apply_manual_pattern_launch(
+                        &PatternLaunchTarget::TrackPattern { track: 0, pattern: 3 }).expect("launch");
+                } else {
+                    app.set_arrangement_hold(0, true).expect("hands back");
+                }
+            }
+            app.state.set_scheduler_rendered_beats(10.0);
+            app.song_transport_stop().expect("stop commits");
+            let clips = lane_clips(&app, 0);
+            if arranged {
+                assert_eq!(clips, vec![
+                    (0.0, 1.0, Some(1)), (1.0, 3.0, Some(3)), (3.0, 4.0, Some(1)),
+                    (4.0, 5.0, Some(2)), (5.0, 6.0, Some(3)), (6.0, 8.0, Some(2)),
+                    (8.0, 16.0, Some(3)),
+                ]);
+            } else {
+                assert_eq!(clips, vec![(1.0, 3.0, Some(3)), (5.0, 6.0, Some(3))]);
+            }
+            app.state.set_scheduler_rendered_beats(0.0);
+        }
+    }
+
+    /// The global Back to Arrangement during a capture: every lane and the
+    /// scene lane go back to what was arranged.
+    #[test]
+    fn back_to_arrangement_during_a_capture_ends_the_captured_scene() {
+        let mut app = app_with_song();
+        start_capture(&mut app);
+        app.state.set_scheduler_rendered_beats(1.0);
+        app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 2 }).expect("launch");
+        app.state.set_scheduler_rendered_beats(3.0);
+        app.back_to_song().expect("back to the arrangement");
+        app.state.set_scheduler_rendered_beats(6.0);
+        app.song_transport_stop().expect("stop commits");
+        let scenes: Vec<_> = app.state.committed_arrangement().unwrap().scene_lane
+            .iter().map(|event| (event.start_beat, event.scene)).collect();
+        assert_eq!(scenes, vec![(0.0, 0), (1.0, 2), (3.0, 0), (4.0, 1), (8.0, 2)]);
+        assert_eq!(lane_clips(&app, 0), vec![
+            (0.0, 1.0, Some(1)), (1.0, 3.0, Some(3)), (3.0, 4.0, Some(1)),
+            (4.0, 8.0, Some(2)), (8.0, 16.0, Some(3)),
+        ]);
         app.state.set_scheduler_rendered_beats(0.0);
     }
 

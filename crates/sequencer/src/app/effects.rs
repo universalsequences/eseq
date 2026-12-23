@@ -9000,6 +9000,33 @@ mod tests {
         graph.process_block();
     }
 
+    /// The record clock is re-anchored by every audio callback, so a push
+    /// step can be stamped slightly before the one it follows. The recording
+    /// must survive that: Stop used to reject the whole pass.
+    #[test]
+    fn a_push_stamped_backwards_by_the_clock_does_not_lose_the_recording() {
+        use crate::app::song_capture::ScenePushStep::{Begin, End, Value};
+        let graph = TestLiveGraph::new("scene-push-backwards", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        let second = app
+            .apply_recorded_scene_structure_mutation("Create scene", |app| {
+                Ok(crate::app::test_rig::new_scene(app))
+            })
+            .unwrap();
+        app.begin_song_capture_take(0.0);
+        app.record_scene_push_at(Begin { target_scene: second, value: 0.0 }, 4.0);
+        app.record_scene_push_at(Value(0.5), 5.0);
+        app.record_scene_push_at(Value(0.1), 4.99);
+        app.record_scene_push_at(Value(1.0), 6.0);
+        app.record_scene_push_at(End, 5.995);
+        app.finish_song_capture_take(16.0).expect("commit");
+        let arrangement = app.state.committed_arrangement().expect("arrangement");
+        assert_eq!(arrangement.push_lane.len(), 1);
+        assert_eq!(arrangement.push_lane[0].end_beat, 6.0);
+        graph.process_block();
+    }
+
     /// eseq-vum0: a recorded push replays through the live push path — the
     /// effect morphs toward the target scene by the curve, lets go after the
     /// region, and a held live gesture wins over the recording.

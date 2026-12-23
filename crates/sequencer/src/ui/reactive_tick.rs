@@ -226,6 +226,20 @@ pub(crate) fn sync_reactive_tick(
         // Clip selection is dormant while the timeline is off screen (takes
         // spec 16.6), so the binding needs the view state before it resolves.
         app.set_arrangement_view_visible(editor_has_visible_buffer(&editor, "*arrangement*"));
+        // Arming for takes turns a track's pattern off; an armed rack arms its
+        // pads. Before the bindings: handing a lane back moves its sound.
+        if !app.record_arm_sync_pending {
+            let mut armed: Vec<usize> = {
+                let flags = ctx.shared.record_armed.lock().unwrap();
+                (0..flags.len()).filter(|&track| flags[track]).collect()
+            };
+            if let Some(rack) = *ctx.shared.armed_rack.lock().unwrap() {
+                armed.extend(
+                    app.groups.iter().filter(|group| group.id == rack).flat_map(|group| group.members.iter().copied()),
+                );
+            }
+            app.sync_take_arm_holds(armed);
+        }
         // Sound binding (takes spec 16.2): keep the live device mirror on the
         // bound source before anything reads it. This is where a song row
         // transition (rule 2) re-binds the panel and the monitor sound, and

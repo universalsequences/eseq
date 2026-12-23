@@ -23,9 +23,11 @@ use crate::instruments::beats_warp::{
 use crate::instruments::complex_warp::{ComplexBlock, ComplexWarp};
 use crate::instruments::{sample_core, warp_grid};
 pub use crate::sequencer::FadeHandle;
+use crate::app::audio_clips::edits as clip_edits;
 use crate::sequencer::{
     audio_frames_to_beats, crossfade_room, crossfade_window, fade_curve_for_midpoint, fade_curve_power,
-    regions_abut, AudioRegion, AudioSourceMeta, ChannelMode, ClipId, InstrumentType, ProjectArrangement,
+    regions_abut, AudioClipId, AudioRegion, AudioSourceMeta, ChannelMode, ClipEdit, ClipEditOp, ClipId, EdgeMode,
+    EditPos, EditRange, FadeDirection, InstrumentType, ProjectArrangement,
     RegionLockTarget, WarpMode,
 };
 
@@ -48,6 +50,7 @@ pub struct AudioRegionView {
     /// Source seconds the region spans at the current tempo.
     pub span_seconds: f64,
     pub source_seconds: f64,
+    pub sample_rate: u32,
     pub gain_db: f32,
     pub fade_in_seconds: f32,
     pub fade_out_seconds: f32,
@@ -119,6 +122,23 @@ pub struct AudioRegionPatch {
     /// Replace the warp markers (normalized on the way in); the region keeps
     /// its beats, so its audio moves under them.
     pub warp_markers: Option<Vec<WarpMarker>>,
+    /// Source frame heard at the region's start (its place and length on
+    /// the timeline stay).
+    pub source_offset: Option<u64>,
+    /// A looping region's loop window `[start, end)` in source frames, an
+    /// end of 0 meaning the source's end. Ignored while it does not loop.
+    pub loop_frames: Option<(u64, u64)>,
+}
+
+/// What [`App::audio_region_edit_range`] does to a stretch of a region's
+/// source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangeEdit {
+    Reverse,
+    Silence,
+    Fade(FadeDirection),
+    /// Raise (or lower) the stretch's peak to -0.5 dBFS.
+    Normalize,
 }
 
 /// Decoded sources and the last snapshot inputs each player was given.
@@ -142,6 +162,8 @@ pub struct AudioTrackRuntime {
     /// (the regions' locks plus any earlier ones, so a removed lock still
     /// reverts its parameter to the track value).
     lock_targets: HashMap<usize, Vec<RegionLockTarget>>,
+    /// The region the clip editor shows (its source's onsets are published).
+    edited_region: Option<ClipId>,
     /// In-flight background consolidation jobs (`Cmd+J`), drained on the UI tick.
     pending_consolidates: Vec<std::sync::mpsc::Receiver<Result<ConsolidatedAudio, String>>>,
 }
@@ -977,6 +999,8 @@ impl App {
             warp_decay,
             warp_anchor_frame,
             warp_markers,
+            source_offset,
+            loop_frames,
         } = patch;
         for value in [
             gain_db,
@@ -1121,6 +1145,23 @@ impl App {
                     region.warp.markers = markers.clone();
                     normalize_markers(&mut region.warp.markers);
                 }
+                if let Some(offset) = source_offset {
+                    region.source_offset = offset.min(meta.frames.saturating_sub(1));
+                }
+                if region.loop_enabled {
+                    if let Some((start, end)) = loop_frames {
+                        let end = if end == 0 { meta.frames } else { end.min(meta.frames) };
+                        if end <= start {
+                            return Err("The loop needs a positive length".to_string());
+                        }
+                        (region.loop_start, region.loop_end) = (start, end);
+                    }
+                    // Playback enters the loop from its start point, so that
+                    // point is never past the loop's end.
+                    if region.source_offset >= region.loop_end {
+                        region.source_offset = region.loop_start;
+                    }
+                }
                 if timing_changed && !region.loop_enabled && old_span_frames > 0.0 {
                     let from = region.source_offset as f64;
                     let new_beats = region.beats_between(from, from + old_span_frames, spb, meta.sample_rate);
@@ -1140,6 +1181,97 @@ impl App {
             }
             Ok(())
         })
+    }
+
+    /// Apply `edit` to source seconds `[start, end)` of region `id`: the
+    /// edited audio becomes a new source this region alone plays, so other
+    /// regions of the same recording are untouched and undo brings the
+    /// original back. The source keeps its length, so nothing moves.
+    pub fn audio_region_edit_range(
+        &mut self,
+        id: ClipId,
+        start_seconds: f64,
+        end_seconds: f64,
+        edit: RangeEdit,
+        edge: EdgeMode,
+    ) -> Result<(), String> {
+        if !start_seconds.is_finite() || !end_seconds.is_finite() {
+            return Err("The selection must be finite".to_string());
+        }
+        let arrangement = self.require_arrangement()?;
+        let (_, region) = Self::locate_audio_region(&arrangement, id)?;
+        let meta = arrangement.region_source(&region)?.clone();
+        let pcm = Arc::clone(
+            self.audio_tracks
+                .pcm
+                .get(&meta.file)
+                .ok_or_else(|| format!("Audio '{}' is offline", meta.name))?,
+        );
+        let frame = |seconds: f64| (seconds.max(0.0) * f64::from(pcm.sample_rate)).round() as usize;
+        let start = frame(start_seconds.min(end_seconds));
+        let end = frame(start_seconds.max(end_seconds)).min(pcm.frames());
+        if end <= start {
+            return Err("Select a stretch of the clip's audio".to_string());
+        }
+        let range = EditRange {
+            start: EditPos::Frames { frame: start as f64 },
+            end: EditPos::Frames { frame: end as f64 },
+        };
+        let xfade_ms = 3.0;
+        let (op, label) = match edit {
+            RangeEdit::Reverse => (ClipEditOp::Reverse { range, edge, xfade_ms }, "Reverse audio range"),
+            RangeEdit::Silence => (ClipEditOp::Silence { range, edge, xfade_ms }, "Silence audio range"),
+            RangeEdit::Fade(direction) => (ClipEditOp::Fade { range, direction, curve: 1.0 }, "Fade audio range"),
+            RangeEdit::Normalize => {
+                let peak = clip_edits::region_peak(&pcm, start, end);
+                if peak < 1e-6 {
+                    return Err("The selection is silent".to_string());
+                }
+                let gain_db = (20.0 * (10f32.powf(-0.5 / 20.0) / peak).log10()).clamp(-48.0, 24.0);
+                (ClipEditOp::Gain { range, gain_db, xfade_ms }, "Normalize audio range")
+            }
+        };
+        let edited = clip_edits::evaluate_clip_stack(
+            AudioClipId(0),
+            &pcm,
+            &[],
+            self.bpm() as f64,
+            0.0,
+            &[ClipEdit { id: 1, bypassed: false, op }],
+            None,
+            &|_| None,
+            &mut clip_edits::ClipEditCache::default(),
+        );
+        let meta = self.import_audio_pcm(meta.name, edited.samples.to_vec(), edited.sample_rate)?;
+        self.edit_arrangement(label, move |arrangement, _scenes| {
+            let source = arrangement.add_audio_source(meta)?;
+            region_mut(arrangement, id)?.source = source;
+            Ok(())
+        })
+    }
+
+    /// The clip editor shows region `id` (`None`: no region).
+    pub fn set_edited_audio_region(&mut self, id: Option<ClipId>) {
+        self.audio_tracks.edited_region = id;
+    }
+
+    /// The region the clip editor shows with its track and its source's
+    /// file, while it exists.
+    pub fn edited_audio_region(&self) -> Option<(usize, ClipId, String)> {
+        let id = self.audio_tracks.edited_region?;
+        self.state.with_committed_arrangement(|arrangement| {
+            let arrangement = arrangement?;
+            let (track, region) = arrangement.find_audio_region(id)?;
+            Some((track, id, arrangement.audio_source(region.source)?.file.clone()))
+        })
+    }
+
+    /// `file`'s onsets in seconds, once it has been analysed.
+    pub fn audio_source_onset_seconds(&self, file: &str) -> Vec<f64> {
+        let (Some(onsets), Some(pcm)) = (self.audio_tracks.onsets.get(file), self.audio_tracks.pcm.get(file)) else {
+            return Vec::new();
+        };
+        onsets.iter().map(|&frame| f64::from(frame) / f64::from(pcm.sample_rate.max(1))).collect()
     }
 
     /// Normalize every region in `ids` non-destructively by scanning peak
@@ -1929,6 +2061,7 @@ impl App {
                                 offset_seconds: region.source_offset as f64 / rate,
                                 span_seconds,
                                 source_seconds: meta.duration_seconds(),
+                                sample_rate: meta.sample_rate.max(1),
                                 gain_db: region.gain_db,
                                 fade_in_seconds: region.fade_in_seconds,
                                 fade_out_seconds: region.fade_out_seconds,

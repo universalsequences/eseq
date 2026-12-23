@@ -253,6 +253,11 @@
   :type :number :min 2 :max 12 :step 0.5
   :doc "Height (cells) of the clip area at the top of each mixer track strip; strips and the mixer panel grow with it.")
 
+;; Read by the arrangement and by the View menu, which loads before it.
+(defcustom arrangement-bright-clips false
+  :type :bool
+  :doc "Draw arrangement clips in their full track color with dark names and notes, instead of a deep tint with bright ones.")
+
 ;; Compact mode: hide the clip launch grid entirely. Strips lose the whole
 ;; clip area and the *mixer* tile shrinks with them.
 (defcustom mixer-show-clip-grid true

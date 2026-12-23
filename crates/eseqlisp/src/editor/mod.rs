@@ -2011,6 +2011,7 @@ impl Editor {
             ratio,
             gap: self.tile_outer_gap,
             remember_key: None,
+            start_height: None,
             a: Box::new(content),
             b: Box::new(TileNode::Leaf(leaf)),
         });
@@ -2323,6 +2324,7 @@ impl Editor {
                     min_height,
                     max_width,
                     max_height,
+                    start_height: _,
                     collapse_threshold,
                     on_collapse,
                     expand_edge,
@@ -2469,6 +2471,17 @@ impl Editor {
             let mut iter = panes.into_iter();
             let (ratio, first_spec) = iter.next().unwrap();
             let rest: Vec<(f32, LayoutSpec)> = iter.collect();
+            let start_rows = |spec: &LayoutSpec| match spec {
+                LayoutSpec::Buffer { start_height, .. } => *start_height,
+                _ => None,
+            };
+            let start_height = start_rows(&first_spec)
+                .map(|rows| (crate::tile::SplitSide::A, rows))
+                .or_else(|| match rest.as_slice() {
+                    [(_, last)] => start_rows(last).map(|rows| (crate::tile::SplitSide::B, rows)),
+                    _ => None,
+                })
+                .map(|(child, rows)| crate::tile::StartHeight { child, rows, ratio });
 
             let child_a = build(
                 first_spec,
@@ -2520,6 +2533,7 @@ impl Editor {
                 ratio,
                 gap,
                 remember_key: remember,
+                start_height,
                 a: Box::new(child_a),
                 b: Box::new(child_b),
             }))
@@ -2642,7 +2656,7 @@ impl Editor {
     fn enforce_min_sizes_node(node: &mut TileNode, area: Rect, cell_w: f32, cell_h: f32) {
         let TileNode::Split(split) = node else { return };
         let gap_px = crate::widget_render::ui_design_px(TILE_GAP_PX_PER_UNIT);
-        split.ratio = split.clamp_ratio(split.ratio, area, gap_px, cell_w, cell_h);
+        split.ratio = split.effective_ratio(area, gap_px, cell_w, cell_h);
         let gap = crate::tile::gap_to_cells(split.dir, split.gap, gap_px, cell_w, cell_h);
         let (a_rect, b_rect) = crate::tile::split_rect(area, split.dir, split.ratio, gap);
         Self::enforce_min_sizes_node(&mut split.a, a_rect, cell_w, cell_h);
@@ -4871,7 +4885,7 @@ impl Editor {
                     return None;
                 }
                 let current_eff =
-                    parent.clamp_ratio(parent.ratio, parent_area, gap_px, cell_w, cell_h);
+                    parent.effective_ratio(parent_area, gap_px, cell_w, cell_h);
                 match side {
                     crate::tile::SplitSide::A => {
                         let needed_a = raw_pos + inner_gap + inner_b_min;
@@ -12060,6 +12074,8 @@ impl Editor {
         }
 
         if let Some(delta) = self.runtime.take_pending_resize_window() {
+            // From the sizes on screen, which a starting height may have set.
+            self.enforce_min_sizes_recursive();
             let resized = self
                 .tile_root
                 .find_parent_split(self.active_tile)

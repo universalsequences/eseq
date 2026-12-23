@@ -46,7 +46,7 @@ The main screen is the **session view**, where patterns loop and scenes are laun
 
 ![Map of the session view. The browser sits beside the sequencer and mixer; the device panel runs across the bottom. Numbers match the descriptions below.](images/workspace.png)
 
-1. **Transport.** Stop, play, record, the WAV recorder, Back to Arrangement, tempo, scene transpose, launch and record quantize, the metronome, roll mode, the scene buttons, and the master meters and CPU load. Three buttons at the far left show or hide the browser, the mixer and the device panel. Two buttons at the far right switch between the session view and the arrangement.
+1. **Transport.** Stop, play, record, the WAV recorder, tempo, scene transpose, launch and record quantize, the metronome, roll mode, the scene buttons, and the master meters and CPU load. Three buttons at the far left show or hide the browser, the mixer and the device panel. Two buttons at the far right switch between the session view and the arrangement.
 2. **Browser.** Tabs for samples, sounds, kits, instruments, audio effects, MIDI effects, presets, packages and projects.
 3. **Step sequencer.** One row per track. The **Seq** tab is the step grid; packages can add further tabs beside it.
 4. **Step inspector.** Transpose, velocity, duration, pan, retrig and retrig rate for the selected steps, with a count of how many steps are selected.

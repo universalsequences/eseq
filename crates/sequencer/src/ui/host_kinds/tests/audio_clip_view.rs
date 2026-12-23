@@ -863,6 +863,9 @@ fn a_session_clip_lights_the_tracks_return_button_and_it_hands_the_track_back() 
     let t = h.app.add_audio_track().unwrap();
     h.settle();
     let clip = h.app.audio_clip_create(t, &wav, "Loop", None, None).unwrap();
+    // The scene plays it, as after a launch from the mixer: what a second
+    // click on the button gives Play back.
+    h.app.audio_clip_tie_to_current_scene(t, Some(clip)).unwrap();
     let launch = |h: &mut Harness| {
         h.app
             .audio_clip_launch(t, Some(clip), sequencer::app::audio_clips::ClipLaunchOptions::now())
@@ -890,7 +893,14 @@ fn a_session_clip_lights_the_tracks_return_button_and_it_hands_the_track_back() 
     click(&mut h, &format!("back-to-song-{t}"));
     assert!(!playing(&h), "the track's button stops its clip");
     assert_eq!(latched(&mut h), Value::Bool(false));
+    let held = |h: &mut Harness| h.eval_all(&format!("(let ((x (track {t}))) x.held)"));
+    assert_eq!(held(&mut h), Value::Bool(true), "and holds the track on the arrangement");
+    click(&mut h, &format!("back-to-song-{t}"));
+    assert_eq!(held(&mut h), Value::Bool(false), "a second click lets go");
+    click(&mut h, &format!("back-to-song-{t}"));
+    assert_eq!(held(&mut h), Value::Bool(true), "stopped and unlit, it holds ahead of time");
     launch(&mut h);
+    assert_eq!(held(&mut h), Value::Bool(false), "a launch ends the hold");
     click(&mut h, "arr-back-to-arrangement");
     assert!(!playing(&h), "Back to Arrangement stops it too");
     assert_eq!(manual_latch(&mut h), Value::Bool(false));

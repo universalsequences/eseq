@@ -136,6 +136,7 @@ impl HostKinds {
                 instance_or_nil(track(lane.track)),
             );
             pusher.push(*id, f::PENDING_LANE_START, number(lane.punch_in_beat));
+            pusher.push(*id, f::PENDING_LANE_GROWING, Value::Bool(lane.growing));
             pusher.push(
                 *id,
                 f::PENDING_LANE_NUM_STEPS,
@@ -157,7 +158,7 @@ impl HostKinds {
         );
         for (index, (&(start, scene), id)) in content.scene_events.iter().zip(&scenes).enumerate() {
             let Some(id) = id else { continue };
-            let scene = self.scene_ids.get(scene).copied().flatten();
+            let scene = scene.and_then(|scene| self.scene_ids.get(scene).copied().flatten());
             pusher.push(*id, f::PENDING_SCENE_INDEX, number(index as f64));
             pusher.push(*id, f::PENDING_SCENE_SCENE, instance_or_nil(scene));
             pusher.push(*id, f::PENDING_SCENE_START, number(start));
@@ -171,10 +172,8 @@ impl HostKinds {
         for (index, (event, id)) in content.track_events.iter().zip(&launches).enumerate() {
             let Some(id) = id else { continue };
             let track_id = track(event.track);
-            let cell = track_id.and_then(|track_id| {
-                pusher
-                    .rt
-                    .keyed_instance(CELL, &[track_id, event.pattern_id])
+            let cell = track_id.zip(event.pattern_id).and_then(|(track_id, pattern_id)| {
+                pusher.rt.keyed_instance(CELL, &[track_id, pattern_id])
             });
             pusher.push(*id, f::PENDING_LAUNCH_INDEX, number(index as f64));
             pusher.push(*id, f::PENDING_LAUNCH_TRACK, instance_or_nil(track_id));

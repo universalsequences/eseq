@@ -220,7 +220,7 @@ fn curve_points(
     (curve, tops)
 }
 
-const CURVE_INK: crate::backend::Color = crate::backend::Color { r: 0.03, g: 0.03, b: 0.04, a: 0.9 };
+pub(super) const CURVE_INK: crate::backend::Color = crate::backend::Color { r: 0.03, g: 0.03, b: 0.04, a: 0.9 };
 const FADE_SHADE: crate::backend::Color = crate::backend::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.24 };
 const HANDLE_ACTIVE: crate::backend::Color = crate::backend::Color { r: 0.56, g: 0.86, b: 1.0, a: 1.0 };
 
@@ -232,6 +232,7 @@ pub(super) fn push_fades(
     item: &TimelineItem,
     fades: &ItemFades,
     item_color: crate::backend::Color,
+    curve_ink: crate::backend::Color,
     hover: Option<Option<FadeHandle>>,
     viewport: super::super::WidgetViewport,
 ) {
@@ -252,7 +253,7 @@ pub(super) fn push_fades(
         if shade_above {
             mesh.push_band(&tops, &curve, FADE_SHADE);
         }
-        mesh.push_polyline(&curve, CURVE_INK, viewport, 0.6);
+        mesh.push_polyline(&curve, curve_ink, viewport, 0.6);
     };
     match fades.crossfade {
         Some((pre, post)) => {

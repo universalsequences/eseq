@@ -20,6 +20,10 @@ pub struct ScenePushPoint {
     pub value: f32,
 }
 
+/// Slack for a curve point at its region's end: moving or cutting a region
+/// recomputes its length, which can round just below the point.
+const POINT_ROUNDING: f64 = 1.0e-6;
+
 /// One push gesture over `[start_beat, end_beat)` toward `target_scene`.
 /// The curve is linear between its points and holds its last value to the
 /// region's end; before the first point it holds the first value.
@@ -338,6 +342,11 @@ impl ProjectArrangement {
         Some(self.push_lane.remove(index))
     }
 
+    /// The push lane's own rules, for a caller about to commit new pushes.
+    pub fn validate_scene_pushes(&self, scene_count: usize) -> Result<(), String> {
+        self.validate_push_lane(scene_count, &mut HashSet::new())
+    }
+
     /// Spans as for every lane, each target a real scene and each curve
     /// sorted, inside its region and in `0..=1`.
     pub(super) fn validate_push_lane(
@@ -361,7 +370,7 @@ impl ProjectArrangement {
             }
             let length = region.end_beat - region.start_beat;
             for (point_idx, point) in region.points.iter().enumerate() {
-                if !point.beat.is_finite() || point.beat < 0.0 || point.beat > length {
+                if !point.beat.is_finite() || point.beat < 0.0 || point.beat > length + POINT_ROUNDING {
                     return Err(format!(
                         "{} point {} at beat {} is outside the region (length {length})",
                         at(),

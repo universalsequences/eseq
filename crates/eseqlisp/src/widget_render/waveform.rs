@@ -1612,20 +1612,27 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
 /// `{:start :end beats, :offset :span seconds, [:loop-start :loop-end]}`: the
 /// source second an arrangement region is playing, for a clip view whose
 /// playhead must follow the song without its host re-rendering every frame.
-/// `None` while the song is outside the region.
-fn mapped_playhead(props: &HashMap<String, Value>) -> Option<f64> {
+/// `None` while the song is outside the region. With `warp` (the source to
+/// axis points and the axis length of a beat) the answer is an axis time:
+/// there the song moves evenly, whatever the markers do to the audio.
+fn mapped_playhead(props: &HashMap<String, Value>, warp: Option<(&[(f64, f64)], f64)>) -> Option<f64> {
     let beat = props.get("playhead-beat").and_then(as_number)?;
     let map = props.get("playhead-map").and_then(get_map)?;
     let number = |key: &str| map.get(key).and_then(as_number).filter(|n| n.is_finite());
     let (start, end) = (number("start")?, number("end")?);
-    let (offset, span) = (number("offset")?, number("span")?);
+    let place = |second: f64| warp.map_or(second, |(points, _)| piecewise(points, second, false));
+    let offset = place(number("offset")?);
+    let span = match warp {
+        Some((_, beat_len)) => (end - start) * beat_len,
+        None => number("span")?,
+    };
     if !(beat >= start && beat < end) || end <= start {
         return None;
     }
     let reversed = matches!(map.get("reversed"), Some(Value::Bool(true)));
     let elapsed = (beat - start) / (end - start) * span;
     let loop_window = match (number("loop-start"), number("loop-end")) {
-        (Some(loop_start), Some(loop_end)) if loop_end > loop_start => Some((loop_start, loop_end)),
+        (Some(loop_start), Some(loop_end)) if loop_end > loop_start => Some((place(loop_start), place(loop_end))),
         _ => None,
     };
     let second = if reversed {
@@ -1662,7 +1669,7 @@ impl WaveformView {
             .get("playhead-time")
             .and_then(as_number)
             .filter(|t| t.is_finite() && *t >= 0.0)
-            .or_else(|| mapped_playhead(props));
+            .or_else(|| mapped_playhead(props, None));
         let selected_slice = props
             .get("active-slice")
             .and_then(as_number)
@@ -1766,6 +1773,10 @@ impl WaveformView {
             return;
         }
         self.warp = markers.iter().map(|&(seconds, beat)| (seconds, origin + beat * beat_len)).collect();
+        if props.get("playhead-map").and_then(get_map).is_some() {
+            self.playhead_time = mapped_playhead(props, Some((&self.warp, beat_len)))
+                .map(|axis| piecewise(&self.warp, axis, true));
+        }
         for time in [
             &mut self.playhead_time,
             &mut self.cursor_time,
@@ -4235,11 +4246,15 @@ mod tests {
             ])
         };
         // Eight beats span four seconds: beat 6 is one second in.
-        assert_eq!(mapped_playhead(&props(6.0, None)), Some(2.0));
-        assert_eq!(mapped_playhead(&props(3.0, None)), None, "before the region");
-        assert_eq!(mapped_playhead(&props(12.0, None)), None, "past its end");
+        assert_eq!(mapped_playhead(&props(6.0, None), None), Some(2.0));
+        assert_eq!(mapped_playhead(&props(3.0, None), None), None, "before the region");
+        assert_eq!(mapped_playhead(&props(12.0, None), None), None, "past its end");
         // A one-second loop from 1 s: beat 8 is 3 s of playback -> 1 s again.
-        assert_eq!(mapped_playhead(&props(8.0, Some((1.0, 2.0)))), Some(1.0));
+        assert_eq!(mapped_playhead(&props(8.0, Some((1.0, 2.0))), None), Some(1.0));
+        // Warped at half an axis second per beat, the region starts at source
+        // second 1, axis 2; two beats on is axis 3.
+        let warp = [(0.0, 0.0), (1.0, 2.0), (3.0, 4.0)];
+        assert_eq!(mapped_playhead(&props(6.0, None), Some((&warp, 0.5))), Some(3.0));
     }
 
     #[test]

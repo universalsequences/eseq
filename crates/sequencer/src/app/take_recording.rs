@@ -132,6 +132,7 @@ impl TakeRecordingSession {
                     track,
                     punch_in_beat: lane.punch_in_beat,
                     step_beats: lane.step_beats,
+                    superseded: false,
                     max_end_steps: lane.max_end_steps,
                     chunks: &lane.chunks,
                 })

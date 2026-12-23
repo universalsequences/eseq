@@ -1196,3 +1196,212 @@ fn a_session_sound_survives_a_clip_click_and_scene_clone_in_the_arrangement() {
     assert_eq!((stored(&h, p1), stored(&h, p2)), (target, target));
     assert_eq!(live(&h), target, "scene 1 plays the sound it was given");
 }
+
+/// The mixer's clip stop on a pattern track, clicked while the arrangement
+/// plays and while it records: it takes the pattern off as the override tile
+/// does, leaves the scene alone, and is lit only while a launch plays.
+#[test]
+fn the_mixer_clip_stop_hands_a_playing_track_back() {
+    for record in [false, true] {
+        let mut h = distro();
+        let scene = h.app.state.current_scene_index();
+        let cell = h.app.state.scene_track_pattern_id(scene, 0).expect("the scene has a pattern");
+        h.command("set-scene-launch-quantize", Value::String("off".to_string()));
+        h.app.arr_clear().expect("clears");
+        for track in 0..h.app.tracks.len() {
+            h.app.set_arrangement_hold(track, true).expect("holds");
+        }
+        // The pattern is arranged from beat 8 on, so the timeline plays it too.
+        h.app.arr_clip_create(0, 8.0, 16.0, LaneSource::Pattern(cell), 0.0).expect("clip");
+        h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
+        h.app.song_transport_play(record).expect("plays");
+        h.app.state.transport.record_clock.publish(1.0, Instant::now());
+        let lit = |h: &mut Harness| {
+            h.sync();
+            (h.track_field(0, "overriding"), h.track_field(0, "clip-playing"))
+        };
+        let on = (Value::Number(cell.0 as f64), Value::Bool(true));
+        let off = (Value::Number(0.0), Value::Bool(false));
+        assert_eq!(lit(&mut h), off);
+        h.eval("(eseq.arrangement/toggle-override! (eseq.kinds/track 0))");
+        h.drain();
+        assert_eq!(lit(&mut h), on, "launched, record={record}");
+
+        h.settle();
+        let mut stops = Vec::new();
+        widgets_with_prop(&h.buffer_tree("*mixer*").0, "key", &mut stops);
+        let stop = stops.iter()
+            .find(|widget| widget["key"] == Value::String("track-clip-stop-0".into()))
+            .expect("the track's stop button");
+        let click = stop["on-click"].clone();
+        h.app.state.transport.record_clock.publish(4.0, Instant::now());
+        h.editor.runtime_mut().invoke(click, vec![Value::Nil]).expect("clicks");
+        h.drain();
+        assert_eq!(lit(&mut h), off, "stopped, record={record}");
+        assert_eq!(h.app.state.scene_track_pattern_id(scene, 0), Some(cell), "the scene keeps its cell");
+        assert_eq!(h.app.state.song_manual_latch_mask() & 1, 0);
+
+        h.app.state.transport.record_clock.publish(6.0, Instant::now());
+        h.app.song_transport_stop().expect("stops");
+        let spans = h.app.state.committed_arrangement().expect("an arrangement").track_lanes[0]
+            .iter().map(|clip| (clip.start_beat.floor(), clip.end_beat.floor())).collect::<Vec<_>>();
+        let recorded = if record { vec![(1.0, 4.0), (8.0, 16.0)] } else { vec![(8.0, 16.0)] };
+        assert_eq!(spans, recorded, "a recording ends the clip where it was stopped");
+    }
+}
+
+/// User repro: record a take, then launch the track's pattern, then take it
+/// off, all in one recording. The take stops at its notes so the pattern
+/// shows at once, growing with the playhead, and it stops where it was
+/// taken off.
+#[test]
+fn a_pattern_launched_after_a_take_draws_while_it_records() {
+    let mut h = distro();
+    h.app.arr_clear().expect("clears");
+    for track in 0..h.app.tracks.len() {
+        h.app.set_arrangement_hold(track, true).expect("holds");
+    }
+    h.command("set-scene-launch-quantize", Value::String("off".to_string()));
+    h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.app.song_transport_play(true).expect("records");
+    let now = Instant::now();
+    h.app.state.transport.record_clock.publish(0.0, now);
+    assert!(h.app.take_record_note(0, now, 0.0, 4.0));
+    // Each drawn item of the lane: (start, end, grows).
+    let drawn = |h: &mut Harness| -> Vec<(f64, f64, bool)> {
+        h.sync();
+        items(&h.eval(
+            "(map |item| (list (get item :start) (get item :end) (if (get item :grow) 1 0))
+               (append (eseq.arrangement/pending-track-items 0)
+                 (eseq.arrangement/pending-launch-items 0)))",
+        ))
+        .iter()
+        .map(|item| {
+            let part = items(item).into_iter().map(num).collect::<Vec<_>>();
+            (part[0], part[1], part[2] == 1.0)
+        })
+        .collect()
+    };
+    let click_at = |h: &mut Harness, beat: f64| {
+        h.sync();
+        h.app.state.transport.record_clock.publish(beat, Instant::now());
+        h.eval("(eseq.arrangement/toggle-override! (eseq.kinds/track 0))");
+        h.drain();
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 0.9;
+    let take = drawn(&mut h);
+    assert_eq!(take.len(), 1, "{take:?}");
+    assert!(take[0].2, "the take follows the playhead: {take:?}");
+
+    click_at(&mut h, 4.0);
+    let both = drawn(&mut h);
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert_eq!((both[0].1, both[0].2), (take[0].1, false), "the take ends with its notes");
+    assert!(near(both[1].0, 4.0) && both[1].2, "the pattern grows from its launch: {both:?}");
+
+    click_at(&mut h, 8.0);
+    let ended = drawn(&mut h);
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(near(ended[1].1, 8.0) && !ended[1].2, "the pattern stops where it was taken off: {ended:?}");
+
+    h.app.state.transport.record_clock.publish(12.0, Instant::now());
+    h.app.song_transport_stop().expect("commits");
+    let arrangement = h.app.state.committed_arrangement().expect("an arrangement");
+    let clips = arrangement.track_lanes[0].iter()
+        .map(|clip| (clip.start_beat, clip.end_beat, clip.take_id.is_some()))
+        .collect::<Vec<_>>();
+    assert_eq!(clips.len(), 2, "{clips:?}");
+    assert!(clips[0].2 && !clips[1].2, "the take, then the pattern: {clips:?}");
+    assert_eq!((clips[1].0, clips[1].1), (ended[1].0, ended[1].1), "committed as drawn");
+}
+
+/// The override tiles: lit with the pattern that plays over the timeline
+/// (stopped: that Play will launch), a click takes it off and one more
+/// brings it back; Back to Arrangement clears them all.
+#[test]
+fn the_override_tiles_show_and_switch_what_plays_over_the_timeline() {
+    let mut h = distro();
+    let pattern = h
+        .app
+        .state
+        .scene_track_pattern_id(h.app.state.current_scene_index(), 0)
+        .expect("the scene has a pattern")
+        .0 as f64;
+    let lit = |h: &mut Harness| {
+        h.sync();
+        (h.track_field(0, "overriding"), h.eval("(let ((s eseq.kinds/song)) s.overriding)"))
+    };
+    let click = |h: &mut Harness| {
+        h.eval("(eseq.arrangement/toggle-override! (eseq.kinds/track 0))");
+        h.drain();
+    };
+    let on = (Value::Number(pattern), Value::Bool(true));
+    let off = (Value::Number(0.0), Value::Bool(false));
+
+    let labels = |h: &mut Harness| {
+        h.settle();
+        format!("{:?}", h.eval("(eseq.arrangement/override-tile (eseq.kinds/track 0) 3)"))
+    };
+    h.command("set-scene-launch-quantize", Value::String("off".to_string()));
+    h.sync();
+
+    let button = |h: &mut Harness| {
+        h.settle();
+        let mut icons = Vec::new();
+        widgets_with_prop(&h.buffer_tree("*arrangement*").0, "key", &mut icons);
+        icons.retain(|icon| icon["key"] == Value::String("arr-back-to-arrangement".into()));
+        icons.len()
+    };
+    assert_eq!(button(&mut h), 1, "the arrangement carries the global button");
+
+    // Nothing arranged: Play will launch the scene.
+    h.app.arr_clear().expect("clears");
+    for track in 1..h.app.tracks.len() {
+        h.app.set_arrangement_hold(track, true).expect("holds");
+    }
+    assert_eq!(lit(&mut h), on, "the forecast lights stopped");
+    click(&mut h);
+    assert_eq!(lit(&mut h), off, "a click takes the pattern off");
+    h.app.song_transport_play(false).expect("plays");
+    assert_eq!(lit(&mut h), off, "Play leaves it off");
+    click(&mut h);
+    assert_eq!(lit(&mut h), on, "an empty tile launches the pattern while playing");
+    click(&mut h);
+    assert_eq!(lit(&mut h), off);
+    h.app.song_transport_stop().expect("stops");
+    assert_eq!(lit(&mut h), off, "and Play will leave it off");
+    click(&mut h);
+    assert_eq!(lit(&mut h), on, "stopped, a click gives it back to Play");
+    assert_eq!(h.app.state.song_manual_latch_mask(), 0, "without launching");
+    h.app.song_transport_play(false).expect("plays");
+    assert_eq!(lit(&mut h), on, "Play did what the tile said");
+    h.app.song_transport_stop().expect("stops");
+    assert_eq!(lit(&mut h), on, "the launch survives Stop");
+    h.eval("(eseq.transport/back-to-arrangement!)");
+    h.drain();
+    assert_eq!(lit(&mut h), off, "the global button clears every tile");
+
+    // Something arranged at the cursor: Play follows it, and a click
+    // launches the pattern over it without touching the arrangement.
+    h.app.set_arrangement_hold(0, false).expect("ends the hold");
+    h.app
+        .arr_clip_create(0, 0.0, 4.0, LaneSource::Pattern(PatternId(pattern as u64)), 0.0)
+        .expect("clip");
+    let arranged = h.app.state.committed_arrangement();
+    assert_eq!(lit(&mut h), off, "Play will play the clip");
+    click(&mut h);
+    assert_eq!(lit(&mut h), on, "stopped, launched over the clip");
+    click(&mut h);
+    assert_eq!(lit(&mut h), off);
+    assert_eq!(h.app.state.committed_arrangement(), arranged);
+
+    // A launch waiting for its bar shows its number before it lights.
+    h.command("set-scene-launch-quantize", Value::String("1 bar".to_string()));
+    h.sync();
+    h.app.song_transport_play(false).expect("plays");
+    let empty = labels(&mut h);
+    click(&mut h);
+    assert_eq!(lit(&mut h), off, "not yet");
+    assert_ne!(labels(&mut h), empty, "the number waits, dimmed");
+    h.app.song_transport_stop().expect("stops");
+}

@@ -26,6 +26,9 @@ pub(crate) struct PendingLaneContent {
     /// a Stop taken at the last note's end the two spans are identical
     /// (spec 6 item 1, round trip).
     content_end_beat: f64,
+    /// Whether the take is still what the lane records: false once a launch
+    /// took the lane, and the span then stops at its content.
+    pub(crate) growing: bool,
     pub(crate) num_steps: usize,
     pub(crate) length_beats: f64,
     pub(crate) events: Vec<(f64, f64, f64, f64)>,
@@ -38,6 +41,7 @@ impl PendingLaneContent {
             punch_in_beat: self.punch_in_beat,
             step_beats: self.step_beats,
             content_end_beat: self.content_end_beat,
+            growing: self.growing,
         }
     }
 }
@@ -49,6 +53,7 @@ pub(crate) struct PendingLaneSpan {
     punch_in_beat: f64,
     step_beats: f64,
     content_end_beat: f64,
+    growing: bool,
 }
 
 impl PendingLaneSpan {
@@ -56,7 +61,7 @@ impl PendingLaneSpan {
     /// growing edge, floored to the lane's own step so the span advances a
     /// step at a time, never shorter than the music it already holds.
     pub(crate) fn end_beat(self, head_beat: f64) -> f64 {
-        let grown = if self.step_beats > 0.0 {
+        let grown = if self.growing && self.step_beats > 0.0 {
             let steps = ((head_beat - self.punch_in_beat) / self.step_beats).floor();
             self.punch_in_beat + steps.max(0.0) * self.step_beats
         } else {
@@ -69,12 +74,12 @@ impl PendingLaneSpan {
 /// One captured launch's effect on one track lane: the pattern it put there,
 /// flattened for drawing. The clip's END is not here — it runs to the next
 /// launch on the lane, or to the record head, which moves without the
-/// content changing.
+/// content changing. No pattern: the lane went back to the arrangement here.
 #[derive(Clone, PartialEq)]
 pub(crate) struct PendingTrackEventContent {
     pub(crate) track: usize,
     pub(crate) start_beat: f64,
-    pub(crate) pattern_id: u64,
+    pub(crate) pattern_id: Option<u64>,
     pub(crate) num_steps: usize,
     pub(crate) length_beats: f64,
     pub(crate) events: Vec<(f64, f64, f64, f64)>,
@@ -85,8 +90,9 @@ pub(crate) struct PendingTrackEventContent {
 pub(crate) struct PendingContent {
     pub(crate) origin_beat: f64,
     pub(crate) lanes: Vec<PendingLaneContent>,
-    /// (start beat, scene position) per captured scene launch.
-    pub(crate) scene_events: Vec<(f64, usize)>,
+    /// (start beat, scene position) per captured scene launch; no scene
+    /// where the scene lane went back to the arrangement.
+    pub(crate) scene_events: Vec<(f64, Option<usize>)>,
     pub(crate) track_events: Vec<PendingTrackEventContent>,
     /// (start beat, group id, rack clip) per rack lane a captured scene
     /// launch claimed (`PendingCapture::rack_events`).
@@ -153,6 +159,7 @@ fn build_pending_content(
                 punch_in_beat: lane.punch_in_beat,
                 step_beats: lane.step_beats,
                 content_end_beat: lane.punch_in_beat + total_len as f64 * lane.step_beats,
+                growing: !lane.superseded,
                 num_steps: total_len,
                 length_beats: total_len as f64 * lane.step_beats,
                 events,
@@ -166,13 +173,23 @@ fn build_pending_content(
             .track_events
             .iter()
             .filter_map(|(start_beat, track, pattern)| {
+                let Some(pattern) = pattern else {
+                    return Some(PendingTrackEventContent {
+                        track: *track,
+                        start_beat: *start_beat,
+                        pattern_id: None,
+                        num_steps: 0,
+                        length_beats: 0.0,
+                        events: Vec::new(),
+                    });
+                };
                 let data = scenes.track_pools.get(*track)?.get(*pattern)?;
                 let (num_steps, mut events) = flatten_pattern_loop(&data);
                 events.truncate(LANE_PATTERN_EVENT_CAP);
                 Some(PendingTrackEventContent {
                     track: *track,
                     start_beat: *start_beat,
-                    pattern_id: pattern.0,
+                    pattern_id: Some(pattern.0),
                     num_steps,
                     length_beats: data.track_params.timebase.step_beats(num_steps)
                         * num_steps as f64,

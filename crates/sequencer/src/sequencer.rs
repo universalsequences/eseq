@@ -38,10 +38,10 @@ pub use snapshot::{
 #[allow(unused_imports)]
 pub use state::{
     InstanceSlotChange, InstanceSlotLocation, remap_document_routes,
-    arrangement_for_serialization, arrangement_scene_spans,
+    arrangement_for_serialization, arrangement_scene_spans, loose_pattern_file_id,
     compile_arrangement, insert_clip_sorted, legacy_backdrop_spans, migrate_legacy_backdrops,
     insert_rack_clip_sorted, lower_rows_to_arrangement, occlude_rack_span, occlude_span,
-    pattern_play_step, restamp_changed_scene_spans, restamped_clip, stamp_scene_clips, LaneSpan, RackArrClip,
+    pattern_play_step, restamp_changed_scene_spans, restamped_clip, stamp_scene_clips, stamp_scene_clips_around_takes, LaneSpan, RackArrClip,
     stamped_clip_override, ArrClip, LegacyBackdropSpan, SceneSpan,
     ArrangementContext, ClipId, ProjectArrangement, SceneEvent, SongCompileContext,
     ScenePushPoint, ScenePushRegion, ScenePushSchedule, ScheduledScenePush, thin_scene_push_points,

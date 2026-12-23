@@ -860,3 +860,108 @@ fn audio_consolidate_merges_selected_regions_and_time_selection() {
     assert!((views[0].start_beat - 0.0).abs() < 1e-4);
     assert!((views[0].end_beat - 3.0).abs() < 1e-4);
 }
+
+/// A region opens in the session clip's editor: its toolbar, start and loop
+/// flags, onsets, folding sections, and none of the session-only parts. Its
+/// writes land on the region.
+#[test]
+fn a_region_edits_in_the_session_clip_editor() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "hit.wav", 48_000 * 2);
+    let id = f.h.app.audio_regions_drop(f.track, 4.0, &[wav]).unwrap()[0];
+    audio_settle(&mut f.h);
+    f.h.eval(&format!(
+        "(eseq.arrangement/audio-lane-action {} (dict :type :double-click-item :ids (list {}) :time 4))",
+        f.track, id.0
+    ));
+    audio_settle(&mut f.h);
+    audio_settle(&mut f.h);
+    assert_eq!(f.h.app.edited_audio_region().map(|(track, id, _)| (track, id)), Some((f.track, id)));
+    for key in ["audio-clip-toolbar", "audio-clip-snap-mode", "audio-clip-warp-section", "audio-clip-end"] {
+        assert!(f.h.has_widget_key("*piano-roll*", key), "missing {key}");
+    }
+    assert!(!f.h.has_widget_key("*piano-roll*", "audio-clip-edits-section"), "a region has no edits list");
+
+    let act = |h: &mut Harness, event: &str| {
+        h.eval(&format!(
+            "(eseq.audio-clip/waveform-action (eseq.audio-clip/bound-region (track {})) {event})",
+            f.track
+        ));
+        audio_settle(h);
+    };
+    let region = |h: &Harness| {
+        h.app.state.with_committed_arrangement(|a| a.unwrap().audio_lane(f.track)[0].clone())
+    };
+    // Unlooped, the start flag trims the head and the end stays put.
+    act(&mut f.h, "(dict :type :move-slice :time 0.5)");
+    act(&mut f.h, "(dict :type :end-slice-drag)");
+    let r = region(&f.h);
+    assert_eq!((r.source_offset, r.start_beat, r.end_beat), (24_000, 4.0, 7.0));
+
+    // Looped, the brace and the start are separate.
+    f.h.eval(&format!(
+        "(eseq.audio-clip/set-clip-looping! (eseq.audio-clip/region-clip (eseq.audio-clip/bound-region (track {}))) true)",
+        f.track
+    ));
+    audio_settle(&mut f.h);
+    act(&mut f.h, "(dict :type :set-selection :start 1.0 :end 1.5)");
+    let r = region(&f.h);
+    assert!(r.loop_enabled);
+    assert_eq!((r.source_offset, r.loop_start, r.loop_end), (24_000, 48_000, 72_000));
+
+    // Warp markers, on the strip.
+    f.h.eval("(eseq.audio-clip/toggle-warp!)");
+    audio_settle(&mut f.h);
+    act(&mut f.h, "(dict :type :add-warp-marker :time 1.0 :beat 2)");
+    assert_eq!(region(&f.h).warp.markers.len(), 2, "the first marker brings one at 1.1.1");
+
+    // A selection's toolbar edits the region's own copy of the audio.
+    act(&mut f.h, "(dict :type :end-range :start 1.0 :end 1.25)");
+    audio_settle(&mut f.h);
+    assert!(f.h.has_widget_key("*piano-roll*", "audio-clip-range-silence"));
+    assert!(!f.h.has_widget_key("*piano-roll*", "audio-clip-range-lift"), "Edit Selection is a session clip's");
+    let source = region(&f.h).source;
+    f.h.eval("(eseq.audio-clip/toggle-reverse!)");
+    audio_settle(&mut f.h);
+    let r = region(&f.h);
+    assert_ne!(r.source, source, "the range was reversed in the audio");
+    assert!(!r.reversed, "not the whole region");
+}
+
+/// An instrument dropped on an arrangement track, on its card or anywhere
+/// along its lane, goes where a drop on its mixer strip goes; an audio track
+/// takes effects but no instrument.
+#[test]
+fn arrangement_tracks_take_what_their_mixer_strip_takes() {
+    let mut f = fixture();
+    let types = |h: &mut Harness, key: &str| -> Vec<String> {
+        let mut keyed = Vec::new();
+        widgets_with_prop(&h.buffer_tree("*arrangement*").0, "drop-types", &mut keyed);
+        let widget = keyed
+            .into_iter()
+            .find(|w| w.get("key") == Some(&Value::String(key.to_string())))
+            .unwrap_or_else(|| panic!("no drop target {key}"));
+        match widget.get("drop-types") {
+            Some(Value::List(list)) => list
+                .iter()
+                .filter_map(|v| match &*v.borrow() {
+                    Value::String(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("drop types: {other:?}"),
+        }
+    };
+    let midi = (0..f.h.app.tracks.len()).find(|&t| !f.h.app.is_audio_track(t)).expect("an instrument track");
+    for key in [format!("track-header-{midi}"), format!("track-lane-{midi}")] {
+        let types = types(&mut f.h, &key);
+        for kind in ["instrument", "instrument-preset", "sound", "audio-effect"] {
+            assert!(types.iter().any(|t| t == kind), "{key} takes {kind}: {types:?}");
+        }
+    }
+    for key in [format!("track-header-{}", f.track), format!("track-lane-{}", f.track)] {
+        let types = types(&mut f.h, &key);
+        assert!(!types.iter().any(|t| t == "instrument"), "{key}: {types:?}");
+    }
+    assert!(types(&mut f.h, &format!("track-lane-{}", f.track)).iter().any(|t| t == "sample"));
+}

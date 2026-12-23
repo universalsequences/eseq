@@ -1270,6 +1270,9 @@ impl App {
         self.retrospective = super::retrospective::RetrospectiveCapture::default();
         self.state.clear_committed_arrangement();
         self.song_capture_armed = false;
+        self.arrangement_held.clear();
+        self.take_armed.clear();
+        self.take_arm_holds.clear();
         self.recording_kind = None;
         // The manual-override latch now survives transport stop; a project
         // switch is the one boundary it must never cross.
@@ -3403,6 +3406,30 @@ impl ProjectCapture {
             take_pools
         };
 
+        // The patterns no scene plays, which the scene bank does not carry.
+        let loose = scenes_for_takes.loose_patterns(&self.arrangement, num_tracks);
+        let mut loose_patterns = Vec::new();
+        for (track, ids) in loose.iter().enumerate() {
+            let slots = scenes_for_takes.resolved_pattern_slots(track);
+            for (index, id) in ids.iter().enumerate() {
+                let pool = &scenes_for_takes.track_pools[track];
+                let (Some(data), Some(sound)) = (pool.get(*id), pool.refs(*id)) else {
+                    return Err(format!("Track {} pattern {} has no content", track + 1, id.0));
+                };
+                loose_patterns.push(crate::project::ProjectLoosePattern {
+                    track,
+                    id: crate::sequencer::loose_pattern_file_id(scenes_for_takes.scenes.len(), index),
+                    slot: slots.get(id).copied().flatten(),
+                    name: pool.name(*id).to_string(),
+                    sound: crate::project::ProjectSoundRefs {
+                        patch: sound.patch.0,
+                        mix: sound.mix.0,
+                    },
+                    data: self.compact_pattern(vec![(track, data)], num_tracks)?,
+                });
+            }
+        }
+
         // Sound ref structure (takes spec 18.1 step 5): per track, which
         // entity each scene cell, cell pattern, and take references. Entity
         // ids are the live per-track PatchId/MixId values — unique within
@@ -3458,7 +3485,11 @@ impl ProjectCapture {
                 std::collections::HashSet::new();
             let mut carried_mixes: std::collections::HashSet<u64> =
                 std::collections::HashSet::new();
-            for refs in patterns.iter().flatten() {
+            let loose_refs = loose_patterns
+                .iter()
+                .filter(|pattern| pattern.track == track)
+                .map(|pattern| &pattern.sound);
+            for refs in patterns.iter().flatten().chain(loose_refs) {
                 carried_patches.insert(refs.patch);
                 carried_mixes.insert(refs.mix);
             }
@@ -3575,12 +3606,13 @@ impl ProjectCapture {
         // The arrangement always exists (empty-arrangement spec 7): every
         // save writes one, the empty arrangement included. Serialization maps
         // live pattern-pool ids into the deterministic ids the loader rebuilds
-        // from scene cells; a clip referencing an unpersistable pattern fails
+        // from scene cells and the loose patterns; a clip referencing any other fails
         // the save naming the clip and its track instead of silently dropping
         // the reference (docs/arrangement-lane-model-spec.md 10).
         let arrangement = crate::sequencer::arrangement_for_serialization(
             &self.arrangement,
             scenes_for_takes,
+            &loose,
         )?;
         let mut groups = self.groups;
         for group in &mut groups {
@@ -3633,6 +3665,7 @@ impl ProjectCapture {
             audio_inputs: self.audio_inputs,
             audio_clips: self.audio_clips,
             pattern_clip_meta,
+            loose_patterns,
         })
     }
 
@@ -4946,6 +4979,7 @@ impl App {
     fn install_rack_clips(
         &mut self,
         scene_rack_clips: &[Vec<(u64, crate::project::RackClipId)>],
+        arrangement: &crate::sequencer::ProjectArrangement,
         sample_assets: &mut std::collections::HashMap<PathBuf, ProjectSampleAsset>,
         strict_samples: bool,
         fallback_samples: &mut usize,
@@ -5067,11 +5101,20 @@ impl App {
             }
             // A clip-bearing rack's members resolve through the clip, so the
             // dense bank's duplicate of the same lanes must not linger as a
-            // second, divergent copy.
+            // second, divergent copy: not in the cell, nor in the pool, where
+            // the mixer would show it and the next save keep it. One the
+            // arrangement plays stays.
             for scene in &mut scenes.scenes {
-                for track in &member_tracks {
-                    if let Some(cell) = scene.cells.get_mut(*track) {
-                        *cell = None;
+                for &track in &member_tracks {
+                    let Some(id) = scene.cells.get_mut(track).and_then(Option::take) else {
+                        continue;
+                    };
+                    let arranged = arrangement
+                        .track_lanes
+                        .get(track)
+                        .is_some_and(|lane| lane.iter().any(|clip| clip.pattern_id == Some(id.0)));
+                    if let Some(pool) = scenes.track_pools.get_mut(track).filter(|_| !arranged) {
+                        pool.remove(id);
                     }
                 }
             }
@@ -5130,6 +5173,7 @@ impl App {
             audio_inputs,
             audio_clips,
             pattern_clip_meta,
+            loose_patterns,
             instances,
             grooves,
             views,
@@ -5198,7 +5242,46 @@ impl App {
         }
         self.state
             .install_project_arrangement(&scene_cell_presence, loaded_take_pools);
-        if !pattern_clip_meta.is_empty() {
+        // The patterns no scene plays, after the takes: their live ids differ
+        // from the file's, so the arrangement clips naming them are remapped.
+        let mut loose_meta = Vec::with_capacity(loose_patterns.len());
+        let mut loose_data = Vec::with_capacity(loose_patterns.len());
+        for pattern in loose_patterns {
+            let track = pattern.track;
+            let (snapshot, _, fallback_count) = self.project_pattern_into_snapshot_with_policy(
+                pattern.data,
+                &mut pending.sample_assets,
+                pending.strict_samples,
+            )?;
+            let data = snapshot.track_pattern_data(track).ok_or_else(|| {
+                format!("Pattern {} is missing lane data for track {}", pattern.id, track + 1)
+            })?;
+            pending.fallback_samples += fallback_count;
+            loose_meta.push((track, pattern.id, pattern.slot, pattern.sound));
+            loose_data.push((track, pattern.slot, pattern.name, data));
+        }
+        let loose_ids = self.state.install_loose_patterns(loose_data);
+        let loose: Vec<_> = loose_meta
+            .into_iter()
+            .zip(loose_ids)
+            .filter_map(|((track, file_id, slot, sound), id)| {
+                Some((track, file_id, slot, (sound.patch, sound.mix), id?))
+            })
+            .collect();
+        let mut arrangement = arrangement;
+        if let Some(arrangement) = arrangement.as_mut() {
+            for (track, lane) in arrangement.track_lanes.iter_mut().enumerate() {
+                for clip in lane {
+                    let live = loose.iter().find(|(loose_track, file_id, ..)| {
+                        *loose_track == track && clip.pattern_id == Some(*file_id)
+                    });
+                    if let Some((.., id)) = live {
+                        clip.pattern_id = Some(id.0);
+                    }
+                }
+            }
+        }
+        if !pattern_clip_meta.is_empty() || !loose.is_empty() {
             self.state.with_project_scenes_mut(|scenes| {
                 // Load pins every per-scene copy to its own scene row, so a
                 // saved slot can land on a row another copy still claims
@@ -5209,6 +5292,11 @@ impl App {
                     usize,
                     std::collections::HashMap<usize, crate::sequencer::PatternId>,
                 > = std::collections::HashMap::new();
+                for (track, _, slot, _, id) in &loose {
+                    if let Some(row) = slot {
+                        claimed.entry(*track).or_default().insert(*row, *id);
+                    }
+                }
                 for entry in &pattern_clip_meta {
                     let Some(pid) = scenes
                         .scenes
@@ -5295,6 +5383,11 @@ impl App {
                     .map(|meta| (meta.id, meta.name, meta.color))
                     .collect::<Vec<_>>(),
                 sounds.track.map(|refs| (refs.patch, refs.mix)),
+                loose
+                    .iter()
+                    .filter(|(loose_track, ..)| *loose_track == track)
+                    .map(|(_, _, _, sound, id)| (*id, *sound))
+                    .collect::<Vec<_>>(),
             ));
         }
         self.state.apply_project_sound_model(&sound_model);
@@ -5440,7 +5533,7 @@ impl App {
             let mut assets = std::mem::take(&mut pending.sample_assets);
             let mut fallback = 0usize;
             let result =
-                self.install_rack_clips(&scene_rack_clips, &mut assets, strict, &mut fallback);
+                self.install_rack_clips(&scene_rack_clips, &arrangement, &mut assets, strict, &mut fallback);
             pending.sample_assets = assets;
             pending.fallback_samples += fallback;
             result?;
@@ -7628,6 +7721,7 @@ mod tests {
             audio_inputs: Vec::new(),
             audio_clips: Vec::new(),
             pattern_clip_meta: Vec::new(),
+            loose_patterns: Vec::new(),
         }
     }
 
@@ -8914,6 +9008,160 @@ mod kit_parking_tests {
         app.state.with_project_scenes(|scenes| {
             assert!(scenes.scenes.iter().all(|scene| scene.parked_kits.contains(&group_id)));
         });
+    }
+
+    /// User repro: a clip duplicated in the mixer belongs to no scene; once
+    /// the arrangement played it, the project could not be saved, and one the
+    /// arrangement did not play was lost on save without a word.
+    #[test]
+    fn patterns_no_scene_plays_survive_a_save() {
+        use crate::sequencer::{LaneSource, PatternId};
+        let mut rig = Rig::new();
+        let app = rig.app();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        crate::app::test_rig::new_scene(app);
+        app.state.pattern.patterns[1].toggle_step(5);
+        let duplicate = |app: &mut crate::app::App, source: PatternId| {
+            let num_tracks = app.tracks.len();
+            app.state
+                .duplicate_track_pattern_to_next_slot(
+                    1,
+                    source,
+                    num_tracks,
+                    &app.graph.track_buffer_ids,
+                    &app.graph.track_sample_rates,
+                    &app.tracks,
+                    &app.graph.track_instrument_types,
+                )
+                .expect("duplicates")
+        };
+        let scene = app.state.current_scene_index();
+        let source = app.state.scene_track_pattern_id(scene, 1).unwrap();
+        let arranged = duplicate(app, source);
+        let unused = duplicate(app, arranged);
+        app.state.with_project_scenes_mut(|scenes| {
+            assert!(scenes.rename_track_pattern(1, arranged, "Fill".to_string()));
+        });
+        app.arr_clip_create(1, 0.0, 16.0, LaneSource::Pattern(arranged), 0.0).unwrap();
+        // Per loose pattern: name, row, step 5, and whether the arrangement
+        // plays it; then the row and count of everything in the pool.
+        let read = |app: &crate::app::App| {
+            let arrangement = app.state.committed_arrangement().unwrap();
+            app.state.with_project_scenes(|scenes| {
+                let slots = scenes.resolved_pattern_slots(1);
+                let pool = &scenes.track_pools[1];
+                let loose = scenes.loose_patterns(&arrangement, 2);
+                assert!(loose[0].is_empty());
+                let rows = loose[1]
+                    .iter()
+                    .map(|id| {
+                        (
+                            pool.name(*id).to_string(),
+                            slots[id],
+                            pool.get(*id).unwrap().track_bits[0] >> 5 & 1,
+                            arrangement.track_lanes[1][0].pattern_id == Some(id.0),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut all: Vec<_> = slots.into_values().collect();
+                all.sort();
+                (rows, all)
+            })
+        };
+        let before = read(app);
+        assert_eq!(before.0.len(), 2, "{unused:?}: {before:?}");
+        assert_eq!((before.0[0].0.as_str(), before.0[0].2, before.0[0].3), ("Fill", 1, true));
+        assert_eq!((before.0[1].2, before.0[1].3), (1, false));
+
+        for pass in ["first", "second"] {
+            let saved = rig.app().capture_project("loose-patterns").expect("saves");
+            assert_eq!(saved.loose_patterns.len(), 2, "{pass}");
+            rig.reload("loose-patterns", saved);
+            assert_eq!(read(rig.app()), before, "{pass} reload");
+        }
+    }
+
+    /// One scene, nothing arranged, four clips on a track: the scene plays
+    /// one, and the other three are saved all the same.
+    #[test]
+    fn clips_beyond_the_only_scenes_survive_a_save_with_nothing_arranged() {
+        let mut rig = Rig::new();
+        let app = rig.app();
+        app.graph_controller().add_blank_sampler_track().unwrap();
+        let types = app.graph.track_instrument_types.clone();
+        for step in 1..4 {
+            app.state.with_project_scenes_mut(|scenes| {
+                let id = scenes.insert_empty_track_pattern(0, None, types[0]).unwrap();
+                let pool = &mut scenes.track_pools[0];
+                std::sync::Arc::make_mut(pool.patterns.get_mut(&id).unwrap()).seq.track_bits[0] = 1 << step;
+            });
+        }
+        let clips = |app: &App| {
+            app.state.with_project_scenes(|scenes| {
+                assert_eq!(scenes.scenes.len(), 1);
+                let mut clips: Vec<_> = scenes
+                    .track_pattern_cells(0)
+                    .into_iter()
+                    .map(|cell| {
+                        let data = scenes.track_pools[0].get(cell.pattern_id).unwrap();
+                        (cell.slot, data.track_bits[0], cell.assigned_to_current_scene)
+                    })
+                    .collect();
+                clips.sort();
+                clips
+            })
+        };
+        let before = clips(app);
+        assert_eq!(before.len(), 4);
+        for pass in ["first", "second"] {
+            let saved = rig.app().capture_project("one-scene-four-clips").expect("saves");
+            rig.reload("one-scene-four-clips", saved);
+            assert_eq!(clips(rig.app()), before, "{pass} reload");
+        }
+    }
+
+    /// The same for a pad of a drum rack with rack clips: a duplicate of its
+    /// pattern is in no rack clip. Saving again and again adds nothing.
+    #[test]
+    fn a_pad_pattern_in_no_rack_clip_survives_a_save() {
+        let mut rig = Rig::new();
+        let app = rig.app();
+        let (group_id, pad, ..) = kit_rig(app);
+        let source = app.state.with_project_scenes(|scenes| {
+            assert!(scenes.rack_member_slot(pad).is_some(), "the pad plays rack clips");
+            scenes.track_pattern_cells(pad)[0].pattern_id
+        });
+        app.state.with_project_scenes_mut(|scenes| {
+            let id = scenes.duplicate_track_pattern_to_next_slot(pad, source).unwrap();
+            assert!(scenes.rename_track_pattern(pad, id, "Fill".to_string()));
+            let pool = &mut scenes.track_pools[pad];
+            std::sync::Arc::make_mut(pool.patterns.get_mut(&id).unwrap()).seq.track_bits[0] = 0b1010;
+        });
+        // What the mixer shows on the pad, as (name, steps).
+        let shown = |app: &App| {
+            app.state.with_project_scenes(|scenes| {
+                let mut shown: Vec<_> = scenes
+                    .track_pattern_cells(pad)
+                    .into_iter()
+                    .map(|cell| {
+                        let data = scenes.track_pools[pad].get(cell.pattern_id).unwrap();
+                        (cell.name, data.track_bits[0])
+                    })
+                    .collect();
+                shown.sort();
+                shown
+            })
+        };
+        let before = shown(app);
+        assert!(before.contains(&("Fill".to_string(), 0b1010)), "{before:?}");
+        let heard = sounding(app, group_id, pad);
+        for pass in ["first", "second"] {
+            let saved = rig.app().capture_project("loose-pad-pattern").expect("saves");
+            rig.reload("loose-pad-pattern", saved);
+            assert_eq!(shown(rig.app()), before, "{pass} reload");
+            assert_eq!(sounding(rig.app(), group_id, pad), heard, "{pass} reload");
+        }
     }
 
     #[test]

@@ -69,6 +69,20 @@ mod tests {
         assert_eq!(formatted_display_value(&props, 12.0, 0, ""), "12");
     }
 
+    #[test]
+    fn value_offset_shows_and_parses_a_fader_in_db() {
+        let props = HashMap::from([
+            ("value-scale".to_string(), Value::Number(66.0)),
+            ("value-offset".to_string(), Value::Number(-60.0)),
+        ]);
+        for (db, shown) in [(-27.0, "-27.0"), (0.0, "0.0"), (6.0, "6.0")] {
+            let fader = model_value_from_display(&props, db);
+            assert_eq!(formatted_display_value(&props, fader, 1, ""), shown);
+        }
+        assert_eq!(model_value_from_display(&props, 6.0), 1.0);
+        assert_eq!(model_value_from_display(&props, -60.0), 0.0);
+    }
+
     fn color_value(r: f64, g: f64, b: f64, a: f64) -> Value {
         Value::List(
             [r, g, b, a]
@@ -736,8 +750,13 @@ fn value_scale(props: &HashMap<String, Value>) -> f32 {
     get_f32_prop(props, "value-scale", 1.0).max(0.000001)
 }
 
+/// `:value-offset`, added after the scale: a 0..1 fader shown in dB.
+fn value_offset(props: &HashMap<String, Value>) -> f32 {
+    get_f32_prop(props, "value-offset", 0.0)
+}
+
 fn display_value(props: &HashMap<String, Value>, value: f32) -> f32 {
-    value * value_scale(props)
+    value * value_scale(props) + value_offset(props)
 }
 
 fn number_picker_edit_color(props: &HashMap<String, Value>) -> Color {
@@ -754,7 +773,7 @@ fn number_picker_edit_color(props: &HashMap<String, Value>) -> Color {
 }
 
 fn model_value_from_display(props: &HashMap<String, Value>, value: f32) -> f32 {
-    value / value_scale(props)
+    (value - value_offset(props)) / value_scale(props)
 }
 
 fn quantize_step(props: &HashMap<String, Value>, decimals: u32) -> Option<f32> {
@@ -1052,7 +1071,8 @@ impl WidgetDefinition for NumberPickerWidget {
 ms): a pill with a small triangle and the value. :value is a number in :min..:max \
 (default 0..1); :decimals (default 2) sets the digits shown, and with 0 decimals \
 the value snaps to whole numbers; :step snaps explicitly. :unit is appended to the \
-readout, :value-scale multiplies what is shown and typed, and :value-labels names \
+readout, :value-scale multiplies what is shown and typed, :value-offset is added \
+after it (a 0..1 fader as dB: scale 66, offset -60), and :value-labels names \
 special values, e.g. '((0 \"Off\") (-1 \"inf\")). Drag up or down to change it: \
 dragging up toward the top of the view reaches :max (:drag-rows N pins the \
 travel instead, and :taper \"log\"/\"square\"/\"cube\" bends it); :drag :relative \
@@ -1083,6 +1103,7 @@ cells by default. The -tri and -slider names are internal draw passes. Example: 
             "decimals",
             "unit",
             "value-scale",
+            "value-offset",
             "value-labels",
             "taper",
             "drag-rows",

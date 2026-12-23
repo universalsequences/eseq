@@ -652,11 +652,6 @@ impl App {
                 }
             }
         }
-        // The song refuses edits while a capture pass runs (a punch out
-        // followed at once by a punch in): the regions wait for it.
-        if self.audio_input.ready.is_empty() || self.song_edits_locked() {
-            return;
-        }
         for (pending, take) in std::mem::take(&mut self.audio_input.ready) {
             eseqlisp::audio::sample::SampleBuffer::unregister(&preview_key(pending.id));
             let message = match self.commit_audio_take(&pending, take) {

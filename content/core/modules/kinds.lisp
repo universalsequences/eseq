@@ -216,6 +216,8 @@
   (host-command "set-song" (dict :field "bound-clip" :clip-id (if c c.cid nil))))
 (def set-track-latched (t v)
   (host-command "set-song" (dict :field "latched" :track-id t.tid :value v)))
+(def set-track-held (t v)
+  (host-command "set-song" (dict :field "held" :track-id t.tid :value v)))
 (def clip-setter (field)
   (lambda (c v) (host-command "set-clip" (dict :clip-id c.cid :field field :value v))))
 ;; Plays cell (a pattern of the clip's own track) instead; nil is an error.
@@ -1185,11 +1187,12 @@
                     :doc "The settings a p-lock supplies at the displayed step (the current track's selected, else playing, step): (dict :name :value) per lock, name timebase (a label), swing or swing-resolution (a label); empty otherwise. The fields above are the track's own values")
          ;; The arrangement.
          (clips     (list-of clip) :doc "The clips on the track's arrangement lane, in time order")
-         (audio-regions (list-of :any) :doc "An audio track's regions in time order: maps with :cid :start :end (beats) :name :sample (waveform key) :offset :span :duration (seconds) :gain (dB) :fade-in :fade-out :muted :loaded :pitch (semitones) :loop :loop-start :loop-end (seconds)")
+         (audio-regions (list-of :any) :doc "An audio track's regions in time order: maps with :cid :start :end (beats) :name :sample (waveform key) :offset :span :duration (seconds) :sample-rate :gain (dB) :fade-in :fade-out :muted :loaded :pitch (semitones) :loop :loop-start :loop-end (seconds)")
          (audio-input :any :doc "An audio track's input, or nil: a map with :device :label (device and channels) :monitor (\"off\" \"auto\" \"in\") :status (\"opening\" \"open\" \"failed: …\") :monitoring (heard now)")
          (input-peak :number :doc "The level arriving at an audio track's input, 0..1")
          (audio-recording :any :doc "The take an audio track is recording, or nil: a map with :start :end (beats) :sample (the waveform so far, a registry key) :span (seconds)")
          (audio-session :any :doc "An audio track's session clips for the Clip View, or nil: a map with :clips (maps with :id :track :name :source :sample (waveform key) :loaded :loading :sample-rate :duration :start :loop-start :loop-end (seconds) :looping :warp :warp-mode (\"beats\" \"complex\" \"repitch\") :sample-bpm :warp-preserve :warp-fill :warp-decay :warp-anchor (seconds: the beat grid's first downbeat) :onsets (its source's onset times in seconds; empty until analysed) :transpose (semitones) :gain (dB) :scene (its scene row, or nil)) and :shown (the clip selected across the tracks when it is this track's, the one the Clip View shows, else nil)")
+         (edited-region :any :doc "The region of an audio track the clip editor shows, or nil: a map with :cid and :onsets (its source's transients in seconds, empty until analysed)")
          (session-position :any :doc "The source second an audio track's playing session clip has reached, or nil")
          (shown-session-position :number :doc "The source second of the track's shown audio session clip while it plays, or -1 when stopped or showing another clip: bindable")
          (session-progress :any :doc "How far an audio track's playing session clip has got, or nil: {:looping :passes (whole passes behind it) :beats (a pass's length)}; a clip that does not loop has one pass, start to end. Moves once a pass")
@@ -1198,12 +1201,15 @@
          (session-passes :number :doc "Whole loop passes completed by the track's currently playing session clip (0 on the first pass): bindable")
          (session-looping :bool :doc "Whether the track's currently playing session clip loops: bindable")
          (cells     (list-of cell) :doc "The track's patterns (the mixer's clip grid), by pattern id")
-         (clip-playing :bool :doc "One of the track's cells plays (a cell's `active`): what the mixer's clip stop stops")
+         (clip-playing :bool :doc "One of the track's cells plays (a cell's `active`), and not from the arrangement's timeline: what the mixer's clip stop stops")
          (active-pattern :int :doc "1-based pattern/clip id of the track's active cell (cell.pid), or 0 while none plays: bindable")
          (used-banks (list-of bank) :doc "The banks with a scene that uses the track: one that gives it a pattern cell (steps or none); a kit's pad follows its kit (the kit's used-banks); empty when no scene does. Bank-scoped views hide a track the viewed bank does not use (docs/rig-spec.md §9, eseq.scene-banks/used-in-viewed-bank?)")
          (governed  :int    :doc "take-none, take-governed (a take plays on the lane: steps dimmed and locked) or take-latched (a take lane the performer latched away)")
          (latched   :bool   :set set-track-latched
                     :doc "Not playing the arrangement: latched away by a manual launch, or (an audio track) a session clip plays on it; set false to hand the lane back (an audio track's clip stops)")
+         (held      :bool   :set set-track-held
+                    :doc "Kept on the arrangement: Play's own launch of the scene (nothing arranged at the cursor) skips the track. Set true, playing or stopped, to hand the track back and keep its pattern off; a launch on the track ends it")
+         (overriding :int   :doc "The pattern or session clip (cell.pid) the track plays instead of the timeline, or will when Play is pressed: 0 while it follows the timeline, -1 when what was launched plays nothing here")
          (pad       pad     :doc "The drum rack pad this member track backs, or nil")
          (variants  (list-of variant) :doc "The track's p-lock variants, by label (stamp-variant!)")
          ;; Process lanes.
@@ -1281,6 +1287,8 @@
          (loop-end :number :doc "The loop brace's end beat (exclusive)")
          (manual-latch :bool :set (song-setter "manual-latch")
                        :doc "Some lane (or the scene) is latched away from the song; set false for Back to Song")
+         (overriding :bool :doc "Some track's overriding is not 0 (or the scene is the performer's): what the Back to Arrangement buttons light on")
+         (play-launches :bool :doc "Stopped with nothing arranged at the cursor: Play would launch the current scene")
          (scene-latched :bool :doc "The scene is the performer's (scene latch)")
          (edit-error :string :doc "Why the last arrangement edit was rejected; empty after a successful one")
          (capture-failed :bool :doc "The last arrangement capture failed")
@@ -1311,11 +1319,13 @@
          (track track)
          (start :number :doc "The punch-in beat")
          (end :number :doc "Where the clip would end if capture stopped now (grows with the head a step at a time, never short of what it holds)")
+         (growing :bool :doc "Still recording: false once a launch took the lane, and the take ends with its notes")
          (num-steps :int :doc "The steps recorded (the committed take's length)")
          (length :number :doc "num-steps in beats")
          (events (list-of (list-of :number)) :doc "(time transpose velocity duration) per note, times and durations in steps, as clip.events")))
 
-;; One captured scene launch: (nth song.pending-scenes 0).
+;; One captured scene launch: (nth song.pending-scenes 0). No scene where the
+;; performer went back to the arrangement: it ends the launch before it.
 (def-kind pending-scene
   :key (index)
   :host ((index :int)
@@ -1323,7 +1333,8 @@
          (start :number :doc "The launch beat")))
 
 ;; One clip a captured launch put on a track lane: (nth song.pending-launches 0).
-;; It runs to the next launch on its lane, or to the record head.
+;; It runs to the next launch on its lane, or to the record head. num-steps 0:
+;; the lane went back to the arrangement, which only ends the launch before it.
 (def-kind pending-launch
   :key (index)
   :host ((index :int)
@@ -2212,7 +2223,9 @@
 ;; state) and silence whatever it plays, with the transport's launch
 ;; quantization: the cell clears now and the track falls silent at the
 ;; boundary. One undo step; the track (by id) and the current scene resolve
-;; when the command lands.
+;; when the command lands. While the arrangement plays, the clip is an
+;; override: the stop hands the track back to the timeline at once, as its lit
+;; override tile does, and the scene keeps its cell.
 (def stop-track-cell! (t)
   (host-command "clear-scene-cell"
     (dict :track-id t.tid :stop true :quantize (launch-quantize))))

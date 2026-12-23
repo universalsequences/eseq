@@ -2,11 +2,12 @@
 //!
 //! The closed primitive set every arrangement edit reduces to: clip ops on a
 //! track lane, scene-event ops on the scene lane, and the whole-arrangement
-//! ops. Every primitive is guarded by `require_song_edit_unlocked`, commits
-//! exactly one `ArrangementStructurePatch`, and ends with validate →
-//! recompile → install (`SequencerState::set_committed_arrangement`, which
-//! keeps the compiled song and `song_revision` in lockstep). A failed
-//! primitive changes nothing and creates no history entry.
+//! ops. Every primitive commits exactly one `ArrangementStructurePatch`, and
+//! ends with validate → recompile → install
+//! (`SequencerState::set_committed_arrangement`, which keeps the compiled song
+//! and `song_revision` in lockstep). A failed primitive changes nothing and
+//! creates no history entry. All of them work while playing and while
+//! capturing: a capture splices into the arrangement as it is at Stop.
 //!
 //! Existing clip edits occlude overlaps (spec 14): every op that moves or grows
 //! a clip first calls `occlude_span`, so the incoming clip always wins and
@@ -16,7 +17,7 @@
 use crate::sequencer::{
     arrangement_scene_spans, insert_clip_sorted, insert_rack_clip_sorted, lower_rows_to_arrangement,
     occlude_rack_span, occlude_span, pattern_play_step, restamp_changed_scene_spans,
-    restamped_clip, stamp_scene_clips, ArrClip, ClipId, LaneSpan,
+    restamped_clip, stamp_scene_clips, stamp_scene_clips_around_takes, ArrClip, ClipId, LaneSpan,
     LaneSource, ProjectArrangement, ProjectScenes, ProjectSongRow, RackArrClip, RackClipId,
     SongCompileContext, SongRowId,
 };
@@ -139,7 +140,6 @@ impl App {
         label: &'static str,
         edit: impl FnOnce(&mut ProjectArrangement, &ProjectScenes) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.require_song_edit_unlocked()?;
         let before = self.require_arrangement()?;
         let mut after = before.clone();
         // Borrow the live scenes for the edit instead of cloning the whole
@@ -191,7 +191,6 @@ impl App {
         from_gesture_start: bool,
         edit: impl FnOnce(&mut ProjectArrangement, &ProjectScenes) -> Result<(), String>,
     ) -> Result<(), String> {
-        self.require_song_edit_unlocked()?;
         if self
             .history
             .active_gesture()
@@ -247,7 +246,6 @@ impl App {
     pub fn arr_pattern_place(
         &mut self, track: usize, pattern: crate::sequencer::PatternId, start: f64,
     ) -> Result<ClipId, String> {
-        self.require_song_edit_unlocked()?;
         let start = finite_beat("Pattern start beat", start)?;
         let duration = self.state.with_project_scenes(|scenes| {
             let data = scenes.track_pools.get(track).and_then(|pool| pool.get(pattern))
@@ -276,7 +274,6 @@ impl App {
         source: LaneSource,
         offset_steps: f64,
     ) -> Result<ClipId, String> {
-        self.require_song_edit_unlocked()?;
         let start_beat = finite_beat("Clip start beat", start_beat)?;
         let end_beat = finite_beat("Clip end beat", end_beat)?;
         if end_beat <= start_beat {
@@ -558,7 +555,6 @@ impl App {
         use crate::app::take_edit::TAKE_MAX_LEN_STEPS;
         use crate::sequencer::{SongCompileContext, TakeId};
 
-        self.require_song_edit_unlocked()?;
         let take_id = restamped
             .take_id
             .expect("caller resolved a take playable end");
@@ -776,7 +772,6 @@ impl App {
     /// music: the left half keeps the id and anchor, the right half gets a
     /// fresh id and `offset += steps(beat - start)`.
     pub fn arr_clip_split(&mut self, clip_id: ClipId, beat: f64) -> Result<ClipId, String> {
-        self.require_song_edit_unlocked()?;
         let beat = finite_beat("Split beat", beat)?;
         let before = self.require_arrangement()?;
         let (track, clip) = Self::locate_clip(&before, clip_id)?;
@@ -1103,7 +1098,8 @@ impl App {
     /// Insert a scene marker AND stamp that scene's linked track patterns
     /// and rack clips under its span, as one undo entry: what dropping a
     /// transport scene pill on the timeline means — the same lanes a
-    /// recorded launch of that scene would have written.
+    /// recorded launch of that scene would have written, except that lanes
+    /// with a take under the span keep it.
     pub fn arr_scene_event_insert_placing(
         &mut self,
         beat: f64,
@@ -1122,7 +1118,7 @@ impl App {
             }
             let index = Self::insert_scene_marker(arrangement, beat, scene);
             let (start, end) = Self::scene_event_span(arrangement, index);
-            stamp_scene_clips(arrangement, scenes, start, end)
+            stamp_scene_clips_around_takes(arrangement, scenes, start, end)
         })
     }
 
@@ -1526,7 +1522,6 @@ impl App {
 
     /// Replace the arrangement wholesale (`def-song`, later capture commit).
     pub fn arr_replace(&mut self, arrangement: ProjectArrangement) -> Result<(), String> {
-        self.require_song_edit_unlocked()?;
         let before = self.state.committed_arrangement();
         self.commit_arrangement_edit("Replace arrangement", before, Some(arrangement))
     }
@@ -1536,7 +1531,6 @@ impl App {
     /// preserved — ids are never reused within a project. Clearing an
     /// already-empty arrangement is a no-op.
     pub fn arr_clear(&mut self) -> Result<(), String> {
-        self.require_song_edit_unlocked()?;
         let before = self.state.committed_arrangement();
         let mut empty = self.empty_arrangement();
         if let Some(before) = &before {
@@ -1559,7 +1553,6 @@ impl App {
         end_beat: f64,
         loop_enabled: bool,
     ) -> Result<(), String> {
-        self.require_song_edit_unlocked()?;
         let before = self.state.committed_arrangement();
         let next_clip_id = before
             .as_ref()
@@ -1946,24 +1939,6 @@ mod tests {
         let depth = app.history.undo_len();
         app.arr_clear().expect("clearing nothing is a no-op");
         assert_eq!(app.history.undo_len(), depth);
-    }
-
-    #[test]
-    fn arrangement_primitives_are_rejected_while_song_editing_is_locked() {
-        let mut app = test_app();
-        app.song_transport_mode =
-            crate::app::song_transport::SongTransportMode::ArrangementCapture;
-        let error = app
-            .arr_replace(ProjectArrangement::new(2, 16.0))
-            .expect_err("locked");
-        assert_eq!(error, crate::app::song_edit::SONG_EDITS_LOCKED_ERROR);
-        let error = app.arr_clear().expect_err("locked");
-        assert_eq!(error, crate::app::song_edit::SONG_EDITS_LOCKED_ERROR);
-        let error = app
-            .arr_replace_rows(vec![spec(0.0, 0, Vec::new())], 16.0, false)
-            .expect_err("locked");
-        assert_eq!(error, crate::app::song_edit::SONG_EDITS_LOCKED_ERROR);
-        assert_eq!(app.state.committed_arrangement(), None);
     }
 
     /// The `def-song` contract (spec 8): lowering the declarative rows and
@@ -3011,44 +2986,6 @@ mod tests {
         let arr = song_app.state.committed_arrangement().expect("arrangement");
         assert!(arr.loop_enabled);
         assert_eq!(arr.loop_window(), (2.0, 10.0));
-    }
-
-    /// Every new primitive is refused while a transport mode locks song
-    /// editing, and refusing commits nothing.
-    #[test]
-    fn clip_and_scene_primitives_are_rejected_while_song_editing_is_locked() {
-        let mut app = app_with_clips();
-        let id = clip_at(&app, 0, 8.0);
-        let before = app.state.committed_arrangement();
-        let depth = app.history.undo_len();
-        app.song_transport_mode =
-            crate::app::song_transport::SongTransportMode::ArrangementCapture;
-
-        let locked = crate::app::song_edit::SONG_EDITS_LOCKED_ERROR;
-        let errors: Vec<String> = vec![
-            app.arr_clip_create(0, 4.0, 6.0, LaneSource::Empty, 0.0)
-                .map(|_| ())
-                .unwrap_err(),
-            app.arr_clip_delete(id).unwrap_err(),
-            app.arr_clip_move(id, 20.0).unwrap_err(),
-            app.arr_clip_resize(id, 8.0, 12.0).unwrap_err(),
-            app.arr_clip_split(id, 10.0).map(|_| ()).unwrap_err(),
-            app.arr_clip_set_source(id, LaneSource::Pattern(PatternId(1)))
-                .unwrap_err(),
-            app.arr_clip_clear_span(0, 4.0, 6.0).unwrap_err(),
-            app.arr_scene_event_insert(8.0, 1).unwrap_err(),
-            app.arr_scene_event_move(0.0, 4.0).unwrap_err(),
-            app.arr_scene_event_set(0.0, 1).unwrap_err(),
-            app.arr_scene_event_remove(0.0).unwrap_err(),
-            app.arr_scene_patterns_place(0.0).unwrap_err(),
-            app.arr_set_end(64.0).unwrap_err(),
-            app.arr_set_loop(true).unwrap_err(),
-        ];
-        for error in errors {
-            assert_eq!(error, locked);
-        }
-        assert_eq!(app.state.committed_arrangement(), before);
-        assert_eq!(app.history.undo_len(), depth);
     }
 
     /// The arrangement always exists (empty-arrangement spec 4.3): a project

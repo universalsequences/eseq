@@ -1441,3 +1441,70 @@ fn an_audio_track_duplicates_as_itself() {
     assert_eq!(step.label, "Duplicate track");
     assert_eq!(app.tracks.len(), copy);
 }
+
+/// Reversing a stretch of a region gives that region its own edited source;
+/// another region of the same recording keeps the original, the timeline
+/// does not move, and one undo brings the original back.
+#[test]
+fn a_range_edit_gives_one_region_its_own_edited_source() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "a.wav", 48_000, 48_000);
+    let app = f.rig.app();
+    let ids = app.audio_regions_drop(f.track, 0.0, &[wav.clone(), wav]).unwrap();
+    let before = lane(app, f.track);
+    assert_eq!(before[0].source, before[1].source);
+
+    let samples = |app: &App, region: &AudioRegion| {
+        let file = app
+            .state
+            .with_committed_arrangement(|arr| arr.unwrap().region_source(region).unwrap().file.clone());
+        app.audio_tracks.pcm[&file].samples.to_vec()
+    };
+    let original = samples(app, &before[0]);
+    app.audio_region_edit_range(ids[0], 0.25, 0.5, RangeEdit::Silence, EdgeMode::HardCut).unwrap();
+    let after = lane(app, f.track);
+    assert_ne!(after[0].source, before[0].source);
+    assert_eq!(after[1], before[1], "the other region keeps the recording");
+    assert_eq!(
+        (after[0].start_beat, after[0].end_beat, after[0].source_offset),
+        (before[0].start_beat, before[0].end_beat, before[0].source_offset)
+    );
+    let edited = samples(app, &after[0]);
+    assert_eq!(edited.len(), original.len());
+    assert!(edited[2 * 13_000..2 * 23_000].iter().all(|v| *v == 0.0), "the stretch is silent");
+    assert_eq!(edited[..2 * 11_000], original[..2 * 11_000], "nothing outside it changed");
+    assert_eq!(edited[2 * 25_000..], original[2 * 25_000..]);
+
+    assert!(app.audio_region_edit_range(ids[0], 0.5, 0.5, RangeEdit::Reverse, EdgeMode::HardCut).is_err());
+    crate::app::edit::undo(app);
+    assert_eq!(lane(app, f.track), before);
+}
+
+/// The clip editor moves a looping region's start and its loop apart, and
+/// the start never ends up past the loop.
+#[test]
+fn a_looping_regions_start_and_loop_move_separately() {
+    let mut f = fixture();
+    let wav = write_wav(f.dir.path(), "a.wav", 48_000, 48_000);
+    let app = f.rig.app();
+    let id = app.audio_regions_drop(f.track, 0.0, &[wav]).unwrap()[0];
+    app.audio_region_set_loop(id, true).unwrap();
+    let patch = |start: Option<u64>, frames: Option<(u64, u64)>| AudioRegionPatch {
+        source_offset: start,
+        loop_frames: frames,
+        ..Default::default()
+    };
+    let window = |app: &App| {
+        let region = lane(app, f.track)[0].clone();
+        (region.source_offset, region.loop_start, region.loop_end)
+    };
+    app.audio_region_update(id, patch(None, Some((12_000, 36_000))), false).unwrap();
+    assert_eq!(window(app), (0, 12_000, 36_000), "the start stays before the loop");
+    app.audio_region_update(id, patch(Some(20_000), None), false).unwrap();
+    assert_eq!(window(app), (20_000, 12_000, 36_000));
+    app.audio_region_update(id, patch(None, Some((4_000, 16_000))), false).unwrap();
+    assert_eq!(window(app), (4_000, 4_000, 16_000), "a start past the loop's end returns to its start");
+    app.audio_region_update(id, patch(None, Some((4_000, 0))), false).unwrap();
+    assert_eq!(window(app).2, 48_000, "an end of 0 is the source's end");
+    assert!(app.audio_region_update(id, patch(None, Some((9_000, 9_000))), false).is_err());
+}

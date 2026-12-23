@@ -152,7 +152,13 @@ pub use crate::groove::{
 //       `ProjectAudioClip::edits` holds ordered non-destructive clip edits
 //       (Warp, Reverse, Silence, Gain, Fade, PasteMix, PasteOverwrite). Older
 //       files default `edits` to empty; older builds would drop them on save.
-const PROJECT_FILE_VERSION: u32 = 24;
+//  25 - patterns no scene plays (`ProjectFile::loose_patterns`): a clip
+//       duplicated or added in the mixer and never given to a scene, which
+//       the arrangement may still play. Older files dropped them, or refused
+//       to save when the arrangement used one. Older builds would drop them,
+//       and cannot resolve the arrangement clips naming them, so they must
+//       refuse the file.
+const PROJECT_FILE_VERSION: u32 = 25;
 
 /// The first file version whose `track_sounds` is the lane's loaded sound in
 /// either view (version history entry 22).
@@ -498,6 +504,23 @@ pub struct ProjectPatternClipMeta {
     pub name: String,
 }
 
+/// A pattern in a track's pool that no scene plays. The scene bank carries
+/// every other pattern's content, so this carries its own.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ProjectLoosePattern {
+    pub track: usize,
+    /// The id the file's arrangement clips name it by: past the scene cells'
+    /// `1..=scene count`, unique in the track.
+    pub id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<usize>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub sound: ProjectSoundRefs,
+    /// The owning track's lane alone, as a take chunk's.
+    pub data: ProjectPattern,
+}
+
 #[derive(Clone, Serialize)]
 pub struct ProjectFile {
     pub version: u32,
@@ -586,6 +609,10 @@ pub struct ProjectFile {
     /// every clip sits in its scene row with no custom name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pattern_clip_meta: Vec<ProjectPatternClipMeta>,
+    /// The patterns no scene plays. Absent in files below v25, which lost
+    /// them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_patterns: Vec<ProjectLoosePattern>,
     /// Per scene, the rack clip pointers of `ProjectScene::rack_clips`
     /// (rack-clips spec 3): `(group id, clip id)`. Outer index = scene; a rack
     /// with no entry is silent in that scene. Absent in files below v13, whose
@@ -823,6 +850,8 @@ struct ProjectFileWire {
     #[serde(default)]
     pattern_clip_meta: Vec<ProjectPatternClipMeta>,
     #[serde(default)]
+    loose_patterns: Vec<ProjectLoosePattern>,
+    #[serde(default)]
     scene_rack_clips: Vec<Vec<(u64, RackClipId)>>,
     #[serde(default)]
     scene_slot_enable: Vec<Vec<(usize, Vec<u64>)>>,
@@ -840,7 +869,7 @@ struct ProjectFileWire {
 
 impl ProjectFile {
     /// The patterns that carry per-entity content beside the scene bank:
-    /// orphan sounds, rack clips and take chunks.
+    /// orphan sounds, rack clips, take chunks and loose patterns.
     pub fn carrier_patterns_mut(&mut self) -> impl Iterator<Item = &mut ProjectPattern> {
         let orphans = self
             .track_sounds
@@ -856,7 +885,8 @@ impl ProjectFile {
             .iter_mut()
             .flat_map(|pool| pool.takes.iter_mut())
             .flat_map(|take| take.chunks.iter_mut());
-        orphans.chain(clips).chain(chunks)
+        let loose = self.loose_patterns.iter_mut().map(|pattern| &mut pattern.data);
+        orphans.chain(clips).chain(chunks).chain(loose)
     }
 
     /// Widen every compact carrier pattern (see [`ProjectPattern::lane_tracks`])
@@ -911,6 +941,7 @@ impl<'de> Deserialize<'de> for ProjectFile {
             audio_inputs: wire.audio_inputs,
             audio_clips: wire.audio_clips,
             pattern_clip_meta: wire.pattern_clip_meta,
+            loose_patterns: wire.loose_patterns,
             scene_rack_clips: wire.scene_rack_clips,
             scene_slot_enable: wire.scene_slot_enable,
             scene_parked_kits: wire.scene_parked_kits,
@@ -944,7 +975,7 @@ impl<'de> Deserialize<'de> for ProjectFile {
         // Reject malformed arrangement data with an actionable error rather
         // than clamping, reordering, or dropping invalid references (spec
         // 6.1). Pattern pools are rebuilt from scene cells on load, so track
-        // pools hold exactly the ids 1..=scene_count
+        // pools hold exactly the ids 1..=scene_count and the loose patterns'
         // (`SerializedSongContext`); take pools are rebuilt from the
         // serialized take list, keeping the stable take ids clips reference
         // (takes spec 6.3). This is a *structural* pre-check only — the
@@ -967,6 +998,11 @@ impl<'de> Deserialize<'de> for ProjectFile {
             let context = SerializedSongContext {
                 scene_count: project.patterns.len().max(1),
                 track_count: project.tracks.len(),
+                loose_patterns: project
+                    .loose_patterns
+                    .iter()
+                    .map(|pattern| (pattern.track, pattern.id))
+                    .collect(),
                 takes: project
                     .take_pools
                     .iter()
@@ -6034,6 +6070,7 @@ mod tests {
             audio_inputs: Vec::new(),
             audio_clips: Vec::new(),
             pattern_clip_meta: Vec::new(),
+            loose_patterns: Vec::new(),
         }
     }
 

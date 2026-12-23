@@ -8,6 +8,10 @@
 ;; binds the region (`bind!`); the region's fields come from the host's
 ;; `track.audio-regions`.
 ;;
+;; A region and a session clip share one editor: `region-clip` gives a region
+;; a session clip's shape, and the `set-clip-…!` writers send each its own
+;; host command.
+;;
 ;; With no region bound it is the Clip View of the track's session clip
 ;; (docs/audio-session-clips-spec.md §7.1): the clip the host names in
 ;; `track.audio-session` :shown (the one clip selected across the tracks;
@@ -16,7 +20,7 @@
 ;; it here.
 
 (module eseq.audio-clip)
-(import eseq.kinds :refer (track song piano-roll browser select-region! clear-region!))
+(import eseq.kinds :refer (track song piano-roll browser transport select-region! clear-region!))
 
 (export audio-clip bind! clear! bound-region editor region-label waveform-action
         session-clip show-clip! set-clip-warp! set-clip-bpm! set-edits-folded!
@@ -76,19 +80,27 @@
 
 (def bind! (i cid)
   (unless (and (= audio-clip.track i) (= audio-clip.region cid))
-    (set! audio-clip.view-start 0.0)
-    (set! audio-clip.view-duration 0)
-    (set! audio-clip.cursor nil))
+    (reset-clip-view! (region-view-id cid))
+    (edit-region! cid))
   (set! audio-clip.pending nil)
   (set! audio-clip.range nil)
-  (set! audio-clip.view-clip -1)
   (set! audio-clip.track i)
   (set! audio-clip.region cid))
 
 (def clear! ()
+  (when (>= audio-clip.region 0) (edit-region! -1))
   (set! audio-clip.pending nil)
   (set! audio-clip.range nil)
   (set! audio-clip.region -1))
+
+;; Tell the host which region the editor shows (-1: none): it publishes that
+;; region's onsets in `track.edited-region`.
+(def edit-region! (cid)
+  (host-command "audio-region-edit" (dict :id cid)))
+
+;; The view state's owner id (`audio-clip.view-clip`) for region `cid`: below
+;; -1, so it never meets a session clip's id.
+(def region-view-id (cid) (- -2 cid))
 
 ;; The bound region of track t (a map from t.audio-regions), or nil.
 (def bound-region (t)
@@ -102,67 +114,88 @@
 (def truncate-text (text n)
   (if (> (len text) n) (str (substring text 0 (- n 3)) "...") text))
 
-;; The timeline beat where source second `sec` plays in region r (its first
-;; pass), clamped to the region.
-(def beat-at-second (r sec)
-  (let ((beats-per-second (if (> r.span 0) (/ (- r.end r.start) r.span) 0)))
-    (max r.start (min r.end (+ r.start (* (- sec r.offset) beats-per-second))))))
+;; Region r (a map from t.audio-regions) as the editor's clip: a session
+;; clip's fields, with the region itself under :region. :start is the source
+;; second it plays from (the region's own is its beat), and its loop fields
+;; are the part it plays while it does not loop.
+(def region-clip (r)
+  (let ((t (track audio-clip.track)))
+    (let ((edited (if (= t nil) nil t.edited-region)))
+      (merge r
+        :region r
+        :id (region-view-id r.cid)
+        :track audio-clip.track
+        :start r.offset
+        :looping r.loop
+        :loop-start (if r.loop r.loop-start r.offset)
+        :loop-end (if r.loop r.loop-end (min r.duration (+ r.offset r.span)))
+        :transpose r.pitch
+        :project-bpm transport.bpm
+        :onsets (if (and edited (= (get edited :cid) r.cid)) (get edited :onsets) (list))))))
 
-;; A session clip's map (track.audio-session) rather than a region's: it has
-;; no :cid.
-(def session? (r) (= (get r :cid) nil))
+;; A bound region's map or an editor clip, as an editor clip.
+(def as-clip (r)
+  (if (or (= (get r :cid) nil) (get r :region)) r (region-clip r)))
 
-;; The marker window — the part of the source the region plays, or its loop
-;; while it loops: the drag preview while one is live, else the region's. A
-;; session clip's is its loop brace, looping or not (Ableton's loop bar,
-;; greyed while off); its start sits in the flag row under it, and a clip
-;; that does not loop ends at the brace's end.
-(def region-window-start (r)
-  (if (session? r)
-    r.loop-start
-    (if r.loop r.loop-start r.offset)))
+;; Whether clip c is a session clip rather than an arrangement region.
+(def session? (c) (= (get c :region) nil))
 
-(def region-window-end (r)
-  (if (session? r)
-    r.loop-end
-    (if r.loop r.loop-end (+ r.offset r.span))))
+;; The clip the editor shows for track t: its bound region, else its session
+;; clip, or nil.
+(def shown-clip (t)
+  (let ((r (bound-region t)))
+    (if (= r nil) (session-clip t) (region-clip r))))
 
-;; A body drag selected [start, end) source seconds. The range stays in the
-;; clip view either way; when it lies inside the part the region plays, the
-;; same stretch of the timeline is selected too, so Cmd+D / Backspace act on
-;; it there (Ableton selects in the clip view and the arrangement together).
-;; A range outside it is audio not on the timeline: nothing there to select,
-;; but Cmd+C still copies it (see `range-copy`).
-(def select-range! (r start end)
-  (let ((beat-a (beat-at-second r start))
-        (beat-b (beat-at-second r end))
+;; The timeline beat where source second `sec` plays in region clip c (its
+;; first pass), clamped to the region.
+(def beat-at-second (c sec)
+  (let ((r (get c :region)))
+    (let ((beats (cond
+                   ((warped? c) (- (clip-beat c sec) (clip-beat c r.offset)))
+                   ((> r.span 0) (* (- sec r.offset) (/ (- r.end r.start) r.span)))
+                   (else 0))))
+      (max r.start (min r.end (+ r.start beats))))))
+
+;; The marker window: the loop brace, looping or not (Ableton's loop bar,
+;; greyed while off); the start sits in the flag row under it, and a clip
+;; that does not loop ends at the brace's end. A region that does not loop
+;; has the part it plays there.
+(def clip-window-start (r) (get (as-clip r) :loop-start))
+(def clip-window-end (r) (get (as-clip r) :loop-end))
+
+;; A body drag selected [start, end) source seconds of region clip c. The
+;; range stays in the clip view either way; when it lies inside the part the
+;; region plays, the same stretch of the timeline is selected too, so Cmd+D /
+;; Backspace act on it there (Ableton selects in the clip view and the
+;; arrangement together). A range outside it is audio not on the timeline:
+;; nothing there to select, but Cmd+C still copies it (see `range-copy`).
+(def select-range! (c start end)
+  (let ((beat-a (beat-at-second c start))
+        (beat-b (beat-at-second c end))
         (t (track audio-clip.track)))
     (set! audio-clip.range (dict :start start :end end))
     (if (and t (> beat-b beat-a)
-             (>= start (region-window-start r))
-             (<= end (region-window-end r)))
+             (>= start c.loop-start)
+             (<= end c.loop-end))
       (select-region! t t beat-a beat-b)
       (clear-region!))))
 
 (def window-start (r)
   (let ((p audio-clip.pending))
-    (if p (get p :start) (region-window-start r))))
+    (if p (get p :start) (clip-window-start r))))
 
 (def window-end (r)
   (let ((p audio-clip.pending))
-    (if p (get p :end) (region-window-end r))))
+    (if p (get p :end) (clip-window-end r))))
 
-(def set-window! (r start end live)
+(def set-window! (r start end)
   (when (> end start)
-    (unless (and (= start (region-window-start r)) (= end (region-window-end r)))
-      (if (session? r)
-        (set-clip-window! r start end)
-        (host-command "audio-region-set-window"
-          (dict :id r.cid :offset start :length (- end start) :live live))))))
+    (unless (and (= start (clip-window-start r)) (= end (clip-window-end r)))
+      (set-clip-window! r start end))))
 
 (def commit-window (r start end)
   (set! audio-clip.pending nil)
-  (set-window! r start end false))
+  (set-window! r start end))
 
 ;; The visible duration: 0 in the state means the whole source.
 (def visible-duration (duration)
@@ -183,12 +216,14 @@
 
 ;; Bar and marker drags preview locally and commit once on release, so a
 ;; drag is one undo step; a selection made without one commits at once.
-(def waveform-action (r event)
-  (when (session? r)
+(def waveform-action (raw event)
+  (let ((r (as-clip raw)))
     (if (not (= audio-clip.view-clip r.id))
       (adopt-clip-view! r)
-      (sync-clip-view-coords! r)))
-  (let ((duration r.duration))
+      (sync-clip-view-coords! r))
+    (clip-action r r.duration event)))
+
+(def clip-action (r duration event)
     (match event.type
       :set-cursor
       (do
@@ -230,7 +265,7 @@
       :end-slice-drag
       (let ((p audio-clip.start-pending))
         (set! audio-clip.start-pending nil)
-        (when (and (number? p) (session? r)) (set-clip-start! r p)))
+        (when (number? p) (set-clip-start! r p)))
       :add-warp-marker
       (do
         (set! audio-clip.cursor nil)
@@ -243,17 +278,16 @@
       :end-warp-marker-drag (end-warp-marker-drag! r)
       :delete-warp-marker (delete-warp-marker! r event.index)
       :context-menu
-      (when (session? r)
-        (let ((t (or (get event :time) 0.0))
-              (in-r (= (get event :in-range) true)))
-          (set! audio-clip.menu-at (get event :at))
-          (set! audio-clip.menu-time t)
-          (set! audio-clip.menu-in-range in-r)
-          (unless in-r
-            (set! audio-clip.cursor t)
-            (set! audio-clip.range nil)
-            (set! audio-clip.warp-selected -1))
-          (set! audio-clip.menu-open true)))
+      (let ((t (or (get event :time) 0.0))
+            (in-r (= (get event :in-range) true)))
+        (set! audio-clip.menu-at (get event :at))
+        (set! audio-clip.menu-time t)
+        (set! audio-clip.menu-in-range in-r)
+        (unless in-r
+          (set! audio-clip.cursor t)
+          (set! audio-clip.range nil)
+          (set! audio-clip.warp-selected -1))
+        (set! audio-clip.menu-open true))
       :move-stamp
       (when (session? r)
         (host-command "audio-clip-stamp-update" (dict :at (max 0 (or (get event :time) 0.0)))))
@@ -286,7 +320,7 @@
       (do
         (set! audio-clip.view-start
           (clamp-clip-view-start r (+ audio-clip.view-start event.delta-time)))
-        (when (session? r) (record-clip-view-coords! r)))
+        (record-clip-view-coords! r))
       :zoom-view
       (let ((total (view-total r)))
         (let ((current (visible-duration total)))
@@ -295,14 +329,12 @@
             (set! audio-clip.view-duration next)
             (set! audio-clip.view-start
               (clamp-clip-view-start r (- event.anchor-time (* anchor-ratio next))))
-            (when (session? r) (record-clip-view-coords! r)))))
-      _ nil)))
+            (record-clip-view-coords! r))))
+      _ nil))
 
 ;; ── The clip panel (Ableton's Clip / Audio boxes) ──────────────────────────
 
-(def panel-width 29)
-;; A session clip's panel is one column (Ableton's), its sections scrolling
-;; under the clip's name.
+;; One column (Ableton's), its sections scrolling under the clip's name.
 (def session-panel-width 16)
 (def session-column 13.4)
 
@@ -368,7 +400,11 @@
             true)
           false))
       (do
-        (host-command "audio-region-set" (dict :id r.cid :reversed (not r.reversed)))
+        ;; A selected range is reversed in the audio; with none, the whole
+        ;; region plays backwards.
+        (if audio-clip.range
+          (range-edit! (region-clip r) audio-clip.range "reverse")
+          (host-command "audio-region-set" (dict :id r.cid :reversed (not r.reversed))))
         true))))
 
 (def toggle-warp! ()
@@ -440,192 +476,6 @@
       :value value :options options
       :on-change on-pick)))
 
-(def clip-section (r)
-  (let ((start (region-window-start r))
-        (end (region-window-end r))
-        (duration r.duration))
-    (v-stack :key "audio-clip-clip" :width 13.4 :gap 0.3
-      (section-label "audio-clip-clip-label" "Clip")
-      (h-stack :width :fill :gap 0.4
-        (v-stack :gap 0.1
-          (section-label "audio-clip-start-label" (if r.loop "Position" "Start"))
-          (seconds-field "audio-clip-start" start 0 (max 0 (- end 0.001))
-            (lambda (v) (set-window! r v end true))))
-        (v-stack :gap 0.1
-          (section-label "audio-clip-end-label" (if r.loop "Loop end" "End"))
-          (seconds-field "audio-clip-end" end (+ start 0.001) duration
-            (lambda (v) (set-window! r start v true)))))
-      ;; Looping & standalone clip audition.
-      (h-stack :width :fill :gap 0.4
-        (button "Loop" :key "audio-clip-loop" :width 6.4 :height 1.05 :font-size 10
-          :active r.loop
-          :active-background-color '(rgba 0.95 0.62 0.25 1)
-          :active-color :black
-          :on-click (lambda (e) (host-command "audio-region-set" (dict :id r.cid :loop (not r.loop)))))
-        (button (if browser.preview-playing "Stop" "Play") :key "audio-clip-audition"
-          :width 6.4 :height 1.05 :font-size 10
-          :active browser.preview-playing
-          :active-background-color '(rgba 0.40 0.78 0.55 1)
-          :active-color :black
-          :on-click (lambda (e) (audition-toggle!))))
-      ;; Warp & Reverse toggles.
-      (h-stack :width :fill :gap 0.4
-        (button "Warp" :key "audio-clip-warp" :width 6.4 :height 1.05 :font-size 10
-          :active r.warp
-          :active-background-color '(rgba 0.95 0.62 0.25 1)
-          :active-color :black
-          :on-click (lambda (e)
-            (host-command "audio-region-set" (dict :id r.cid :warp (not r.warp)))))
-        (button "Reverse" :key "audio-clip-reverse" :width 6.4 :height 1.05 :font-size 10
-          :active r.reversed
-          :active-background-color '(rgba 0.95 0.62 0.25 1)
-          :active-color :black
-          :on-click (lambda (e)
-            (host-command "audio-region-set" (dict :id r.cid :reversed (not r.reversed)))))))))
-
-(def warp-section (r)
-  (when r.warp
-    (v-stack :key "audio-clip-warp-controls" :width :fill :gap 0.3
-      (section-label "audio-clip-warp-label" "Warp")
-      (h-stack :width :fill :gap 0.35
-        (warp-dropdown "audio-clip-warp-mode" "Mode" 7.4
-          (warp-mode-label r.warp-mode) warp-mode-options
-          (lambda (l)
-            (host-command "audio-region-set"
-              (dict :id r.cid :warp-mode (warp-mode-for-label l)))))
-        (number-picker :key "audio-clip-warp-bpm"
-          :width 10.2 :height 1.05 :font-size 10
-          :value r.sample-bpm :min 20 :max 400 :decimals 2 :unit " BPM"
-          :on-change (lambda (v)
-            (host-command "audio-region-set"
-              (dict :id r.cid :sample-bpm v :live true))))
-        (button "÷2" :key "audio-clip-warp-half" :width 4.6 :height 1.05 :font-size 10
-          :on-click (lambda (e)
-            (host-command "audio-region-set" (dict :id r.cid :warp-scale 0.5))))
-        (button "×2" :key "audio-clip-warp-double" :width 4.6 :height 1.05 :font-size 10
-          :on-click (lambda (e)
-            (host-command "audio-region-set" (dict :id r.cid :warp-scale 2.0)))))
-      (when (= r.warp-mode "beats")
-        (h-stack :width :fill :gap 0.35
-          (warp-dropdown "audio-clip-warp-preserve" "Preserve" 9.6
-            (warp-preserve-label r.warp-preserve) warp-preserve-options
-            (lambda (l)
-              (host-command "audio-region-set"
-                (dict :id r.cid :warp-preserve (warp-preserve-for-label l)))))
-          (warp-dropdown "audio-clip-warp-fill" "Loop Mode" 8.8
-            (warp-fill-label r.warp-fill) warp-fill-options
-            (lambda (l)
-              (host-command "audio-region-set"
-                (dict :id r.cid :warp-fill (warp-fill-for-label l)))))
-          (number-picker :key "audio-clip-warp-decay"
-            :width 7.8 :height 1.05 :font-size 10
-            :value (* r.warp-decay 100.0) :min 0 :max 100 :decimals 0 :unit "%"
-            :on-change (lambda (v)
-              (host-command "audio-region-set"
-                (dict :id r.cid :warp-decay (/ v 100.0) :live true)))))))))
-
-(def audio-section (r)
-  (v-stack :key "audio-clip-audio" :width 12.8 :gap 0.3
-    (section-label "audio-clip-audio-label" "Audio")
-    ;; The standard device knobs: focus one and type a value, as on any
-    ;; instrument or effect panel.
-    (h-stack :width :fill :gap 0.4
-      (knob-number :key "audio-clip-gain" :label "Gain" :unit "dB" :decimals 1
-        :min -36 :max 12 :origin 0 :value r.gain
-        :font-size 9.5 :label-font-size 9.0 :text-color :dim :label-color :dim
-        :width 6.1 :height 3.25 :knob-size 2.85
-        :on-change (lambda (v)
-          (host-command "audio-region-set" (dict :id r.cid :gain v :live true))))
-      (knob-number :key "audio-clip-pitch" :label "Pitch" :unit "st" :decimals 0
-        :min -24 :max 24 :step 1 :origin 0 :value r.pitch
-        :font-size 9.5 :label-font-size 9.0 :text-color :dim :label-color :dim
-        :width 6.1 :height 3.25 :knob-size 2.85
-        :on-change (lambda (v)
-          (host-command "audio-region-set" (dict :id r.cid :pitch (round v) :live true)))))
-    ;; Polarity invert, non-destructive normalize, and channel mode utilities.
-    (h-stack :width :fill :gap 0.35
-      (button "Ø" :key "audio-clip-polarity" :width 2.4 :height 1.05 :font-size 10
-        :active r.polarity-invert
-        :active-background-color '(rgba 0.95 0.62 0.25 1)
-        :active-color :black
-        :on-click (lambda (e)
-          (host-command "audio-region-set"
-            (dict :id r.cid :polarity-invert (not r.polarity-invert)))))
-      (button "Norm" :key "audio-clip-normalize" :width 4.1 :height 1.05 :font-size 10
-        :on-click (lambda (e)
-          (host-command "audio-regions-normalize" (dict :id r.cid :target-db -0.3))))
-      (button (channel-mode-label r.channel-mode) :key "audio-clip-channel-mode"
-        :width 5.4 :height 1.05 :font-size 10
-        :active (not (= r.channel-mode "stereo"))
-        :active-background-color '(rgba 0.45 0.72 0.92 1)
-        :active-color :black
-        :on-click (lambda (e)
-          (host-command "audio-region-set"
-            (dict :id r.cid :channel-mode (next-channel-mode r.channel-mode))))))))
-
-(def clip-panel (r)
-  (box :key "audio-clip-panel" :width panel-width :height :fill :padding 0.8
-    :background-color :mixer-strip-bg
-    (v-stack :width :fill :gap 0.45
-      (box :key "audio-clip-name-drag" :width :fill :bg :transparent
-        :drag-type "audio-region" :drag-modifier :none
-        :drag-payload (dict :region r.cid :label (region-label r))
-        (label (region-label r) :truncate true :key "audio-clip-name" :font-size 11 :bg :transparent))
-      (h-stack :width :fill :gap 1.0
-        (clip-section r)
-        (audio-section r))
-      (warp-section r))))
-
-(def waveform-view (r)
-  (subtree :key (str "audio-clip-waveform-" r.sample)
-    (box :flex 1 :width 0 :height :fill :padding 0.2
-      (waveform
-        :key "audio-clip-waveform"
-        :width :fill
-        :height :fill
-        :header-height 0.9
-        :ruler-font-size 9
-   ;     :ruler-color :sampler-grid
-    ;    :ruler-bg :sampler-control-bg
-        :grid-major-color :sampler-grid
-        :grid-minor-color :sampler-grid
-;        :bg :sampler-control-bg
-        :focusable true
-        :marker-selection true
-        ;; Ableton's clip view: a start/end bar under the ruler with thin
-        ;; lines through the waveform, not the sampler's flags.
-        :marker-style :bar
-        :marker-color '(rgba 0.62 0.82 0.93 1)
-        :active-marker-color :widget-knob-filled
-        :waveform-color :fg
-        :inactive-waveform-color '(rgba 0.32 0.32 0.32 1)
-        :buffer (dict :registry-key r.sample)
-        :stereo-lanes true
-        :gain (pow 10 (/ r.gain 20))
-        :view-start (clamp-view-start audio-clip.view-start r.duration)
-        :view-duration (visible-duration r.duration)
-        ;; The click cursor, hidden while the song plays (the playhead
-        ;; is the line then).
-        :cursor-time (when (= song.mode "stopped") audio-clip.cursor)
-        ;; The playhead follows the song: the widget maps the bound song
-        ;; position through the region (and its loop) onto source seconds,
-        ;; so this view never reruns per frame. It shows only while the song
-        ;; is inside THIS region (a region being viewed while another plays
-        ;; shows none) and only while it plays.
-        :playhead-beat (if (= song.mode "stopped") nil #'song.position)
-        ;; loop-start/-end are 0 when the region does not loop, which the
-        ;; widget reads as no loop.
-        :playhead-map (dict :start r.start :end r.end :offset r.offset :span r.span
-                        :loop-start r.loop-start :loop-end r.loop-end
-                        :reversed r.reversed)
-        :selection-start (window-start r)
-        :selection-end (window-end r)
-        :range-start (when audio-clip.range (get audio-clip.range :start))
-        :range-end (when audio-clip.range (get audio-clip.range :end))
-        :time-ruler (dict :mode :seconds)
-        :on-focus-key focus-key
-        :on-action |event| (waveform-action r event)))))
-
 
 ;; ── Session clips (Ableton's Clip View for a mixer clip) ───────────────────
 
@@ -691,10 +541,14 @@
 ;; The view state (zoom, scroll, cursor, range) becomes clip c's, from the
 ;; whole source, the first time it acts on c.
 (def adopt-clip-view! (c)
-  (set! audio-clip.view-clip c.id)
+  (reset-clip-view! c.id)
+  (record-clip-view-coords! c))
+
+(def reset-clip-view! (id)
+  (set! audio-clip.view-clip id)
   (set! audio-clip.view-start 0.0)
   (set! audio-clip.view-duration 0)
-  (record-clip-view-coords! c)
+  (set! audio-clip.view-warped false)
   (set! audio-clip.cursor nil)
   (set! audio-clip.range nil)
   (set! audio-clip.pending nil)
@@ -715,10 +569,7 @@
 (def show-clip! (c &optional (open true))
   (let ((t c.track))
     (when (audio-track? t)
-      (when (= audio-clip.track t.index)
-        (set! audio-clip.region -1)
-        (set! audio-clip.pending nil)
-        (set! audio-clip.range nil))
+      (when (= audio-clip.track t.index) (clear!))
       (audio-clip-select! t.index c.pid)
       (when (and open (not (eseq.seq-panels/clip-editor-lower-visible?)))
         (eseq.seq-panels/seq-open-piano-roll-bottom-for-track t.index)))))
@@ -734,37 +585,110 @@
 (def clip-view-duration (c)
   (if (= audio-clip.view-clip c.id) (mapped-clip-view-duration c) (view-total c)))
 
+;; ── Writing a clip back ──
+;; A session clip takes `audio-clip-set!`; a region its own commands, whose
+;; `live` edits (a field or knob being dragged) join into one undo step.
+
+(def region-set! (c fields)
+  (host-command "audio-region-set" (merge fields :id c.cid)))
+
+(def set-region-window! (c start end live)
+  (host-command "audio-region-set-window"
+    (dict :id c.cid :offset start :length (- end start) :live live)))
+
 ;; The marker window [start, end) seconds written back: a looping clip's
 ;; loop brace, else its start and end.
-(def set-clip-window! (c start end)
+(def set-clip-window! (c start end &optional (live false))
   (when (> end start)
-    (if (or c.looping (< c.start end))
-      (audio-clip-set! c.track c.id :loop (list (clip-frames c start) (clip-frames c end)))
+    (cond
+      ((and (not (session? c)) c.looping)
+       (region-set! c (dict :loop-frames (list (clip-frames c start) (clip-frames c end)) :live live)))
+      ((not (session? c)) (set-region-window! c start end live))
+      ((or c.looping (< c.start end))
+       (audio-clip-set! c.track c.id :loop (list (clip-frames c start) (clip-frames c end))))
       ;; Not looping, the clip plays from its start to the brace's end: a
       ;; brace pulled in past the start brings the start along.
-      (audio-clip-set! c.track c.id :start (clip-frames c start)
-        :loop (list (clip-frames c start) (clip-frames c end))))))
+      (else
+       (audio-clip-set! c.track c.id :start (clip-frames c start)
+         :loop (list (clip-frames c start) (clip-frames c end)))))))
 
-(def set-clip-start! (c sec)
-  (audio-clip-set! c.track c.id :start (clip-frames c (min sec c.duration))))
+(def set-clip-start! (c sec &optional (live false))
+  (cond
+    ((session? c)
+     (audio-clip-set! c.track c.id :start (clip-frames c (min sec c.duration))))
+    (c.looping (region-set! c (dict :start-frame (clip-frames c (min sec c.loop-end)) :live live)))
+    ;; Not looping, a region's start is where its window starts; its end stays.
+    ((< sec c.loop-end) (set-region-window! c sec c.loop-end live))
+    (else nil)))
 
 (def set-clip-looping! (c on)
-  (if on
-    (audio-clip-set! c.track c.id :looping true)
-    ;; Unlooped, the clip plays from its start: keep the start inside.
-    (audio-clip-set! c.track c.id :looping false)))
+  (if (session? c)
+    (audio-clip-set! c.track c.id :looping on)
+    (region-set! c (dict :loop on))))
 
-;; Warp on/off and mode: "beats", "repitch" or "off".
+;; Warp on/off and mode: "beats", "complex", "repitch" or "off".
 (def set-clip-warp! (c mode)
-  (audio-clip-set! c.track c.id :warp mode))
+  (cond
+    ((session? c) (audio-clip-set! c.track c.id :warp mode))
+    ((= mode "off") (region-set! c (dict :warp false)))
+    (else (region-set! c (dict :warp true :warp-mode mode)))))
 
 (def set-clip-bpm! (c bpm)
-  (audio-clip-set! c.track c.id :sample-bpm (max 20 (min 400 bpm))))
+  (let ((bpm (max 20 (min 400 bpm))))
+    (if (session? c)
+      (audio-clip-set! c.track c.id :sample-bpm bpm)
+      (region-set! c (dict :sample-bpm bpm :live true)))))
+
+(def set-clip-preserve! (c v)
+  (if (session? c)
+    (audio-clip-set! c.track c.id :preserve v)
+    (region-set! c (dict :warp-preserve v))))
+
+(def set-clip-fill! (c v)
+  (if (session? c)
+    (audio-clip-set! c.track c.id :fill v)
+    (region-set! c (dict :warp-fill v))))
+
+(def set-clip-decay! (c v)
+  (if (session? c)
+    (audio-clip-set! c.track c.id :decay v)
+    (region-set! c (dict :warp-decay v :live true))))
+
+(def set-clip-gain! (c db)
+  (if (session? c)
+    (audio-clip-set! c.track c.id :gain-db db)
+    (region-set! c (dict :gain db :live true))))
+
+(def set-clip-transpose! (c st)
+  (if (session? c)
+    (audio-clip-set! c.track c.id :transpose st)
+    (region-set! c (dict :pitch st :live true))))
+
+;; Edit the audio of `range` ({:start :end} source seconds) of clip c: `op`
+;; is "reverse", "silence", "normalize", "fade-in" or "fade-out". A session
+;; clip keeps it in its Edits list; a region gets its own edited copy of the
+;; source, and undo brings the original back.
+(def range-edit! (c range op)
+  (let ((s (get range :start)) (e (get range :end)) (edge audio-clip.edge-mode))
+    (if (session? c)
+      (let ((at (dict :track c.track :id c.id :start s :end e)))
+        (match op
+          "reverse" (host-command "audio-clip-reverse-range" (merge at :edge edge))
+          "silence" (host-command "audio-clip-silence-range" (merge at :edge edge))
+          "normalize" (host-command "audio-clip-normalize-range" at)
+          "fade-in" (host-command "audio-clip-fade-range" (merge at :direction "in"))
+          "fade-out" (host-command "audio-clip-fade-range" (merge at :direction "out"))
+          _ nil))
+      (host-command "audio-region-edit-range"
+        (dict :id c.cid :start s :end e :op op :edge edge)))))
 
 (def set-edits-folded! (folded)
   (set! audio-clip.edits-folded folded))
 
 (def clip-label (c)
+  (if (session? c) (session-clip-label c) (region-label c)))
+
+(def session-clip-label (c)
   (let ((name (get c :name)))
     (if (or (= name nil) (= name "")) (truncate-text (get c :source) 48) name)))
 
@@ -817,9 +741,9 @@
 ;; The view's axis for c: from source 0's place (0, or warped by markers
 ;; possibly before 0) over the clip's length on it.
 (def view-lo (c)
-  (if (and (session? c) (clip-markers c)) (min 0 (clip-axis c 0)) 0))
+  (if (clip-markers c) (min 0 (clip-axis c 0)) 0))
 (def view-total (c)
-  (if (and (session? c) (clip-markers c)) (- (clip-axis c c.duration) (view-lo c)) c.duration))
+  (if (clip-markers c) (- (clip-axis c c.duration) (view-lo c)) c.duration))
 
 ;; A view start for c kept on its axis.
 (def clamp-clip-view-start (c start)
@@ -912,12 +836,15 @@
 (def write-markers! (c ms)
   (let ((moved (with-markers c ms)))
     (pin-view! c)
-    (audio-clip-set! c.track c.id
-      :warp-marker-frames (map |m| (list (clip-frames c (nth m 0)) (nth m 1)) ms)
-      :start (clip-frames c moved.start)
-      :loop (list (clip-frames c moved.loop-start)
-                  (if (>= moved.loop-end (- c.duration 0.0001)) 0 (clip-frames c moved.loop-end)))
-      :looping c.looping)))
+    (let ((frames (map |m| (list (clip-frames c (nth m 0)) (nth m 1)) ms))
+          (start (clip-frames c moved.start))
+          (brace (list (clip-frames c moved.loop-start)
+                       (if (>= moved.loop-end (- c.duration 0.0001)) 0 (clip-frames c moved.loop-end)))))
+      (if (session? c)
+        (audio-clip-set! c.track c.id
+          :warp-marker-frames frames :start start :loop brace :looping c.looping)
+        ;; A region keeps its beats on the timeline, so its end needs no write.
+        (region-set! c (dict :warp-marker-frames frames :start-frame start :loop-frames brace))))))
 
 ;; A marker at source second `sec` and beat `beat` (where the warp puts
 ;; that second, so nothing moves). The first marker brings one at 1.1.1
@@ -1105,12 +1032,12 @@
           (h-stack :width :fill :gap 0.4
             (field-col "audio-clip-start-label" "Start"
               (clip-position-field c "audio-clip-start" c.start 0 (max 0 (- c.duration 0.001))
-                (lambda (sec) (set-clip-start! c sec))))
+                (lambda (sec) (set-clip-start! c sec true))))
             (unless c.looping
               (field-col "audio-clip-end-label" "End"
                 (clip-position-field c "audio-clip-end" loop-end (+ c.start 0.001) c.duration
                   ;; The loop bar keeps its start unless the new end passes it.
-                  (lambda (sec) (set-clip-window! c (if (< loop-start sec) loop-start c.start) sec))))))
+                  (lambda (sec) (set-clip-window! c (if (< loop-start sec) loop-start c.start) sec true))))))
           (button "↺  Loop" :key "audio-clip-loop" :width session-column :height 1.05 :font-size 10
             :active c.looping
             :active-background-color '(rgba 0.95 0.62 0.25 1)
@@ -1121,10 +1048,10 @@
               (field-col "audio-clip-loop-start-label" "Position"
                 (clip-position-field c "audio-clip-loop-start" loop-start
                   0 (max 0 (- c.duration loop-len))
-                  (lambda (sec) (set-clip-window! c sec (min c.duration (moved-loop-end c sec loop-start loop-end))))))
+                  (lambda (sec) (set-clip-window! c sec (min c.duration (moved-loop-end c sec loop-start loop-end)) true))))
               (field-col "audio-clip-loop-length-label" "Length"
                 (clip-length-field c "audio-clip-loop-length" loop-start loop-len (- c.duration loop-start)
-                  (lambda (len) (set-clip-window! c loop-start (+ loop-start len)))))))))))))
+                  (lambda (len) (set-clip-window! c loop-start (+ loop-start len) true))))))))))))
 
 ;; Warp: the toggle, then the mode, the clip's sample BPM with ÷2 / ×2.
 ;; Warp off plays the source at its own rate, so only the toggle shows.
@@ -1162,19 +1089,19 @@
              (v-stack :width :fill :gap 0.3
                (warp-dropdown "audio-clip-warp-preserve" "Preserve" session-column
                  (warp-preserve-label c.warp-preserve) warp-preserve-options
-                 (lambda (l) (audio-clip-set! c.track c.id :preserve (warp-preserve-for-label l))))
+                 (lambda (l) (set-clip-preserve! c (warp-preserve-for-label l))))
                (h-stack :width :fill :gap 0.3
                  (warp-dropdown "audio-clip-warp-fill" "Loop Mode" 8.6
                    (warp-fill-label (if (number? c.warp-fill) c.warp-fill 0)) warp-fill-options
-                   (lambda (l) (audio-clip-set! c.track c.id :fill (warp-fill-for-label l))))
+                   (lambda (l) (set-clip-fill! c (warp-fill-for-label l))))
                  (v-stack :gap 0.1
                    (section-label "audio-clip-warp-decay-label" "Decay")
                    (number-picker :key "audio-clip-warp-decay"
                      :width 4.5 :height 1.05 :font-size 10
                      :value (* (if (number? c.warp-decay) c.warp-decay 0) 100.0) :min 0 :max 100 :decimals 0 :unit "%"
-                     :on-change (lambda (v) (audio-clip-set! c.track c.id :decay (/ v 100.0)))))))))))))))
+                     :on-change (lambda (v) (set-clip-decay! c (/ v 100.0)))))))))))))))
 
-;; ── Session clip sculpting: Edits drawer, reserved toolbar, context menu ──
+;; ── Sculpting: a session clip's Edits drawer, reserved toolbar, context menu ──
 
 (def active-session-range (c)
   (when (and c audio-clip.range (= audio-clip.view-clip c.id))
@@ -1308,12 +1235,48 @@
         :min -36 :max 12 :origin 0 :value c.gain
         :font-size 9.5 :label-font-size 9.0 :text-color :dim :label-color :dim
         :width 6.1 :height 3.25 :knob-size 2.85
-        :on-change (lambda (v) (audio-clip-set! c.track c.id :gain-db v)))
+        :on-change (lambda (v) (set-clip-gain! c v)))
       (knob-number :key "audio-clip-pitch" :label "Transp" :unit "st" :decimals 0
         :min -24 :max 24 :step 1 :origin 0 :value c.transpose
         :font-size 9.5 :label-font-size 9.0 :text-color :dim :label-color :dim
         :width 6.1 :height 3.25 :knob-size 2.85
-        :on-change (lambda (v) (audio-clip-set! c.track c.id :transpose (round v))))))))
+        :on-change (lambda (v) (set-clip-transpose! c (round v)))))
+    (unless (session? c) (region-audio-buttons c)))))
+
+;; What a region has beside a session clip's fields: hear it alone, play it
+;; backwards, flip its polarity, normalize it by gain, pick its channels.
+(def region-audio-buttons (c)
+  (v-stack :width :fill :gap 0.3
+    (h-stack :width :fill :gap 0.4
+      (button (if browser.preview-playing "Stop" "Play") :key "audio-clip-audition"
+        :width 6.5 :height 1.05 :font-size 10
+        :active browser.preview-playing
+        :active-background-color '(rgba 0.40 0.78 0.55 1)
+        :active-color :black
+        :on-click (lambda (e) (audition-toggle!)))
+      (button "Reverse" :key "audio-clip-reverse" :width 6.5 :height 1.05 :font-size 10
+        :active c.reversed
+        :active-background-color '(rgba 0.95 0.62 0.25 1)
+        :active-color :black
+        :on-click (lambda (e) (region-set! c (dict :reversed (not c.reversed))))))
+    (h-stack :width :fill :gap 0.35
+      (button "Ø" :key "audio-clip-polarity" :width 2.4 :height 1.05 :font-size 10
+        :active c.polarity-invert
+        :active-background-color '(rgba 0.95 0.62 0.25 1)
+        :active-color :black
+        :on-click (lambda (e) (region-set! c (dict :polarity-invert (not c.polarity-invert)))))
+      (button "Norm" :key "audio-clip-normalize" :width 4.4 :height 1.05 :font-size 10
+        :on-click (lambda (e) (normalize-region! c)))
+      (button (channel-mode-label c.channel-mode) :key "audio-clip-channel-mode"
+        :width 5.9 :height 1.05 :font-size 10
+        :active (not (= c.channel-mode "stereo"))
+        :active-background-color '(rgba 0.45 0.72 0.92 1)
+        :active-color :black
+        :on-click (lambda (e)
+          (region-set! c (dict :channel-mode (next-channel-mode c.channel-mode))))))))
+
+(def normalize-region! (c)
+  (host-command "audio-regions-normalize" (dict :id c.cid :target-db -0.3)))
 
 (def stamp-section-header (key text)
   (box :key key :width :fill :height 0.85
@@ -1422,8 +1385,10 @@
             (box :width :fill :height 0.16)
             (section-body
               (box :key "audio-clip-name-drag" :width 14 :bg :transparent
-                :drag-type "audio-clip" :drag-modifier :none
-                :drag-payload (dict :track c.track :id c.id :label (clip-label c))
+                :drag-type (if (session? c) "audio-clip" "audio-region") :drag-modifier :none
+                :drag-payload (if (session? c)
+                  (dict :track c.track :id c.id :label (clip-label c))
+                  (dict :region c.cid :label (clip-label c)))
                 (label (clip-label c) :truncate true
                   :width 14
                   :key "audio-clip-name" :font-size 11 :bg :transparent))))
@@ -1431,7 +1396,7 @@
             (v-stack :width :fill :gap 0.5
               (session-clip-section c)
               (session-warp-section c)
-              (session-edits-section c)
+              (when (session? c) (session-edits-section c))
               (session-audio-section c))))))))
 
 (def dropped-sample-label (payload path)
@@ -1537,30 +1502,60 @@
           (box :width 0.3 :height 0)
           (when range
             (h-stack :key "audio-clip-range-actions" :gap 0.35 :align :center
-              (button "Edit Selection" :key "audio-clip-range-lift" :width 9.8 :height 1.05 :font-size 9.5
-                :active true
-                :active-background-color '(rgba 0.20 0.78 0.92 0.85)
-                :active-color :black
-                :on-click (lambda (ev) (lift-session-range! c range)))
+              (when (session? c)
+                (button "Edit Selection" :key "audio-clip-range-lift" :width 9.8 :height 1.05 :font-size 9.5
+                  :active true
+                  :active-background-color '(rgba 0.20 0.78 0.92 0.85)
+                  :active-color :black
+                  :on-click (lambda (ev) (lift-session-range! c range))))
               (button "" :icon :reverse :key "audio-clip-range-rev" :width 2.4 :height 1.05
-                :on-click (lambda (ev)
-                  (host-command "audio-clip-reverse-range"
-                    (dict :track c.track :id c.id
-                          :start (get range :start) :end (get range :end)
-                          :edge audio-clip.edge-mode))))
+                :on-click (lambda (ev) (range-edit! c range "reverse")))
               (button "" :icon :silence :key "audio-clip-range-silence" :width 2.4 :height 1.05
-                :on-click (lambda (ev)
-                  (host-command "audio-clip-silence-range"
-                    (dict :track c.track :id c.id
-                          :start (get range :start) :end (get range :end)
-                          :edge audio-clip.edge-mode))))
+                :on-click (lambda (ev) (range-edit! c range "silence")))
               (button "" :icon :duplicate :key "audio-clip-range-dup" :width 2.4 :height 1.05
-                :on-click (lambda (ev) (duplicate-session-clip! c range)))))
+                :on-click (lambda (ev) (duplicate-range! c range)))))
           (box :flex 1 :height 0)
           (session-snap-control)
           (box :width 0.3 :height 0))))))
 
-;; Right-click context menu on the session clip waveform body.
+;; The menu entries that edit `range`'s audio, the same for either clip kind.
+(def range-edit-items (c range close-then)
+  (let ((item (lambda (text key op)
+                (menu-item text :key key
+                  :on-select (close-then (lambda () (range-edit! c range op)))))))
+    (list
+      (item "Reverse" "ac-menu-reverse" "reverse")
+      (item "Fade In" "ac-menu-fade-in" "fade-in")
+      (item "Fade Out" "ac-menu-fade-out" "fade-out")
+      (item "Normalize" "ac-menu-normalize" "normalize")
+      (item "Silence" "ac-menu-silence" "silence"))))
+
+(def edge-item (close-then)
+  (menu-item (str "Edge: " (edge-mode-label audio-clip.edge-mode)) :key "ac-menu-edge"
+    :on-select (close-then (lambda ()
+      (set! audio-clip.edge-mode (next-edge-mode audio-clip.edge-mode))))))
+
+;; An arrangement region's menu: the selection's edits, else the region's.
+(def region-menu-items (c range close-then)
+  (if range
+    (append
+      (list
+        (menu-item "Copy" :key "ac-menu-copy" :on-select (close-then range-copy))
+        (menu-item "Duplicate Selection" :key "ac-menu-duplicate"
+          :on-select (close-then (lambda () (duplicate-range! c range))))
+        (menu-separator :key "ac-menu-sep-0"))
+      (range-edit-items c range close-then)
+      (list (menu-separator :key "ac-menu-sep-1") (edge-item close-then)))
+    (list
+      (menu-item (if browser.preview-playing "Stop" "Play") :key "ac-menu-audition"
+        :on-select (close-then audition-toggle!))
+      (menu-separator :key "ac-menu-sep-cursor")
+      (menu-item (if c.reversed "Play Forwards" "Reverse Clip") :key "ac-menu-reverse-clip"
+        :on-select (close-then (lambda () (region-set! c (dict :reversed (not c.reversed))))))
+      (menu-item "Normalize Clip" :key "ac-menu-normalize-clip"
+        :on-select (close-then (lambda () (normalize-region! c)))))))
+
+;; Right-click context menu on the waveform body.
 (def session-waveform-context-menu (c)
   (subtree :key "audio-clip-waveform-menu"
     (context-menu :is-open audio-clip.menu-open
@@ -1575,35 +1570,20 @@
                             (lambda (ev)
                               (set! audio-clip.menu-open false)
                               (f)))))
+          (if (not (session? c))
+           (region-menu-items c range close-then)
           (let ((paste-at (if range (get range :start) audio-clip.menu-time)))
             (if range
               (let ((s (get range :start)) (e (get range :end)))
+               (append
                 (list
                   (menu-item "Edit Selection…" :key "ac-menu-lift"
                     :on-select (close-then (lambda () (lift-session-range! c range))))
                   (menu-item "Duplicate Selection" :key "ac-menu-duplicate"
                     :on-select (close-then (lambda () (duplicate-session-clip! c range))))
-                  (menu-separator :key "ac-menu-sep-0")
-                  (menu-item "Reverse" :key "ac-menu-reverse"
-                    :on-select (close-then (lambda ()
-                      (host-command "audio-clip-reverse-range"
-                        (dict :track c.track :id c.id :start s :end e :edge audio-clip.edge-mode)))))
-                  (menu-item "Fade In" :key "ac-menu-fade-in"
-                    :on-select (close-then (lambda ()
-                      (host-command "audio-clip-fade-range"
-                        (dict :track c.track :id c.id :start s :end e :direction "in")))))
-                  (menu-item "Fade Out" :key "ac-menu-fade-out"
-                    :on-select (close-then (lambda ()
-                      (host-command "audio-clip-fade-range"
-                        (dict :track c.track :id c.id :start s :end e :direction "out")))))
-                  (menu-item "Normalize" :key "ac-menu-normalize"
-                    :on-select (close-then (lambda ()
-                      (host-command "audio-clip-normalize-range"
-                        (dict :track c.track :id c.id :start s :end e)))))
-                  (menu-item "Silence" :key "ac-menu-silence"
-                    :on-select (close-then (lambda ()
-                      (host-command "audio-clip-silence-range"
-                        (dict :track c.track :id c.id :start s :end e :edge audio-clip.edge-mode)))))
+                  (menu-separator :key "ac-menu-sep-0"))
+                (range-edit-items c range close-then)
+                (list
                   (menu-separator :key "ac-menu-sep-1")
                   (menu-item "Copy Slice" :key "ac-menu-copy-slice"
                     :on-select (close-then (lambda ()
@@ -1625,9 +1605,7 @@
                     :on-select (close-then (lambda ()
                       (host-command "audio-clip-extract-selection"
                         (dict :track c.track :id c.id :start s :end e)))))
-                  (menu-item (str "Edge: " (edge-mode-label audio-clip.edge-mode)) :key "ac-menu-edge"
-                    :on-select (close-then (lambda ()
-                      (set! audio-clip.edge-mode (next-edge-mode audio-clip.edge-mode)))))))
+                  (edge-item close-then))))
               (list
                 (menu-item "Paste Mix Here" :key "ac-menu-paste-mix-cursor"
                   :disabled (not has-cb)
@@ -1649,22 +1627,24 @@
                 (menu-item "Resample Dry to Next Slot" :key "ac-menu-bake-dry"
                   :on-select (close-then (lambda ()
                     (host-command "audio-clip-bake"
-                      (dict :track c.track :id c.id :with-fx false)))))))))))))
+                      (dict :track c.track :id c.id :with-fx false))))))))))))))
 
 ;; The clip's whole source: the loop brace as the marker bar, the start (and,
 ;; not looping, the end) as flags in the row under it, and the playhead
-;; bound live to the track's session position while this clip plays.
+;; bound live to the track's session position while this clip plays, or for a
+;; region to the song's, which the widget maps through the region.
 (def session-waveform-view (t)
   (subtree :key "audio-clip-session-waveform"
     ;; The view keeps the committed markers' axis, so a drag's preview never
     ;; rezooms it under the pointer.
-    (let ((committed (session-clip t))
-        (c (shown-markers (session-clip t))))
+    (let ((committed (shown-clip t))
+          (c (shown-markers committed))
+          (r (get committed :region)))
       (v-stack :flex 1 :width 0 :height :fill :gap 0
         (session-waveform-toolbar committed)
         (box :key "audio-clip-waveform-drop"
           :flex 1 :shrink 1 :width :fill :height :fill :padding 0.2
-          :drop-types (list "sample")
+          :drop-types (if r (list) (list "sample"))
           :drop-hover-background-color '(rgba 0.16 0.78 0.92 0.10)
           :drop-hover-border-color '(rgba 0.30 0.88 1.0 0.85)
           :on-drop (lambda (event) (drop-sample-on-waveform committed event))
@@ -1704,7 +1684,15 @@
             ;; The click/paste cursor stays visible while playing so you always
             ;; see where Cmd+Shift+V / Paste Mix will land.
             :cursor-time (when (= audio-clip.view-clip c.id) audio-clip.cursor)
-            :playhead-time #'t.shown-session-position
+            :playhead-time (if r nil #'t.shown-session-position)
+            ;; Only while the song plays, and only while it is inside this
+            ;; region. loop-start/-end are 0 when it does not loop, which
+            ;; the widget reads as no loop.
+            :playhead-beat (if (or (not r) (= song.mode "stopped")) nil #'song.position)
+            :playhead-map (when r
+              (dict :start r.start :end r.end :offset r.offset :span r.span
+                    :loop-start r.loop-start :loop-end r.loop-end
+                    :reversed r.reversed))
             :playhead-slice false
             :selection-start (window-start c)
             :selection-end (window-end c)
@@ -1744,11 +1732,13 @@
       ((not c.loaded)
        (clip-placeholder "audio-clip-loading"
          (if c.loading (str "Loading " (clip-label c) "...") (str (clip-label c) " (offline)"))))
-      (else
-       (h-stack :key "audio-clip-editor" :width :fill :height :fill :gap 0
-         (session-clip-panel c)
-         (session-waveform-view t)
-         (session-waveform-context-menu c))))))
+      (else (clip-editor t c)))))
+
+(def clip-editor (t c)
+  (h-stack :key "audio-clip-editor" :width :fill :height :fill :gap 0
+    (session-clip-panel c)
+    (session-waveform-view t)
+    (session-waveform-context-menu c)))
 
 ;; ── Keys ───────────────────────────────────────────────────────────────────
 ;; The arrangement region's copy / paste / duplicate, shared with the
@@ -1820,6 +1810,11 @@
             (dict :track c.track :id c.id :at at :overwrite false)))
         true)
       false)))
+
+;; Duplicate `range` of clip c: on the timeline for a region (whose range is
+;; selected there too), in the clip for a session clip.
+(def duplicate-range! (c range)
+  (if (session? c) (duplicate-session-clip! c range) (song-region-duplicate)))
 
 (def duplicate-session-clip! (c range)
   (when c
@@ -1946,6 +1941,4 @@
   (let ((r (bound-region t)))
     (if (= r nil)
       (session-editor t)
-      (h-stack :key "audio-clip-editor" :width :fill :height :fill :gap 0
-        (subtree :key "audio-clip-panel-tree" (clip-panel r))
-        (waveform-view r)))))
+      (clip-editor t (region-clip r)))))

@@ -46,11 +46,17 @@ The transport's Stop button stops playback and returns the cursor to bar 1.
 
 ## Overrides and Back to Arrangement
 
-Launching a scene from the transport, or a pattern from a mixer cell, is always an **override** of the arrangement, whether the transport is running or stopped. A scene launch takes over every track; a pattern launch takes over one. Overridden tracks play what you launched instead of their clips. Their clips are drawn darker, and the scene lane darkens too when a scene launch has taken it over.
+Launching a scene from the transport, or a pattern from a mixer cell, is always an **override** of the arrangement, whether the transport is running or stopped. A scene launch takes over every track; a pattern launch takes over one. Overridden tracks play what you launched instead of their clips. Their clips are drawn faded, and the scene lane fades too when a scene launch has taken it over.
 
 A mixer cell click does one more thing while the transport is stopped: it also changes the current scene's pattern for that track. While the arrangement plays, a cell click only launches. See [Patterns and scenes](patterns-and-scenes).
 
-The override lasts until you click **Back to Arrangement** in the transport: the tile with a play triangle and three lanes, lit while anything is overridden. It survives Stop, so a launch made while stopped is what Play plays next. If Play gives you a loop instead of the timeline, check that button first.
+The override lasts until you click **Back to Arrangement**, above the track headers in the arrangement view: the tile with three staggered clips, lit while anything plays over the timeline. It survives Stop, so a launch made while stopped is what Play plays next. If Play gives you a loop instead of the timeline, check that button first.
+
+The tile at the right edge of each track's header shows the same for that track. While it is **empty**, the track follows the timeline. While it is **lit** in the track's color, the pattern (or session clip) with that number plays instead; a dash means that what you launched is silent on this track. Click a lit tile to take the pattern off and hand the track back. Click an empty one to bring in the pattern the current scene has for the track.
+
+While the transport is stopped, the tiles show what Play will do. With nothing arranged at the cursor, Play launches the current scene, so its patterns are already lit. Click one off to keep that pattern silent, for example before you record a take over it; **Back to Arrangement** clears them all. With the recording toggle on **Take**, arming a track (or a drum rack) clears its tile for you, and disarming brings it back; to record over the pattern instead, click the tile after arming.
+
+The tiles also work while you record into the arrangement. A pattern you bring in is written from the moment it starts sounding, and clicking it off ends it there: whatever was arranged after that point stays, and an empty lane stays empty. Launches wait for the launch quantize setting; choose **Off** to have them land at once.
 
 Two other things hand every track back. Ending a recording pass in the arrangement view (Stop, or turning Record off) clears the override, because the launches you made are now written on the timeline. Opening another project clears it too.
 
@@ -62,10 +68,12 @@ Press Tab to switch between the session view and the arrangement view. The two v
 
 The view has these parts, from top to bottom:
 
+- Clips are a deep tint of their track's color, with the name and notes in the color itself. **View > Bright Arrangement Clips** swaps the two: full-color clips with dark names and notes.
 - The ruler, numbered in bars. The shaded band shows the arrangement's length; drag its right end to change the end. The end cannot be moved before the last clip or onto the last scene marker.
 - The scene lane, labeled **Scenes**, and below it the **Scene pushes** lane, which shows recorded scene pushes.
-- One row per track, in the same order as the sequencer. The header on the left is the same as in the session view: the record-arm circle, the numbered mute button, **S** for solo, the track name and a volume control. Collapsed tracks are hidden here too. Drag a track's name onto another track's header to move it; see "Reordering tracks" in [Step sequencer](sequencer-tour).
-  Every track starts at the same height. Drag the line between two track headers to make the upper track taller or shorter; the height moves in small fixed steps. Drag it all the way down to collapse the track, the same as its collapse button: a collapsed track shows each clip as a strip with just its name, without the notes or waveform inside. The collapse button brings back the height the track had before. Heights and collapsed tracks are saved with the project.
+- One row per track, in the same order as the sequencer. The header on the left is laid out the same for every kind of track. From left to right: a level meter; **R** to arm for recording, **S** for solo and the numbered mute button, with pan and volume (in dB) below them and, on taller tracks, the sends to Bus A and Bus B; the track's input, monitoring and output; the track's name on its color; and the tile that shows the pattern playing over the timeline. Drag a value up or down, or type into it. Right-click a header and choose **I/O** to hide or show the input and output section; arming an audio track that has no input shows it for you. Collapsed tracks are hidden here too. Drag a track's name onto another track's header to move it; see "Reordering tracks" in [Step sequencer](sequencer-tour).
+  Drop an instrument, a preset or a Sound from the browser on a header to change what the track plays, as on its mixer strip; an effect dropped there joins the track's chain. They can also be dropped anywhere along the track's lane. An audio track takes effects but no instrument.
+  Every track starts at the same height. Drag the line between two track headers to make the upper track taller or shorter; the height moves in small fixed steps. Drag it all the way down to collapse the track, the same as clicking the arrow beside its name: a collapsed track shows each clip as a strip with just its name, without the notes or waveform inside. The arrow brings back the height the track had before. Heights and collapsed tracks are saved with the project.
 - **Drop sounds here to add a track**, a drop target for a sample, an instrument or a Sound.
 - A second ruler at the bottom.
 
@@ -113,6 +121,12 @@ Each clip has a title bar, which shows **Pattern** and the pattern's number, or 
 
 Dragging an edge past the opposite edge deletes the clip. Every clip edit is one undo entry.
 
+### Audio clips
+
+Double-click an audio clip's title bar to open it in the audio clip editor, the same editor a session audio clip opens in: the whole recording as a waveform, with the loop bar, the start and end flags and the warp markers above it, and the clip's settings in the column at the left.
+
+Drag across the waveform to select part of it. The buttons above the waveform reverse, silence or duplicate the selection; right-click for fades and normalizing. These edits change this clip only: other clips made from the same recording keep the original, and undo brings it back. A session clip's **Edit Selection**, **Paste Mix** and **Edits** list are not available on an arrangement clip.
+
 ## Regions
 
 A **region** is a rectangle of time across one or more tracks. Copy, paste, duplicate, delete and move all act on a region.
@@ -140,7 +154,7 @@ Scene markers are placed and edited in the scene lane:
 
 - Right-click the scene lane and choose a scene from **Set Scene Here**. The marker lands on the bar you clicked. Past the end, this extends the arrangement to the next bar line.
 - Double-click empty space in the scene lane to set the current scene there.
-- Drag a scene's button from the transport onto any lane. The marker lands on the bar under the pointer. Dropping at or past the end moves the end to four bars after the drop point.
+- Drag a scene's button from the transport onto any lane. The marker lands on the bar under the pointer. The scene's patterns are written under it, up to the next marker, except on tracks with a take there: takes are kept. Dropping at or past the end moves the end to four bars after the drop point.
 - Right-click an existing span for **Change Scene**, **Place Scene Patterns** and **Remove Scene**. You can also click a span and press Delete to remove its marker.
 - Drag a span to move its marker. Drag a span's right edge to move the next marker; on the last span, this moves the arrangement's end.
 
@@ -192,13 +206,14 @@ A pass in the arrangement view records two things at once.
 
 **Launches.** Scenes and pattern cells launched during the pass are written onto the timeline where they took effect, after launch quantization:
 
-- a scene launch writes a scene marker, plus a clip of that scene's pattern on every track;
+- a scene launch writes a scene marker, plus a clip of that scene's pattern on every track. The scene Play launches for you is written too, without the patterns of the tracks armed for takes;
 - a pattern launch ends the track's current clip and starts a clip of the new pattern;
+- scenes and patterns you launched before recording started, and which are still playing, are written from the point where recording starts;
 - the captured span runs from the first launch to the point where recording stopped. Clips and markers before the first launch and after that point are not changed.
 
 The scene buttons are always in the transport. To reach the pattern cells, show the mixer, or switch to the session view: the pass keeps writing to the arrangement.
 
-While the pass runs, its takes and launch clips grow on the timeline under the playhead. They become real clips when the transport stops or Record is turned off. The whole pass, takes and launches together, is one undo entry. Other arrangement edits are refused until the pass ends.
+While the pass runs, its takes and launch clips grow on the timeline under the playhead. They become real clips when the transport stops or Record is turned off. The whole pass, takes and launches together, is one undo entry. You can keep editing the arrangement during the pass; each edit is its own undo entry. When the pass ends it is written over the arrangement as it is then, so an edit under a span you recorded on the same track is replaced.
 
 Note: a scene launch takes over every track, including one whose lane is playing a take. The take stops at the launch and the scene plays from there on; the part of the take before the launch is kept. A take recorded during the same pass is painted over whatever the launches put on its lane.
 

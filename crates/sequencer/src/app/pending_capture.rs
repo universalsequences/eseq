@@ -30,6 +30,9 @@ pub struct PendingCaptureLane<'a> {
     pub max_end_steps: f64,
     /// The detached chunks under construction, in take order.
     pub chunks: &'a [TrackPatternData],
+    /// A later launch (or a hand-back to the arrangement) took the lane: the
+    /// take is its recorded notes, and what follows them is not its.
+    pub superseded: bool,
 }
 
 /// The provisional state of the running capture (spec 3.2), borrowed.
@@ -37,15 +40,17 @@ pub struct PendingCapture<'a> {
     /// Arrangement beat corresponding to scheduler/record-clock beat zero.
     pub origin_beat: f64,
     pub lanes: Vec<PendingCaptureLane<'a>>,
-    /// Captured SCENE launches as `(start-beat, scene)`, beat-ordered.
-    pub scene_events: Vec<(f64, usize)>,
+    /// Captured SCENE launches as `(start-beat, scene)`, beat-ordered; no
+    /// scene where the performer handed the lane back to the arrangement.
+    pub scene_events: Vec<(f64, Option<usize>)>,
     /// What each captured launch put on each TRACK lane, as
     /// `(start-beat, track, pattern)`, beat-ordered. A track launch
     /// contributes its own overrides; a scene launch expands to the scene's
     /// cell pattern on every lane it claims — the clips underneath a
     /// captured scene change are what the splice will actually write, so
-    /// they are what the feedback has to show.
-    pub track_events: Vec<(f64, usize, PatternId)>,
+    /// they are what the feedback has to show. No pattern where the lane
+    /// went back to the arrangement: it only ends the launch before it.
+    pub track_events: Vec<(f64, usize, Option<PatternId>)>,
     /// What each captured scene launch put on each clip-bearing rack's lane,
     /// as `(start-beat, group id, rack clip)`, beat-ordered: the pointer read
     /// when the launch became audible (None: the rack is silent there).
@@ -105,7 +110,7 @@ impl App {
         // something the commit will never write.
         if take.whole_song() {
             let initial = take.initial();
-            scene_events.push((0.0, initial.scene));
+            scene_events.push((0.0, Some(initial.scene)));
             for (group_id, rack_clip) in &initial.rack_clips {
                 rack_events.push((0.0, *group_id, *rack_clip));
             }
@@ -117,14 +122,16 @@ impl App {
                     .map(|(_, pattern)| *pattern)
                     .or_else(|| self.state.scene_track_pattern_id(initial.scene, track));
                 if let Some(pattern) = pattern {
-                    track_events.push((0.0, track, pattern));
+                    track_events.push((0.0, track, Some(pattern)));
                 }
             }
         }
+        // Which lanes each event took, and when.
+        let mut claims: Vec<(f64, Vec<usize>)> = Vec::new();
         for event in ordered {
             match &event.kind {
-                CaptureLaunchKind::Scene { scene, rack_clips } => {
-                    scene_events.push((event.beat, *scene));
+                CaptureLaunchKind::Scene { scene, rack_clips, except } => {
+                    scene_events.push((event.beat, Some(*scene)));
                     for (group_id, rack_clip) in rack_clips {
                         rack_events.push((event.beat, *group_id, *rack_clip));
                     }
@@ -132,24 +139,41 @@ impl App {
                     // (song_capture.rs `consolidate`), so the provisional
                     // overlay paints the scene over a take lane too — what
                     // the performer hears from the launch beat onward.
-                    for track in 0..self.tracks.len() {
+                    for track in (0..self.tracks.len()).filter(|track| !except.contains(track)) {
                         if let Some(pattern) = self.state.scene_track_pattern_id(*scene, track) {
-                            track_events.push((event.beat, track, pattern));
+                            track_events.push((event.beat, track, Some(pattern)));
                         }
                     }
+                    claims.push((event.beat, (0..self.tracks.len())
+                        .filter(|track| !except.contains(track))
+                        .collect()));
                 }
                 CaptureLaunchKind::Tracks { overrides } => {
                     for (track, pattern) in overrides {
-                        track_events.push((event.beat, *track, *pattern));
+                        track_events.push((event.beat, *track, Some(*pattern)));
                     }
+                    claims.push((event.beat, overrides.iter().map(|(track, _)| *track).collect()));
+                }
+                CaptureLaunchKind::Release { tracks, racks, scene } => {
+                    if *scene {
+                        scene_events.push((event.beat, None));
+                    }
+                    track_events.extend(tracks.iter().map(|track| (event.beat, *track, None)));
+                    rack_events.extend(racks.iter().map(|group_id| (event.beat, *group_id, None)));
+                    claims.push((event.beat, tracks.clone()));
                 }
             }
         }
-        let lanes = self
+        let mut lanes = self
             .take_recording
             .as_ref()
             .map(|session| session.pending_lane_views())
             .unwrap_or_default();
+        for lane in &mut lanes {
+            lane.superseded = claims
+                .iter()
+                .any(|(beat, tracks)| *beat > lane.punch_in_beat && tracks.contains(&lane.track));
+        }
         Some(f(PendingCapture {
             origin_beat: take.timeline_start_beat(),
             lanes,

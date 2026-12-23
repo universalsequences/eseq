@@ -886,6 +886,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             None,
+            Vec::new(),
         )]);
 
         loaded.with_project_scenes(|scenes| {
@@ -1103,6 +1104,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Some((track_refs.patch.0, track_refs.mix.0)),
+            Vec::new(),
         )]);
 
         loaded.with_project_scenes(|scenes| {
