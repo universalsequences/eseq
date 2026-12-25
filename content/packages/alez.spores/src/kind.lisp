@@ -37,6 +37,7 @@
 ;; fails with ":refer expects symbols".
 (import alez.spore.kind :as spore)
 (import alez.spore.orb)
+(import alez.spore.tweak :refer (tweak-panel))
 (import alez.spores.session :as ss)
 (import alez.spores.rig :as rig)
 (import alez.spores.play :as play)
@@ -1534,6 +1535,9 @@
       (label (if base (ss/song-label base) "add songs from the sidebar")
         :font-size card-font :color ink-dim :bg :transparent :width 24 :truncate true)
       (box :flex 1)
+      (pill "look" self.show-look orb-green
+        |e| (set! self.show-look (not self.show-look))
+        :width 4.4 :debug "spores-look")
       (h-stack :gap 0.4 :align :center
         (label "BPM" :font-size card-font :color ink-faint :bg :transparent :width 3.2)
         (hslider :key "spores-bpm-slider" :debug-name "spores-bpm-slider" :width 11 :height 1
@@ -1558,6 +1562,14 @@
           :active-color :black
           :on-click |e| (seq-set-playing (not transport.playing)))))))
 
+;; The orb with its look's tweak panel beside it, over full-width cards.
+(def tuned-orb-stage (self)
+  (box :key "spores-tuned-stage" :width :fill :flex 1 :shrink 1
+    (h-stack :width :fill :height :fill :gap 0.5 :align :stretch
+      (box :flex 1 :height :fill
+        (v-stack :width :fill :height :fill (orb-stage self)))
+      (tweak-panel "spore-look"))))
+
 (def spores-view (self)
   (do
     (set! active-spores self)
@@ -1565,7 +1577,7 @@
       :width :fill :height :fill :padding 0.5 :background-color bg
       (v-stack :gap 0.45 :width :fill :height :fill
         (subtree :key "spores-header" (header self))
-        (orb-stage self)
+        (if self.show-look (tuned-orb-stage self) (orb-stage self))
         (subtree :key "spores-push-bar" (push-bar self))
         (h-stack :gap 0.8 :width :fill :h-align :center :height card-height :shrink 0
           (box :flex 1)
@@ -1921,6 +1933,7 @@
           (pos-rhythm -1) (pos-vocals -1) (pos-synths -1)
           (sec-rhythm -1) (sec-vocals -1) (sec-synths -1)
           (tape-speed 1)
+          (show-look false)
           (query "") (lib :any :default nil) (lib-query :any :default nil)
           (stars-only false) (star-rev 0)
           ;; Retired (the DJ-mixer FX section, 2026-12); kept so saved

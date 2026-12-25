@@ -1121,6 +1121,23 @@ vertex WidgetVaryings widget_vert(
 }
 "#;
 
+    /// Compile a generated widget fragment stage as its pipeline would, and
+    /// return the compiler's first complaint. Ok without a Metal device.
+    pub(crate) fn check_widget_shader(fragment_src: &str) -> Result<(), String> {
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let source = format!("{WIDGET_SHADER_PREAMBLE}{DEFAULT_WIDGET_VERTEX_SHADER}{fragment_src}");
+        match device.newLibraryWithSource_options_error(&NSString::from_str(&source), None) {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                let log = error.localizedDescription().to_string();
+                let first = log.lines().find_map(|line| line.split_once("error: ").map(|(_, what)| what));
+                Err(first.unwrap_or(&log).to_string())
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -14300,6 +14317,8 @@ tab_icon_glyphs.push((widget, glyph));
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use inner::check_widget_shader;
 #[cfg(target_os = "macos")]
 pub use inner::{MetalBackend, TiledCaptureTarget, TiledCaptureTiming, TiledRenderStatus};
 

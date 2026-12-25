@@ -16,6 +16,7 @@
 (module alez.spore.kind)
 
 (import alez.spore.orb)
+(import alez.spore.tweak :refer (tweak-panel))
 (import eseq.kinds :refer (macros))
 (import eseq.macro-state :refer (clear-mapping-arm))
 (import eseq.macros :refer (macro-ensure-owned macro-armed? macro-toggle-inline-arm macro-inline-mapping-list))
@@ -295,6 +296,13 @@
         :active-background-color (rgba 0.35 0.65 0.95 0.22)
         :color :dim :active-color :foreground
         :on-click (lambda (event) (set! self.show-mappings (not self.show-mappings)))))
+      (button "look" :debug-name "spore-toggle-look"
+        :width 4.2 :height 1.05 :font-size 8.2 :corner-radius 4
+        :active (if self.show-look 1 0)
+        :background-color :mixer-control-bg
+        :active-background-color (rgba 0.35 0.65 0.95 0.22)
+        :color :dim :active-color :foreground
+        :on-click (lambda (event) (set! self.show-look (not self.show-look))))
       (controls-toggle self))))
 
 (def orb-view (self height)
@@ -306,7 +314,16 @@
     :pin-x #'self.pin-x :pin-y #'self.pin-y :pin #'self.pin
     :on-pointer (lambda (p) (spore-pointer self p))))
 
+;; The spore, with its look's tweak panel beside it while `look` is on.
 (def spore-panel (self)
+  (if self.show-look
+    (box :width :fill :height :fill :background-color :buffer-bg
+      (h-stack :width :fill :height :fill :align :stretch
+        (box :flex 1 :height :fill (spore-body self))
+        (tweak-panel "spore-look")))
+    (spore-body self)))
+
+(def spore-body (self)
   (let ((ms (quadrant-macros self))
         (armed (first (filter macro-armed? ms))))
     (box :key (str "spore-panel-" self.id)
@@ -354,7 +371,8 @@
           (pin-x 0) (pin-y 0) (pin 0)
           (vel-x 0) (vel-y 0)
           (show-mappings false)
-          (hide-knobs false))
+          (hide-knobs false)
+          (show-look false))
   :view spore-panel
   :icon "spore-tab-icon"
   :icon-fill '(0.18 0.78 0.48)

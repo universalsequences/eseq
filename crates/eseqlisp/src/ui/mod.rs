@@ -29,6 +29,7 @@ pub mod glyph_atlas;
 pub mod hit;
 pub mod host_loop;
 pub mod layout;
+pub mod look_file;
 pub mod metal_backend;
 pub mod offscreen_surface;
 #[cfg(target_os = "macos")]

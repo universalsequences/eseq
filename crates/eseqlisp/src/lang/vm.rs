@@ -6537,6 +6537,11 @@ impl VM {
         &self.deprecation_warnings
     }
 
+    /// Whether a transactional evaluation (a hot reload) is running.
+    pub(crate) fn is_reloading(&self) -> bool {
+        self.preserve_state_on_redefinition
+    }
+
     pub fn set_preserve_state_on_redefinition(&mut self, preserve: bool) {
         self.preserve_state_on_redefinition = preserve;
     }

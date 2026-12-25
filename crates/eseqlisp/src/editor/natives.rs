@@ -2631,6 +2631,7 @@ pub(super) fn register_editor_natives(runtime: &mut Runtime) {
     );
 
     register_theme_editor_natives(runtime);
+    register_look_natives(runtime);
 }
 
 /// An optional path argument: absent or nil is None, a string is the path.
@@ -3160,6 +3161,59 @@ fn swatch_order(color: crate::backend::Color) -> (u8, u8, i32) {
 
 fn read_theme_file(path: &str, native: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|error| format!("{native}: {path}: {error}"))
+}
+
+/// `(group knob value)` edits, a value being a number or a colour's channels.
+fn knob_edits(value: Option<&Value>, native: &str) -> Result<Vec<crate::ui::look_file::KnobEdit>, String> {
+    use crate::ui::look_file::{KnobEdit, KnobValue};
+    let malformed = || format!("{native} expects a list of (group knob value) edits");
+    let Some(Value::List(edits)) = value else { return Err(malformed()) };
+    edits
+        .iter()
+        .map(|edit| {
+            let Value::List(parts) = &*edit.borrow() else { return Err(malformed()) };
+            let [group, knob, value] = parts.as_slice() else { return Err(malformed()) };
+            let (Value::String(group), Value::String(knob)) = (&*group.borrow(), &*knob.borrow()) else {
+                return Err(malformed());
+            };
+            let value = match &*value.borrow() {
+                Value::Number(number) if number.is_finite() => KnobValue::Number(*number),
+                Value::List(channels) => {
+                    let channels: Vec<f64> = channels
+                        .iter()
+                        .filter_map(|channel| match &*channel.borrow() {
+                            Value::Number(number) if number.is_finite() => Some(*number),
+                            _ => None,
+                        })
+                        .collect();
+                    KnobValue::Color(channels.try_into().map_err(|_| malformed())?)
+                }
+                _ => return Err(malformed()),
+            };
+            Ok(KnobEdit { group: group.clone(), knob: knob.clone(), value })
+        })
+        .collect()
+}
+
+fn register_look_natives(runtime: &mut Runtime) {
+    runtime.register_native_with_docs(
+        "look-file-save",
+        "(look-file-save path look edits)",
+        "Write (group knob value) edits into the :knobs of the (deflook LOOK ...) form in the file at path, replacing only each knob's default (comments and layout are kept). A value is a number or a colour's (r g b a). Returns true, or a string saying why nothing was written.",
+        |args, _ctx| {
+            let path = string_arg(&args, 0, "look-file-save")?;
+            let look = string_arg(&args, 1, "look-file-save")?;
+            let edits = knob_edits(args.get(2), "look-file-save")?;
+            let saved = std::fs::read_to_string(path)
+                .map_err(|error| error.to_string())
+                .and_then(|text| crate::ui::look_file::apply_knob_edits(&text, look, &edits))
+                .and_then(|text| std::fs::write(path, text).map_err(|error| error.to_string()));
+            Ok(match saved {
+                Ok(()) => Value::Bool(true),
+                Err(error) => Value::String(format!("{path}: {error}")),
+            })
+        },
+    );
 }
 
 fn register_theme_editor_natives(runtime: &mut Runtime) {

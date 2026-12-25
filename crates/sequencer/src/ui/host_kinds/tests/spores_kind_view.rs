@@ -1828,3 +1828,30 @@ fn removing_non_playing_song_or_slot_preserves_currently_playing_stems() {
         "removing the base song must not interrupt Rhythm which was playing Song B"
     );
 }
+
+#[test]
+fn the_look_button_opens_the_tweak_panel_beside_the_orb() {
+    let mut h = distro();
+    let (id, buffer) = create_spores(&mut h);
+    h.eval(&format!("(set-layout (list :buf \"{buffer}\" :hide-status true))"));
+    h.editor.set_layout_viewport(180, 56);
+    let bid = h.editor.buffers.iter().find(|b| b.name == buffer).expect("spores buffer").id;
+    h.editor.set_active_buffer(bid);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let button = find_debug(&layout, "spores-look").expect("the look button");
+    assert_laid_out(button, "look button");
+    assert!(button.props.contains_key("on-click"), "the look button toggles");
+    assert!(find_debug(&layout, "look-panel").is_none(), "closed at first");
+
+    h.eval(&format!("(let ((s (instance-ref {id}))) (set! s.show-look true))"));
+    render(&mut h);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let panel = find_debug(&layout, "look-panel").expect("the tweak panel");
+    let orb = find_debug(&layout, "spores-orb").expect("the orb stays");
+    assert_laid_out(panel, "tweak panel");
+    assert_laid_out(orb, "orb");
+    assert!(orb.rect.col + orb.rect.width <= panel.rect.col + 0.01, "the panel sits beside the orb");
+    assert_laid_out(find_debug(&layout, "spores-card-Rhythm").expect("cards stay"), "card");
+}

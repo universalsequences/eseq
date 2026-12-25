@@ -480,3 +480,144 @@ fn docked_modules_arriving_after_a_restore_take_their_saved_places() {
         "the dock keeps its order"
     );
 }
+
+// ── The look (alez.spore.kit) ──────────────────────────────────────────────
+
+const LOOK: &str = "spore-look";
+
+fn package_source(file: &str) -> (std::path::PathBuf, String) {
+    let path = sequencer::app_paths::app_paths()
+        .factory_packages_dir()
+        .join("alez.spore/src")
+        .join(file);
+    let text = std::fs::read_to_string(&path).expect("package source");
+    (path, text)
+}
+
+fn look_shader() -> String {
+    eseqlisp::widget_render::sdf_widget::sdf_widget_shader_source(LOOK).expect("the look's shader")
+}
+
+/// Hot-reload `file` of the package as if it had been saved with `from`
+/// replaced by `to`.
+fn reload_edited(h: &mut Harness, file: &str, from: &str, to: &str) -> eseqlisp::ReloadReport {
+    let (path, text) = package_source(file);
+    assert!(text.contains(from), "{file} has {from}");
+    let overlay = eseqlisp::SourceOverlay {
+        path: path.clone(),
+        text: text.replacen(from, to, 1),
+        dirty: true,
+        revision: 1,
+    };
+    let started = std::time::Instant::now();
+    let report = h.editor.runtime_mut().reload_paths_transactional(vec![path], vec![overlay]);
+    eprintln!("reload of {file}: {:?}", started.elapsed());
+    report
+}
+
+#[test]
+fn editing_a_layer_or_the_look_rebuilds_the_running_spore() {
+    let mut h = distro();
+    create_spore(&mut h);
+    let before = look_shader();
+
+    // A layer lives in another module than the look that paints with it.
+    let report = reload_edited(&mut h, "layers.lisp", "(* 5.1 noise)", "(* 6.125 noise)");
+    assert!(report.success, "{:?}", report.diagnostics);
+    assert!(!before.contains("6.125") && look_shader().contains("6.125"), "the layer edit reached the look");
+
+    let report = reload_edited(&mut h, "orb.lisp", "   (spore/pin   :rate pin-rate)", "   spore/film");
+    assert!(report.success, "{:?}", report.diagnostics);
+    let layers = h.eval("(get (alez.spore.kit/look-named \"spore-look\") :layers)");
+    assert_eq!(eseqlisp::vm::format_lisp_value(&layers), r#"("spore/halo" "spore/skin" "spore/glass" "spore/film")"#);
+}
+
+#[test]
+fn a_broken_look_is_refused_and_the_running_one_stays() {
+    let mut h = distro();
+    create_spore(&mut h);
+    let running = look_shader();
+    for (from, to, complaint) in [
+        // An option the layer does not take.
+        (":fog fog", ":frog fog", "spore/glass has no option :frog"),
+        // A name nothing binds, and a shape mismatch: only the GPU compiler
+        // sees these.
+        (":spin rim-spin", ":spin rim-spim", "rim_spim"),
+        ("(reach     (length stick))", "(reach     (mix stick (vec3 1 2 3) 0.5))", "shader error"),
+    ] {
+        let report = reload_edited(&mut h, "orb.lisp", from, to);
+        let said = report.diagnostics.join("\n");
+        if complaint != "spore/glass has no option :frog" && !cfg!(target_os = "macos") {
+            continue;
+        }
+        assert!(!report.success, "{to} is refused");
+        assert!(said.contains(complaint), "{to}: {said}");
+        assert_eq!(look_shader(), running, "{to}: the running look stays");
+    }
+    let report = reload_edited(&mut h, "orb.lisp", ":fog fog", ":fog 3.0625");
+    assert!(report.success, "a good edit still lands: {:?}", report.diagnostics);
+    assert!(look_shader().contains("3.0625"));
+}
+
+#[test]
+fn turning_a_knob_feeds_the_shader_and_saving_writes_the_source() {
+    let mut h = distro();
+    let (inst_id, buffer) = create_spore(&mut h);
+    h.eval(&format!("(set-layout (list :buf \"{buffer}\" :hide-status true))"));
+    h.editor.set_layout_viewport(140, 60);
+    let id = h.editor.buffers.iter().find(|b| b.name == buffer).expect("spore buffer").id;
+    h.editor.set_active_buffer(id);
+    h.eval(&format!("(let ((s (instance-ref {inst_id}))) (set! s.show-look true))"));
+    render(&mut h);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    for name in ["spore-orb", "look-panel", "look-solo-0", "look-knob-goo", "look-knob-accent"] {
+        assert_laid_out(find_debug(&layout, name).unwrap_or_else(|| panic!("no {name}")), name);
+    }
+
+    let dials = |h: &mut Harness| match h.eval("(alez.spore.kit/live \"spore-look\")") {
+        Value::List(items) => items
+            .iter()
+            .map(|item| match &*item.borrow() {
+                Value::Number(n) => *n,
+                other => panic!("a dial is a number, not {other:?}"),
+            })
+            .collect::<Vec<f64>>(),
+        other => panic!("dials: {other:?}"),
+    };
+    let before = dials(&mut h);
+    let turn = "(let ((named (lambda (n) (first (filter (lambda (s) (= s.name n)) \
+                (get (alez.spore.kit/look-named \"spore-look\") :knobs)))))) \
+                (do (alez.spore.kit/set-knob! \"spore-look\" (named \"goo\") 0.4375) \
+                    (alez.spore.kit/set-knob! \"spore-look\" (named \"accent\") (list 1 0.5 0 1))))";
+    h.eval(turn);
+    render(&mut h);
+    let after = dials(&mut h);
+    let moved = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+    assert_eq!((before.len(), moved), (after.len(), 4), "goo and accent's r, g, b");
+    let layout = h.editor.widget_layout().expect("layout");
+    let orb = find_debug(&layout, "spore-orb").expect("the orb");
+    assert!(format!("{:?}", orb.props.get("look-dials")).contains("0.4375"), "the widget gets the dials");
+
+    // Saving writes only those two defaults; the tweaks then become the look.
+    let (_, source) = package_source("orb.lisp");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let copy = dir.path().join("orb.lisp");
+    std::fs::write(&copy, &source).expect("copy");
+    let saved = h.eval(&format!(
+        "(look-file-save \"{}\" \"spore-look\" (alez.spore.kit/edits \"spore-look\"))",
+        copy.display()
+    ));
+    assert_eq!(saved, Value::Bool(true));
+    let written = std::fs::read_to_string(&copy).expect("written");
+    let changed: Vec<_> = source.lines().zip(written.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
+    assert_eq!(source.lines().count(), written.lines().count());
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert!(changed[0].contains("(goo        0.4375"), "{changed:?}");
+    assert!(changed[1].contains("(accent     (rgba 1.000 0.500 0.000 1.000)"), "{changed:?}");
+
+    h.eval("(alez.spore.kit/adopt-tweaks! \"spore-look\")");
+    render(&mut h);
+    assert_eq!(dials(&mut h), after, "saving changes nothing on screen");
+    assert_eq!(h.eval("(len (alez.spore.kit/edits \"spore-look\"))"), Value::Number(0.0));
+}

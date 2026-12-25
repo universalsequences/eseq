@@ -28,7 +28,7 @@ pub struct ThemeDict {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Token {
+pub(super) enum Token {
     Open,
     Close,
     Quote,
@@ -37,7 +37,7 @@ enum Token {
 }
 
 /// Byte-span tokens of `text`, skipping whitespace and `;` comments.
-fn tokenize(text: &str) -> Vec<(Token, usize, usize)> {
+pub(super) fn tokenize(text: &str) -> Vec<(Token, usize, usize)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -87,7 +87,7 @@ fn tokenize(text: &str) -> Vec<(Token, usize, usize)> {
 }
 
 /// The token index just past the form starting at `tokens[at]`.
-fn form_end(tokens: &[(Token, usize, usize)], at: usize) -> Option<usize> {
+pub(super) fn form_end(tokens: &[(Token, usize, usize)], at: usize) -> Option<usize> {
     match tokens.get(at)?.0 {
         Token::Atom => Some(at + 1),
         Token::Quote => form_end(tokens, at + 1),

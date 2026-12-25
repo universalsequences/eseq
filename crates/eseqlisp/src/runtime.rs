@@ -593,6 +593,18 @@ fn compile_sdf_value(value: &Value, vm: &mut VM) -> Result<SdfCompileResult, Str
     })
 }
 
+/// Whether the GPU compiler takes a widget's shader. Only Metal is asked;
+/// elsewhere a bad shader is reported when the widget is first drawn.
+fn check_widget_shader(source: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return crate::ui::metal_backend::check_widget_shader(source);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = source;
+        Ok(())
+    }
+}
+
 /// Compile a `defwidget` shader against its `:state` names (kind-bindings
 /// spec §7.3): scalar states and the instance fields the shader reads become
 /// uniforms ([`VM::plan_sdf_widget_state`]). Over the uniform budget is an
@@ -2410,6 +2422,17 @@ impl Runtime {
                         return Value::Nil;
                     }
                 };
+                // A hot reload keeps the running widget when the GPU refuses
+                // the new shader: fail here, and the reload rolls back.
+                if mesh.is_none()
+                    && vm.is_reloading()
+                    && crate::widget_render::sdf_widget::sdf_widget_shader_source(&name)
+                        .is_some_and(|running| running != compiled.output.shader_source)
+                    && let Err(error) = check_widget_shader(&compiled.output.shader_source)
+                {
+                    vm.fail_native_call(crate::vm::VMError::Instance(format!("{name}: shader error: {error}")));
+                    return Value::Nil;
+                }
                 let paint_margin = match mesh {
                     Some(_) => 0.0,
                     None => paint_margin.max(estimate_shadow_paint_margin(&compiled.expanded_expr, width, height)),
