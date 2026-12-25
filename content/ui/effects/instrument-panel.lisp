@@ -155,6 +155,7 @@
         (let ((knob-box
                 (box :debug-name (str "rack-macro-control-" id)
                   :plock-any #'rm.has-locks
+                  :automated #'rm.automated
                   :on-right-click (lambda (event) (pc/open-target-plock-menu event target rm.has-locks))
                   (knob-number :debug-name (str "rack-macro-knob-" id)
                     :value #'rm.value :min 0 :max 1 :decimals 2

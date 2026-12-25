@@ -675,13 +675,13 @@ pub(crate) fn run_event_loop(
                 }
             }
         }
-        // Recorded scene pushes replay after this frame's rows mirrored, so
+        // Recorded scene pushes and automation replay after this frame's rows mirrored, so
         // a push starting on a scene change morphs from the new scene. The
         // replay drives held notes at the rendered position; the scheduler,
         // which stamps note-ons up to its lookahead ahead of that, gets the
         // pushes about to play as a schedule (half a lookahead more covers
         // the frames between two passes of this loop).
-        app.drive_arrangement_scene_push_at_sample(shared.state.audio_rendered_sample());
+        app.drive_arrangement_params_at_sample(shared.state.audio_rendered_sample());
         // Generator tick failures (eseq-85a.5): the scheduler reports the
         // first failure per generator and parks it; surface it here instead
         // of letting a broken :tick play as silence.
@@ -1851,8 +1851,10 @@ pub(crate) fn run_event_loop(
                 let mut print = shared.step_print.lock().unwrap();
                 print.release_device_param_gesture(&shared.state);
             }
+            app.release_automation(true, false);
             app::edit::finish_active_gesture(&mut app);
         } else if !pointer_is_down {
+            app.release_automation(false, false);
             app::edit::finish_active_gesture_if_idle(&mut app);
         }
         // A drag still held: sequenced triggers hear it from the snapshot.

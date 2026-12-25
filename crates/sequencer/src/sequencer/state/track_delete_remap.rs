@@ -169,6 +169,7 @@ pub(super) fn remap_arrangement_after_track_delete(
     if deleted_track < arrangement.audio_lanes.len() {
         arrangement.audio_lanes.remove(deleted_track);
     }
+    remap_automation_after_track_delete(arrangement, deleted_track);
 }
 
 /// Arrangement sibling of `remap_song_overrides_after_track_move`: the lane
@@ -186,6 +187,7 @@ pub(super) fn remap_arrangement_after_track_move(
     if from == to {
         return;
     }
+    remap_automation_after_track_move(arrangement, from, to);
     let lane = arrangement.track_lanes.remove(from);
     arrangement.track_lanes.insert(to, lane);
     // Audio lanes are sparse: grow them only as far as the move reaches.

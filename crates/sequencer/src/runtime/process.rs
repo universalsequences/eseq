@@ -555,7 +555,7 @@ impl ProcessPortDef {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParamTarget {
     StepParam {
@@ -600,6 +600,10 @@ pub enum ParamTarget {
     BusSend {
         bus: u64,
     },
+    /// The track's own fader and pan, which only arrangement automation
+    /// drives.
+    TrackVolume,
+    TrackPan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

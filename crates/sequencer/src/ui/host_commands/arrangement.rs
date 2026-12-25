@@ -189,7 +189,7 @@ fn set_song(
             if value.flag()? {
                 return value.fail("false (a launch latches; false is Back to Song)");
             }
-            song_manual_latch(&app.state)
+            (song_manual_latch(&app.state) || app.any_automation_overridden())
                 .then(|| app.back_to_song())
                 .transpose()?
         }
@@ -198,7 +198,8 @@ fn set_song(
             if value.flag()? {
                 return value.fail("false (a launch latches; false hands the lane back)");
             }
-            song_lane_latched(app.state.arrangement_override_mask(), track)
+            (song_lane_latched(app.state.arrangement_override_mask(), track)
+                || app.automation_overridden(track))
                 .then(|| app.back_to_song_track(track))
                 .transpose()?
         }

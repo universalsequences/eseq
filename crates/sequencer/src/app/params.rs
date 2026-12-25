@@ -199,31 +199,37 @@ impl App {
         let Some(node) = self.graph.track_node_ids.get(track) else {
             return;
         };
-        let tp = &self.state.pattern.track_params[track];
+        let key = crate::macro_engine::MacroParamKey::TrackVolume { track };
+        let base = self.state.pattern.track_params[track].get_volume();
+        let volume = self.macro_engine.effective_value(&key, base);
         unsafe {
             crate::audiograph::params_push_wrapper(
                 self.graph.lg.0,
                 crate::audiograph::ParamMsg {
                     idx: crate::effects::stereo_panner::STEREO_PANNER_PARAM_VOLUME,
                     logical_id: node.delay_id as u64,
-                    fvalue: crate::mixer_volume::fader_to_gain(tp.get_volume()),
+                    fvalue: crate::mixer_volume::fader_to_gain(volume),
                 },
             );
         }
     }
 
     pub(super) fn push_track_pan(&self, track: usize) {
+        let tp = &self.state.pattern.track_params[track];
+        let key = crate::macro_engine::MacroParamKey::TrackPan { track };
+        let automated = self.macro_engine.overrides().get(&key).copied();
+        // Each trig sends the pan again, from here.
+        tp.set_automated_pan(automated);
         let Some(node) = self.graph.track_node_ids.get(track) else {
             return;
         };
-        let tp = &self.state.pattern.track_params[track];
         unsafe {
             crate::audiograph::params_push_wrapper(
                 self.graph.lg.0,
                 crate::audiograph::ParamMsg {
                     idx: crate::effects::stereo_panner::STEREO_PANNER_PARAM_PAN,
                     logical_id: node.pan_id as u64,
-                    fvalue: tp.get_pan(),
+                    fvalue: tp.heard_pan(),
                 },
             );
         }

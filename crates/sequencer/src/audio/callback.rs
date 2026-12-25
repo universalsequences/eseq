@@ -209,7 +209,6 @@ pub(super) fn render_audio_block(
         }
     }
     sync_rack_voice_pools(data, num_tracks);
-    apply_take_rack_macro_updates(data);
     sync_free_patch_transport_routes(data, num_tracks);
 
     super::live_params::apply_live_instrument_params(data);

@@ -652,9 +652,9 @@
 (def back-to-arrangement! ()
   (when song.overriding
     (when song.play-launches
-      (each (filter |t| (not (= t.overriding 0)) (eseq.kinds/tracks)) |t|
+      (each (filter |t| (not (or (= t.overriding 0) (= t.overriding -2))) (eseq.kinds/tracks)) |t|
         (set! t.held true)))
-    (when song.manual-latch (set! song.manual-latch false))))
+    (set! song.manual-latch false)))
 
 (defwidget rec-icon
   :width 2.5 :height 1.9

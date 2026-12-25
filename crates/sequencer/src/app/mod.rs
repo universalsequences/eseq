@@ -79,6 +79,9 @@ mod bus_outputs;
 pub mod pending_capture;
 pub mod retrospective;
 pub mod song_capture;
+mod automation;
+pub mod automation_lane;
+pub mod automation_record;
 pub mod scene_push_lane;
 pub mod song_edit;
 pub mod song_region;
@@ -1257,12 +1260,17 @@ pub struct App {
     /// `apply_pattern_launch` appends one lightweight event per audible
     /// launch.
     pub(crate) song_capture_take: Option<song_capture::SongCaptureTake>,
+    /// The automation lanes shown under arrangement tracks.
+    pub(crate) automation_lanes: automation_lane::AutomationLanes,
     /// The scene push gesture state shared by the live transport gesture
     /// and arrangement replay (epic eseq-vum0, `scene_push_lane`).
+    /// Automated parameters set by hand while their automation played, with
+    /// the value they hold until Back to Arrangement.
+    pub(crate) automation_overrides:
+        std::collections::HashMap<(usize, crate::process::ParamTarget), f32>,
     pub(crate) scene_push_owner: scene_push_lane::ScenePushOwner,
-    /// What `schedule_arrangement_scene_pushes` last handed the scheduler:
-    /// (committed song revision, push region ids).
-    pub(crate) scheduled_scene_pushes: scene_push_lane::ScheduledScenePushesKey,
+    /// What `schedule_arrangement_params` last handed the scheduler.
+    pub(crate) scheduled_arrangement_params: scene_push_lane::ScheduledParamsKey,
     /// True when the most recent arrangement capture failed to commit
     /// (overflow, normalization, validation). Cleared when the next capture
     /// starts. Read as `song.capture-failed` (the host kinds).
@@ -3389,8 +3397,10 @@ impl App {
             song_row_mirror_epoch: 0,
             bus_pattern_restore_epoch: 0,
             song_capture_take: None,
+            automation_overrides: Default::default(),
+            automation_lanes: Default::default(),
             scene_push_owner: Default::default(),
-            scheduled_scene_pushes: Default::default(),
+            scheduled_arrangement_params: Default::default(),
             song_capture_failed: false,
             song_capture_error: None,
             song_edit_error: None,

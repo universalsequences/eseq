@@ -337,6 +337,79 @@ impl StepPrintState {
     }
 }
 
+/// Take over a parameter move that would edit the pattern's own value:
+/// recorded as automation during an arrangement take, held over automation
+/// that is playing, or printed as p-locks. `false`: the caller edits the
+/// value.
+pub(crate) fn divert_param_edit(
+    app: &mut app::App,
+    shared: &SharedHandles,
+    track: usize,
+    targets: &[(PrintTarget, f32)],
+) -> bool {
+    automate_param_edit(app, shared, track, targets)
+        || try_latch_param_print(shared, track, targets)
+}
+
+/// The automation half of [`divert_param_edit`].
+pub(crate) fn automate_param_edit(
+    app: &mut app::App,
+    shared: &SharedHandles,
+    track: usize,
+    targets: &[(PrintTarget, f32)],
+) -> bool {
+    let targets: Option<Vec<_>> = (targets.iter())
+        .map(|&(target, value)| {
+            let target = match target {
+                PrintTarget::Instrument { param_idx } => {
+                    app.instrument_automation_target(track, param_idx)?
+                }
+                PrintTarget::Effect { slot_idx, param_idx } => {
+                    app.effect_automation_target(track, slot_idx, param_idx)?
+                }
+                PrintTarget::RackMacro { macro_idx } => app::App::rack_macro_automation_target(
+                    sequencer::sequencer::RackMacroId::from_index(macro_idx)?,
+                ),
+                _ => return None,
+            };
+            Some((target, value))
+        })
+        .collect();
+    targets.is_some_and(|targets| automate_edit(app, shared, track, &targets))
+}
+
+/// Record a move of `targets` as automation, or set them by hand over the
+/// automation driving them. `false`: neither, and the caller edits the
+/// pattern's values.
+pub(crate) fn automate_edit(
+    app: &mut app::App,
+    shared: &SharedHandles,
+    track: usize,
+    targets: &[(sequencer::process::ParamTarget, f32)],
+) -> bool {
+    // The track's automation lane shows what was last touched.
+    if let Some((target, _)) = targets.first() {
+        app.show_automation(track, target);
+    }
+    if targets.is_empty() || !shared.state.is_playing() {
+        return false;
+    }
+    let recording = shared.recording.load(Ordering::Relaxed);
+    let now = Instant::now();
+    // Each is tried: a band of an EQ moves several at once.
+    let moved = (targets.iter()).filter(|(target, value)| {
+        if recording {
+            app.record_automation(track, target, *value, now)
+        } else {
+            app.override_automation(track, target, *value)
+        }
+    });
+    let moved = moved.count();
+    // Outside its automation the pattern's value is edited, whole: a curve
+    // half on automation keeps the rest of its move there.
+    moved == targets.len()
+}
+
 /// Divert already-resolved, already-clamped base-value edits into the live
 /// print latch when the shared record/play/no-selection gate is active.
 /// Callers must preserve any target-specific higher-precedence diversion

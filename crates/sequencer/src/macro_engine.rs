@@ -273,6 +273,12 @@ pub enum MacroParamKey {
         track: usize,
         bus: BusId,
     },
+    TrackVolume {
+        track: usize,
+    },
+    TrackPan {
+        track: usize,
+    },
     BusNode {
         bus: BusId,
         param_id: ParamNodeId,
@@ -302,6 +308,23 @@ impl ScenePushParam {
 }
 
 impl MacroParamKey {
+    /// The track the parameter is on; `None` for a bus effect's.
+    pub fn track(&self) -> Option<usize> {
+        match self {
+            Self::Node { track, .. }
+            | Self::Instrument { track, .. }
+            | Self::Effect { track, .. }
+            | Self::MidiFx { track, .. }
+            | Self::RackSlot { track, .. }
+            | Self::RackSlotInstrument { track, .. }
+            | Self::RackMacro { track, .. }
+            | Self::BusSend { track, .. }
+            | Self::TrackVolume { track }
+            | Self::TrackPan { track } => Some(*track),
+            Self::BusNode { .. } | Self::BusEffect { .. } => None,
+        }
+    }
+
     pub fn for_instrument(track: usize, param_idx: usize, param_id: Option<ParamNodeId>) -> Self {
         param_id.map_or(
             Self::Instrument {
@@ -416,6 +439,8 @@ impl MacroParamKey {
                 Some(Self::for_rack_macro(track, *macro_id))
             }
             ParamTarget::BusSend { bus } => Some(Self::for_bus_send(track, BusId(*bus))),
+            ParamTarget::TrackVolume => Some(Self::TrackVolume { track }),
+            ParamTarget::TrackPan => Some(Self::TrackPan { track }),
             ParamTarget::StepParam { .. } | ParamTarget::ProcessInlet { .. } => None,
         }
     }
@@ -474,6 +499,15 @@ pub struct MacroEngine {
     overrides: HashMap<MacroParamKey, f32>,
     next_write_order: u64,
     scene_push: Option<ScenePushOverride>,
+    /// The arrangement automation playing now. The lowest layer: a macro or
+    /// a scene push on the same param wins.
+    automation: HashMap<MacroParamKey, AutomatedParam>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutomatedParam {
+    pub target: ScopedParamTarget,
+    pub value: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -496,6 +530,7 @@ impl Default for MacroEngine {
             overrides: HashMap::new(),
             next_write_order: 1,
             scene_push: None,
+            automation: HashMap::new(),
         }
     }
 }
@@ -1476,6 +1511,50 @@ impl MacroEngine {
         touched
     }
 
+    /// Play exactly `params` as the automation layer, returning the targets
+    /// whose automated value began, moved or ended.
+    pub fn set_automation(
+        &mut self,
+        params: HashMap<MacroParamKey, AutomatedParam>,
+    ) -> Vec<ScopedParamTarget> {
+        if params == self.automation {
+            return Vec::new();
+        }
+        let ended = (self.automation.iter()).filter(|(key, _)| !params.contains_key(key));
+        let moved = (params.iter()).filter(|(key, param)| self.automation.get(key) != Some(param));
+        let touched = ended.chain(moved).map(|(_, param)| param.target.clone()).collect();
+        self.automation = params;
+        self.rebuild_ownership();
+        touched
+    }
+
+    /// Whether automation is what `key` plays now.
+    pub fn automates(&self, key: &MacroParamKey) -> bool {
+        self.automation.contains_key(key) && !self.macro_holds(key) && !self.scene_push_holds(key)
+    }
+
+    pub fn automation_playing(&self) -> bool {
+        !self.automation.is_empty()
+    }
+
+    /// Whether an engaged macro holds `key`, so automation of it is not
+    /// heard.
+    pub fn macro_holds(&self, key: &MacroParamKey) -> bool {
+        self.macros.iter().any(|definition| {
+            definition.last_write_order.is_some()
+                && (definition.mappings.iter())
+                    .any(|mapping| !mapping.suspended && mapping.resolved_key.as_ref() == Some(key))
+        })
+    }
+
+    /// Whether the current scene push moves `key`.
+    pub fn scene_push_holds(&self, key: &MacroParamKey) -> bool {
+        self.scene_push.as_ref().is_some_and(|push| {
+            (push.mappings.iter())
+                .any(|mapping| !mapping.suspended && mapping.resolved_key.as_ref() == Some(key))
+        })
+    }
+
     /// Whether a scene push may take `mapping`: no persistent macro owns
     /// its param.
     fn accepts_scene_push(&self, mapping: &MacroMapping) -> bool {
@@ -1678,6 +1757,9 @@ impl MacroEngine {
                     .map(|entry| (key.clone(), entry.value))
             })
             .collect();
+        for (key, param) in &self.automation {
+            self.overrides.entry(key.clone()).or_insert(param.value);
+        }
     }
 }
 

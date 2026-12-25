@@ -94,6 +94,8 @@ mod audio_regions;
 mod audio_clips;
 pub use audio_clips::*;
 pub use audio_regions::*;
+mod automation;
+pub use automation::*;
 mod scene_push_lane;
 pub use scene_push_lane::*;
 pub use arrangement::*;

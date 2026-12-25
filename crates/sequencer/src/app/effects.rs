@@ -9086,6 +9086,381 @@ mod tests {
         graph.process_block();
     }
 
+    /// docs/arrangement-automation-spec.md §2: automation plays only inside
+    /// its span and only while the arrangement has the track, never writes
+    /// the pattern's own value, and a held push outranks it.
+    #[test]
+    fn automation_plays_inside_its_span_and_leaves_the_pattern_alone() {
+        use crate::quantized_launch::PatternLaunchTarget;
+        use crate::sequencer::ScenePushPoint;
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("automation-replay", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        let desc = app.graph.effect_descriptors[track][0].params[CUTOFF].clone();
+        let at = |fraction: f32| desc.min + (desc.max - desc.min) * fraction;
+        // Along the ramp, in even steps on the knob's own scale.
+        let ramp = |t: f32| at(0.4) * (at(0.8) / at(0.4)).powf(t);
+        let near = |a: f32, b: f32| (a - b).abs() < (desc.max - desc.min) * 1.0e-4;
+        let set = |app: &mut App, value: f32| {
+            crate::app::command::apply_command(app, crate::app::command::AppCommand::SetEffectParam {
+                track, slot_idx: 0, param_idx: CUTOFF, value,
+            });
+        };
+        set(&mut app, at(0.2));
+        let second = app
+            .apply_recorded_scene_structure_mutation("Create scene", |app| {
+                Ok(crate::app::test_rig::new_scene(app))
+            })
+            .unwrap();
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: second }).unwrap();
+        set(&mut app, at(0.9));
+        app.apply_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+        app.state.clear_song_manual_latch();
+
+        // Named with a slot it is not in: found on the track by its name.
+        let target = crate::process::ParamTarget::EffectParam {
+            slot: 3,
+            effect: "filter".into(),
+            param: desc.name.clone(),
+            param_id: None,
+        };
+        let points = vec![
+            ScenePushPoint { beat: 0.0, value: at(0.4) },
+            ScenePushPoint { beat: 4.0, value: at(0.8) },
+        ];
+        app.automation_write(track, &target, (4.0, 8.0), points).unwrap();
+
+        let value = |app: &App| app.effective_slot_param_value(track, 0, CUTOFF).unwrap();
+        let stored = |app: &App| app.state.pattern.effect_chains[track][0].defaults.get(CUTOFF);
+        app.drive_arrangement_automation(Some(3.9));
+        assert!(near(value(&app), at(0.2)), "before the span the pattern plays");
+        app.drive_arrangement_automation(Some(6.0));
+        assert!(near(value(&app), ramp(0.5)), "half way along the ramp");
+        assert!(near(stored(&app), at(0.2)), "the pattern's own value is untouched");
+
+        // Editing the pattern under automation is not heard until it ends.
+        set(&mut app, at(0.3));
+        assert!(near(value(&app), ramp(0.5)));
+        app.drive_arrangement_automation(Some(8.0));
+        assert!(near(value(&app), at(0.3)), "then the edited pattern takes over");
+
+        // A held push outranks it, and it comes back after.
+        app.drive_arrangement_automation(Some(6.0));
+        app.begin_scene_push(second, 1.0);
+        app.drive_arrangement_automation(Some(6.5));
+        assert!(near(value(&app), at(0.9)), "the push wins");
+        app.end_scene_push();
+        assert!(near(value(&app), ramp(0.625)), "automation again");
+
+        // A pattern launched by hand takes the track off the arrangement.
+        app.state.latch_song_manual_override([track]);
+        app.drive_arrangement_automation(Some(6.0));
+        assert!(near(value(&app), at(0.3)), "launched: the pattern's own value");
+        app.state.clear_song_manual_latch();
+        app.drive_arrangement_automation(Some(6.0));
+        assert!(near(value(&app), ramp(0.5)));
+        app.drive_arrangement_automation(None);
+        assert!(near(value(&app), at(0.3)), "stopped");
+
+        for _ in 0..2 {
+            assert!(matches!(
+                crate::app::edit::undo(&mut app),
+                crate::app::history::HistoryReplay::Applied(_)
+            ));
+        }
+        app.drive_arrangement_automation(Some(6.0));
+        assert!(near(value(&app), at(0.2)), "undo takes the automation away");
+        graph.process_block();
+    }
+
+    /// A knob moved during a take is automation from there to the end of the
+    /// clip it is let go under, in what is heard and in what Stop writes; the
+    /// pattern keeps its value and one undo takes it all back.
+    #[test]
+    fn a_recorded_knob_holds_to_the_clips_end_and_spares_the_pattern() {
+        use crate::sequencer::{ArrClip, ClipId};
+        use std::time::Instant;
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("automation-record", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        let pattern = app.state.effective_track_pattern_id(track).unwrap().0;
+        app.edit_arrangement("Clips", |arrangement, _| {
+            arrangement.track_lanes[track] = [(0.0, 8.0), (8.0, 16.0)]
+                .map(|(start, end)| ArrClip::new(ClipId(start as u64 + 100), start, end, Some(pattern)))
+                .to_vec();
+            arrangement.next_clip_id = 200;
+            Ok(())
+        })
+        .unwrap();
+        let target = app.effect_automation_target(track, 0, CUTOFF).unwrap();
+        let before = app.state.pattern.effect_chains[track][0].defaults.get(CUTOFF);
+        let heard = |app: &mut App, beat: f64| {
+            app.drive_arrangement_automation(Some(beat));
+            app.effective_slot_param_value(track, 0, CUTOFF).unwrap()
+        };
+        let now = Instant::now();
+        assert!(!app.record_automation(track, &target, 500.0, now), "no take is recording");
+
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::ArrangementCapture;
+        for (beat, value) in [(2.0, 200.0), (2.05, 400.0), (4.0, 3_000.0)] {
+            assert!(app.record_automation_at(track, &target, value, beat, now));
+        }
+        assert_eq!(heard(&mut app, 4.0), 3_000.0);
+        app.release_automation_at(true, 4.0);
+        assert_eq!(heard(&mut app, 7.9), 3_000.0, "let go, it holds");
+        let schedule = app.automation_heard(Vec::new(), app.held_automation());
+        assert_eq!((schedule[0].2[0].start_beat, schedule[0].2[0].end_beat), (2.0, 8.0));
+        assert_eq!(heard(&mut app, 8.0), before, "to the clip's end");
+
+        // Grabbed again in the next clip, still held at Stop.
+        assert!(app.record_automation_at(track, &target, 80.0, 9.0, now));
+        assert_eq!(heard(&mut app, 9.0), 80.0);
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::SongPlayback;
+        let undo_len = app.history.undo_len();
+        app.finish_song_capture_take(10.0).unwrap();
+        assert_eq!(app.history.undo_len(), undo_len + 1);
+
+        let arrangement = app.state.committed_arrangement().unwrap();
+        let lane = arrangement.automation_lane(track, &target).unwrap();
+        let spans: Vec<_> = lane.spans.iter().map(|span| (span.start_beat, span.end_beat)).collect();
+        assert_eq!(spans, [(2.0, 8.0), (9.0, 16.0)]);
+        for (beat, value) in [(2.0, 200.0), (3.0, 400.0), (3.98, 400.0), (4.0, 3_000.0), (7.0, 3_000.0), (15.0, 80.0)] {
+            let played = lane.value_at(beat).unwrap();
+            assert!((played / value - 1.0).abs() < 0.02, "beat {beat}: {played}");
+        }
+        assert_eq!(app.state.pattern.effect_chains[track][0].defaults.get(CUTOFF), before);
+        assert!(!app.state.pattern.effect_chains[track][0].plocks.has_any_plock());
+
+        // By hand over the automation: held until Back to Arrangement.
+        assert_eq!(heard(&mut app, 1.0), before);
+        assert!(!app.override_automation(track, &target, 50.0), "nothing plays there");
+        assert_eq!(heard(&mut app, 5.0), 3_000.0);
+        assert!(app.override_automation(track, &target, 50.0));
+        assert_eq!(heard(&mut app, 5.5), 50.0);
+        assert_eq!(heard(&mut app, 8.5), before, "only where automation plays");
+        assert_eq!(app.arrangement_overrides()[track], -2);
+        app.back_to_song().unwrap();
+        assert_eq!(heard(&mut app, 6.0), 3_000.0);
+
+        crate::app::edit::undo(&mut app);
+        assert!(app.state.committed_arrangement().unwrap().automation.is_empty());
+        app.drive_arrangement_automation(None);
+        graph.process_block();
+    }
+
+    /// The cost of 32 curves moving at once, per control tick:
+    /// `cargo nextest run -p sequencer --lib --release --run-ignored only -E 'test(moving_automation_cost)' --no-capture`
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn moving_automation_cost() {
+        use crate::sequencer::ScenePushPoint;
+        let graph = TestLiveGraph::new("automation-cost", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        for _ in 0..16 {
+            let track = app.graph_controller().add_blank_sampler_track().unwrap();
+            for name in ["Filter", "Filter"] {
+                app.add_builtin_effect_sync(track, name).unwrap();
+            }
+            for slot in 0..2 {
+                let target = app.effect_automation_target(track, slot, 2).unwrap();
+                let points = [(0.0, 200.0), (64.0, 8_000.0)]
+                    .map(|(beat, value)| ScenePushPoint { beat, value });
+                app.automation_write(track, &target, (0.0, 64.0), points.to_vec()).unwrap();
+            }
+        }
+        let time = |label: &str, run: &mut dyn FnMut(usize)| {
+            let mut took: Vec<_> = (0..600)
+                .map(|tick| {
+                    let start = std::time::Instant::now();
+                    run(tick);
+                    start.elapsed()
+                })
+                .collect();
+            took.sort();
+            println!("{label}: median {:?}, p99 {:?}", took[300], took[594]);
+        };
+        time("moving", &mut |tick| {
+            app.drive_arrangement_automation(Some(tick as f64 * 0.03));
+            graph.process_block();
+        });
+        time("still", &mut |_| {
+            app.drive_arrangement_automation(Some(20.0));
+            graph.process_block();
+        });
+        time("stopped", &mut |_| {
+            app.drive_arrangement_automation(None);
+            graph.process_block();
+        });
+        time("knob dots", &mut |_| {
+            assert_eq!(app.automated_params().len(), 32);
+        });
+    }
+
+    /// The lane draws the patterns' values wherever nothing is automated, so
+    /// editing a pattern moves the line at every clip of it; its edits write
+    /// automation and leave the patterns alone.
+    #[test]
+    fn the_automation_lane_shows_the_patterns_and_edits_over_them() {
+        use crate::app::automation_lane::AutomationEdit;
+        use crate::sequencer::{ArrClip, ClipId};
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("automation-lane", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        let set = |app: &mut App, value: f32| {
+            crate::app::command::apply_command(app, crate::app::command::AppCommand::SetEffectParam {
+                track, slot_idx: 0, param_idx: CUTOFF, value,
+            });
+        };
+        set(&mut app, 200.0);
+        let first = app.state.effective_track_pattern_id(track).unwrap().0;
+        let scene = app
+            .apply_recorded_scene_structure_mutation("Create scene", |app| Ok(crate::app::test_rig::new_scene(app)))
+            .unwrap();
+        app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene { scene }).unwrap();
+        set(&mut app, 900.0);
+        let second = app.state.effective_track_pattern_id(track).unwrap().0;
+        assert_ne!(first, second);
+        app.edit_arrangement("Clips", |arrangement, _| {
+            arrangement.track_lanes[track] = [first, second, first]
+                .iter()
+                .enumerate()
+                .map(|(at, id)| {
+                    let start = at as f64 * 8.0;
+                    ArrClip::new(ClipId(100 + at as u64), start, start + 8.0, Some(*id))
+                })
+                .collect();
+            arrangement.next_clip_id = 200;
+            arrangement.end_beat = 24.0;
+            Ok(())
+        })
+        .unwrap();
+
+        let target = app.effect_automation_target(track, 0, CUTOFF).unwrap();
+        assert!(app.automation_options(track).iter().any(|option| option.target == target));
+        app.show_automation(track, &target);
+        let line = |app: &App| -> Vec<(f64, f64, f32)> {
+            let view = app.automation_lane_view(track, None).unwrap();
+            view.base.iter().map(|base| (base.start_beat, base.end_beat, base.value)).collect()
+        };
+        assert_eq!(line(&app), [(0.0, 8.0, 200.0), (8.0, 16.0, 900.0), (16.0, 24.0, 200.0)]);
+        set(&mut app, 700.0);
+        assert_eq!(line(&app)[1], (8.0, 16.0, 700.0), "the pattern being edited");
+        app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene { scene: 0 }).unwrap();
+        set(&mut app, 300.0);
+        assert_eq!(line(&app), [(0.0, 8.0, 300.0), (8.0, 16.0, 700.0), (16.0, 24.0, 300.0)]);
+
+        // Dragging the line automates that clip, from the pattern's value.
+        app.edit_shown_automation(track, AutomationEdit::AddPoint { beat: 12.0, value: 1_400.0 }).unwrap();
+        let spans = |app: &App| app.automation_lane_view(track, None).unwrap().spans;
+        let points = |app: &App| -> Vec<(f64, f32)> {
+            spans(app)[0].points.iter().map(|point| (point.beat, point.value)).collect()
+        };
+        assert_eq!(line(&app), [(0.0, 8.0, 300.0), (16.0, 24.0, 300.0)]);
+        assert_eq!(points(&app), [(0.0, 700.0), (4.0, 1_400.0)]);
+        app.edit_shown_automation(track, AutomationEdit::AddPoint { beat: 14.0, value: 500.0 }).unwrap();
+        let span = spans(&app)[0].id;
+        // A point stays between its neighbours, and inside the range.
+        app.edit_shown_automation(track, AutomationEdit::MovePoint { span, index: 1, beat: 30.0, value: 1.0e9 }).unwrap();
+        let top = app.graph.effect_descriptors[track][0].params[CUTOFF].max;
+        assert_eq!(points(&app), [(0.0, 700.0), (6.0, top), (6.0, 500.0)]);
+        app.edit_shown_automation(track, AutomationEdit::DeletePoint { span, index: 1 }).unwrap();
+        assert_eq!(points(&app), [(0.0, 700.0), (6.0, 500.0)]);
+        app.edit_shown_automation(track, AutomationEdit::Clear { start: 8.0, end: 12.0 }).unwrap();
+        assert_eq!(line(&app)[1], (8.0, 12.0, 700.0), "a cleared stretch is the pattern's again");
+        while let Some(span) = spans(&app).first().cloned() {
+            app.edit_shown_automation(track, AutomationEdit::DeletePoint { span: span.id, index: 0 }).unwrap();
+        }
+        assert_eq!(line(&app)[1], (8.0, 16.0, 700.0), "the last point takes the span along");
+        assert_eq!(app.state.pattern.effect_chains[track][0].defaults.get(CUTOFF), 300.0);
+        graph.process_block();
+    }
+
+    /// A pattern launched while recording ends the held value, and a value
+    /// set before a take's first note carries through that take.
+    #[test]
+    fn a_recorded_knob_follows_the_takes_own_clips() {
+        use crate::record_quantize::RecordQuantize;
+        use std::time::Instant;
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("automation-record-take", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        app.edit_arrangement("Length", |arrangement, _| {
+            arrangement.end_beat = 32.0;
+            Ok(())
+        })
+        .unwrap();
+        let target = app.effect_automation_target(track, 0, CUTOFF).unwrap();
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::ArrangementCapture;
+        assert!(app.record_automation_at(track, &target, 90.0, 1.0, Instant::now()));
+        app.release_automation_at(true, 1.5);
+        assert!(app.take_record_note_at_beats(track, 2.0, 0.0, 8.0, RecordQuantize::Off));
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::SongPlayback;
+        app.finish_song_capture_take(6.0).unwrap();
+        let arrangement = app.state.committed_arrangement().unwrap();
+        let clip = &arrangement.track_lanes[track][0];
+        assert!(clip.take_id.is_some());
+        let span = &arrangement.automation_lane(track, &target).unwrap().spans[0];
+        assert_eq!((span.start_beat, span.end_beat), (1.0, clip.end_beat));
+
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::ArrangementCapture;
+        app.state.latch_song_manual_override([track]);
+        assert!(app.record_automation_at(track, &target, 700.0, 12.0, Instant::now()));
+        app.release_automation_at(true, 13.0);
+        let event = |beat| crate::app::song_capture::CaptureLaunchEvent {
+            beat,
+            kind: crate::app::song_capture::CaptureLaunchKind::Release {
+                tracks: vec![track], racks: Vec::new(), scene: false,
+            },
+        };
+        app.drive_arrangement_automation(Some(20.0));
+        assert_eq!(app.effective_slot_param_value(track, 0, CUTOFF), Some(700.0));
+        app.song_capture_take.as_mut().unwrap().push_event(event(21.0));
+        app.drive_arrangement_automation(Some(21.0));
+        assert_ne!(app.effective_slot_param_value(track, 0, CUTOFF), Some(700.0));
+        app.discard_song_capture_take();
+        app.drive_arrangement_automation(None);
+        graph.process_block();
+    }
+
+    /// The replay must not write over a p-lock that is in force: it holds
+    /// from its step until the next trigger.
+    #[test]
+    fn automation_stays_quiet_while_a_plock_holds() {
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("automation-plock", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        app.state.pattern.patterns[track].set_step_active(0, true);
+        app.state.pattern.patterns[track].set_step_active(8, true);
+        app.state.pattern.effect_chains[track][0].plocks.set(4, CUTOFF, 300.0);
+        let cutoff = (
+            crate::macro_engine::ParamScope::Track(track),
+            crate::process::ParamTarget::EffectParam {
+                slot: 0,
+                effect: "Filter".into(),
+                param: "cutoff".into(),
+                param_id: None,
+            },
+        );
+        for (step, holds) in [(0, false), (3, false), (4, true), (7, true), (8, false), (15, false)] {
+            app.state.transport.track_playheads[track].store(step, Ordering::Relaxed);
+            assert_eq!(app.plock_holds(&cutoff), holds, "step {step}");
+        }
+        graph.process_block();
+    }
+
     /// Manual scene launch (`song_scene_latch`, Back to Arrangement lit)
     /// suspends the arrangement's scene lane and must suspend its recorded
     /// push lane too — including on group/bus effects — while keeping live

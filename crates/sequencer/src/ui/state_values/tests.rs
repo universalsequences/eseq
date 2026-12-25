@@ -26892,6 +26892,69 @@ use panel_kinds_seed::*;
         editor
     }
 
+    /// Scene bars are the arrangement's locators: double-click plays from
+    /// one, and Option-arrows step the cursor between them.
+    #[test]
+    fn scene_bars_play_from_a_double_click_and_step_with_the_keys() {
+        let mut editor = arrangement_region_editor(2, &[]);
+        // The native this harness leaves out, as `natives.rs` registers it.
+        editor.runtime_mut().register_native("seq-set-playing", |args, ctx| {
+            let payload = args.first().cloned().unwrap_or(Value::Nil);
+            ctx.enqueue_command(eseqlisp::host::HostCommand::Custom {
+                name: "song-transport-set-playing".to_string(),
+                payload: payload.clone(),
+            });
+            Ok(payload)
+        });
+        seed_kind_spans(&mut editor, &[(0.0, 16.0, 0), (16.0, 32.0, 0), (32.0, 64.0, 0)]);
+        editor.refresh_runtime_side_effects();
+        let plays = |editor: &mut eseqlisp::Editor| -> Vec<Value> {
+            editor
+                .drain_host_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    eseqlisp::host::HostCommand::Custom { name, payload }
+                        if name == "song-transport-set-playing" => Some(payload),
+                    _ => None,
+                })
+                .collect()
+        };
+        let cursor = |editor: &mut eseqlisp::Editor| {
+            editor.runtime_mut().eval_str("(let ((v eseq.arrangement/arr-view)) v.cursor-time)").unwrap()
+        };
+        let double_click = |editor: &mut eseqlisp::Editor, beat: i32| {
+            editor.runtime_mut().eval_str(&format!(
+                "(eseq.arrangement/scene-action (dict :type :double-click-item :ids (list {beat}) :time {beat}))"
+            )).unwrap();
+        };
+        let transport = |editor: &mut eseqlisp::Editor, field: &str, on: bool| {
+            let rt = editor.runtime_mut();
+            let id = kind_singleton_rt(rt, "transport");
+            set_field(rt, id, field, Value::Bool(on));
+            rt.run_reactive_cycle();
+        };
+        plays(&mut editor);
+
+        double_click(&mut editor, 16);
+        assert_eq!(cursor(&mut editor), Some(Value::Number(16.0)));
+        assert_eq!(plays(&mut editor), vec![Value::Bool(true)]);
+
+        for (key, beat) in [("true", 32.0), ("true", 32.0), ("false", 16.0), ("false", 0.0), ("false", 0.0)] {
+            editor.runtime_mut().eval_str(&format!("(eseq.arrangement/jump-scene {key})")).unwrap();
+            assert_eq!(cursor(&mut editor), Some(Value::Number(beat)));
+        }
+        assert!(plays(&mut editor).is_empty(), "stopped, the keys only move the cursor");
+
+        transport(&mut editor, "playing", true);
+        double_click(&mut editor, 32);
+        assert_eq!(plays(&mut editor), vec![Value::Bool(false), Value::Bool(true)]);
+
+        // A restart would end the take being recorded.
+        transport(&mut editor, "recording", true);
+        double_click(&mut editor, 16);
+        assert!(plays(&mut editor).is_empty());
+    }
+
     #[test]
     fn metal_seq_arrangement_scene_controls_dispatch_from_real_timeline_right_clicks() {
         let mut editor = arrangement_region_editor(2, &[]);
@@ -26900,14 +26963,14 @@ use panel_kinds_seed::*;
         editor.refresh_runtime_side_effects();
         let layout = editor.widget_layout().unwrap();
         // The starting-scene dropdown is gone; the scene row carries a
-        // labeled header (icon + "Scenes") aligned with the scene lane.
+        // labeled header ("Scenes") aligned with the scene lane.
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-starting-scene").is_none());
         let header = find_layout_node_by_stable_key_suffix(&layout, "/scene-row-header")
             .expect("labeled scene row header");
         let lane = find_layout_node_by_stable_key_suffix(&layout, "/scene-lane").unwrap();
         assert!(header.rect.row >= lane.rect.row - 0.01,
             "scene label sits in the scene band, not the ruler gutter");
-        assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-scene-icon").is_some());
+        assert!(lane.rect.height < 4.0, "scenes are one slim bar under the ruler, not a clip lane");
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/arr-push-icon").is_some());
         editor.drain_host_commands();
 

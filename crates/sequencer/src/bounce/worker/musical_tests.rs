@@ -106,6 +106,91 @@ fn saved_clip_restart_preserves_sub_block_timing_and_silent_gap() {
         "no extra notes after the final clip");
 }
 
+/// The same one-beat pattern three times, with automation slowing the attack
+/// of the second only until its 20 ms hits all but vanish: its first note is
+/// already quiet, a p-lock inside it stays loud, and the third is the pattern
+/// as it was. The attack is fixed at each note's start, so a value that
+/// arrives late misses the note.
+#[test]
+fn saved_automation_shapes_only_its_span_and_yields_to_a_plock() {
+    const ATTACK: usize = 0;
+    let folder = tempfile::tempdir().unwrap();
+    let song = |automated: Option<(f64, f64)>| {
+        saved_song(folder.path(), |app| {
+            app.state.pattern.patterns[0].set_step_active(2, true);
+            app.state.pattern.track_params[0].set_num_steps(4);
+            app.state.pattern.instrument_slots[0].set_plock(2, ATTACK, 0.0);
+            set_clips(app, 3.0, &[(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]);
+            if let Some(span) = automated {
+                let target = crate::process::ParamTarget::InstrumentParam {
+                    param: "attack".into(),
+                    param_id: None,
+                };
+                let points = vec![crate::sequencer::ScenePushPoint { beat: 0.0, value: 400.0 }];
+                app.automation_write(0, &target, span, points).unwrap();
+            }
+        })
+    };
+    let plain = render(folder.path(), "plain", &song(None), None, 0.0);
+    let shaped = render(folder.path(), "automated", &song(Some((1.0, 2.0))), None, 0.0);
+    let note = |audio: &[f32], step: usize| {
+        let start = step * FRAMES_PER_BEAT / 4;
+        peak(&audio[start * 2..(start + 2_000) * 2])
+    };
+    for step in [0, 2, 4, 6, 8, 10] {
+        assert!(note(&plain, step) > 0.01, "step {step} sounds: {}", note(&plain, step));
+    }
+    let ratios: Vec<f32> = [0, 2, 4, 6, 8, 10]
+        .map(|step| note(&shaped, step) / note(&plain, step))
+        .to_vec();
+    assert!(ratios[2] < 0.2, "the span's first note is quiet: {ratios:?}");
+    for (index, what) in [(0, "before"), (1, "before"), (3, "the p-lock"), (4, "after"), (5, "after")] {
+        assert!((ratios[index] - 1.0).abs() < 0.05, "{what} plays as written: {ratios:?}");
+    }
+
+    // From the top: the first note is scheduled before the song clock runs.
+    let opening = render(folder.path(), "opening", &song(Some((0.0, 1.0))), None, 0.0);
+    let first = note(&opening, 0) / note(&plain, 0);
+    assert!(first < 0.2, "the song's first note is quiet: {first}");
+    assert!((note(&opening, 4) / note(&plain, 4) - 1.0).abs() < 0.05);
+}
+
+/// The mixer's automation is in an export: a span turned down and panned
+/// hard left, then the track as it was.
+#[test]
+fn saved_mixer_automation_is_heard_in_an_export() {
+    use crate::process::ParamTarget;
+    let folder = tempfile::tempdir().unwrap();
+    let song = |automated: bool| {
+        saved_song(folder.path(), |app| {
+            app.state.pattern.track_params[0].set_num_steps(4);
+            set_clips(app, 3.0, &[(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]);
+            let volume = app.state.pattern.track_params[0].get_volume();
+            let lanes = [(ParamTarget::TrackVolume, volume - 20.0 / 66.0), (ParamTarget::TrackPan, -1.0)];
+            for (target, value) in lanes.into_iter().filter(|_| automated) {
+                let points = vec![crate::sequencer::ScenePushPoint { beat: 0.0, value }];
+                app.automation_write(0, &target, (0.5, 1.5), points).unwrap();
+            }
+        })
+    };
+    let plain = render(folder.path(), "plain", &song(false), None, 0.0);
+    let mixed = render(folder.path(), "mixed", &song(true), None, 0.0);
+    let side = |audio: &[f32], beat: usize, side: usize| {
+        let start = beat * FRAMES_PER_BEAT;
+        let frames = audio[start * 2..(start + 2_000) * 2].chunks(2);
+        frames.map(|frame| frame[side].abs()).fold(0.0, f32::max)
+    };
+    for beat in [0, 2] {
+        for channel in [0, 1] {
+            let ratio = side(&mixed, beat, channel) / side(&plain, beat, channel);
+            assert!((ratio - 1.0).abs() < 0.05, "beat {beat} plays as written: {ratio}");
+        }
+    }
+    let (left, right) = (side(&mixed, 1, 0) / side(&plain, 1, 0), side(&mixed, 1, 1) / side(&plain, 1, 1));
+    assert!((0.05..0.25).contains(&left), "20 dB down: {left}");
+    assert!(right < 0.02, "panned left: {right}");
+}
+
 #[test]
 fn saved_velocity_lock_scales_one_note_and_restores_the_next() {
     let folder = tempfile::tempdir().unwrap();

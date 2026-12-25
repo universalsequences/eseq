@@ -632,6 +632,14 @@ impl ArrangementStructurePatch {
                             lane.capacity() * std::mem::size_of::<crate::sequencer::ArrClip>()
                         })
                         .sum::<usize>()
+                    + (arrangement.automation.iter())
+                        .flat_map(|lane| &lane.spans)
+                        .map(|span| {
+                            std::mem::size_of::<crate::sequencer::AutomationSpan>()
+                                + span.points.capacity()
+                                    * std::mem::size_of::<crate::sequencer::ScenePushPoint>()
+                        })
+                        .sum::<usize>()
             })
             .unwrap_or(0)
     }

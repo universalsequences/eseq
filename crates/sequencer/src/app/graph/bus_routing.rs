@@ -594,6 +594,19 @@ impl GraphController<'_> {
                 }
             }
         }
+        // Likewise for one the arrangement automates.
+        self.app.state.with_committed_arrangement(|arrangement| {
+            for lane in arrangement.into_iter().flat_map(|arrangement| &arrangement.automation) {
+                let crate::process::ParamTarget::BusSend { bus } = lane.target else { continue };
+                let destination = crate::sequencer::BusId(bus);
+                if lane.track == track_idx
+                    && !requested_sends.iter().any(|send| send.destination == destination)
+                {
+                    requested_sends
+                        .push(crate::sequencer::TrackSendSnapshot { destination, amount: 0.0 });
+                }
+            }
+        });
         for send in &mut requested_sends {
             let key = crate::macro_engine::MacroParamKey::for_bus_send(track_idx, send.destination);
             send.amount = self

@@ -507,6 +507,7 @@
          (locked  :bool   :doc "A p-lock supplies the value at the displayed step (even while overridden shows another)")
          (overridden :bool :doc "value shows a selected neural neuron's output override (step editing), not the p-lock or base")
          (has-locks :bool :doc "Some step of the track's pattern locks this param")
+         (automated :bool :doc "The arrangement automates it somewhere")
          (text    :string :doc "The option label value selects (on/off for a boolean); empty for continuous params")
          (printing :bool  :doc "Held under a live print latch while playing and recording")
          ;; Panel placement (spec §14.2g).
@@ -636,6 +637,7 @@
                  :doc "The macro's own value (setting it never p-locks; lock-rack-macro! does). A drag's set!s join one undo entry")
          (locked :bool :doc "value comes from a p-lock")
          (has-locks :bool :doc "Some step of the track's pattern locks it")
+         (automated :bool :doc "The arrangement automates it somewhere")
          (step-locks (list-of (list-of :number)) :doc "The p-locks of the track's pattern, (step value) per locked step, ascending")
          (mappings (list-of macro-mapping))))
 
@@ -1191,6 +1193,9 @@
          (audio-input :any :doc "An audio track's input, or nil: a map with :device :label (device and channels) :monitor (\"off\" \"auto\" \"in\") :status (\"opening\" \"open\" \"failed: …\") :monitoring (heard now)")
          (input-peak :number :doc "The level arriving at an audio track's input, 0..1")
          (audio-recording :any :doc "The take an audio track is recording, or nil: a map with :start :end (beats) :sample (the waveform so far, a registry key) :span (seconds)")
+         (automation-open :bool :doc "Whether the arrangement shows the track's automation lane")
+         (automation :any :doc "What the shown automation lane draws, or nil: a map with :label :min :max :shape (:linear :log :stepped) :choices :unit :scale (stored to shown value) :spans (maps with :id :start :end :recording :points ((beat value) ...)) and :base (what the clips' patterns hold elsewhere: ((start end value) ...))")
+         (automation-options (list-of :any) :doc "The parameters the shown automation lane can show, automated ones first: maps with :label and :automated")
          (audio-session :any :doc "An audio track's session clips for the Clip View, or nil: a map with :clips (maps with :id :track :name :source :sample (waveform key) :loaded :loading :sample-rate :duration :start :loop-start :loop-end (seconds) :looping :warp :warp-mode (\"beats\" \"complex\" \"repitch\") :sample-bpm :warp-preserve :warp-fill :warp-decay :warp-anchor (seconds: the beat grid's first downbeat) :onsets (its source's onset times in seconds; empty until analysed) :transpose (semitones) :gain (dB) :scene (its scene row, or nil)) and :shown (the clip selected across the tracks when it is this track's, the one the Clip View shows, else nil)")
          (edited-region :any :doc "The region of an audio track the clip editor shows, or nil: a map with :cid and :onsets (its source's transients in seconds, empty until analysed)")
          (session-position :any :doc "The source second an audio track's playing session clip has reached, or nil")

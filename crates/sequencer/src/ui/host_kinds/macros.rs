@@ -602,11 +602,8 @@ fn rack_macro_field(
     };
     Some(match key {
         f::RACK_MACRO_VALUE => {
-            let state = &sources.state;
-            let take = state.take_rack_macro_override.values_for_track(track)[macro_idx];
-            let take =
-                take.or_else(|| sources.print_latch(track, PrintTarget::RackMacro { macro_idx }));
-            if take.is_none() {
+            let printing = sources.print_latch(track, PrintTarget::RackMacro { macro_idx });
+            if printing.is_none() {
                 if let Some(locked_value) = live_lock() {
                     return Some(number(locked_value));
                 }
@@ -614,7 +611,7 @@ fn rack_macro_field(
             let step = sources.plock_display_step(track);
             let overrides = &shared.borrow().macro_overrides;
             number(app::rack_macro_shown_value(
-                take, overrides, track, rack_macro, step,
+                printing, overrides, track, rack_macro, step,
             ))
         }
         f::RACK_MACRO_BASE => number(rack_macro.value),
@@ -624,6 +621,10 @@ fn rack_macro_field(
             }
             let step = sources.plock_display_step(track);
             Value::Bool(step.and_then(lock_at).is_some())
+        }
+        f::RACK_MACRO_AUTOMATED => {
+            let key = sequencer::macro_engine::MacroParamKey::for_rack_macro(track, macro_idx as u8);
+            Value::Bool(shared.borrow().automated.contains(&key))
         }
         f::RACK_MACRO_HAS_LOCKS => {
             Value::Bool((0..sources.num_steps(track)).any(|step| lock_at(step).is_some()))

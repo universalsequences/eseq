@@ -983,6 +983,12 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 }
             }
         }
+        // Pushes and automation are in song beats; the clock is not (it
+        // starts at zero on Play and rewinds at every loop wrap).
+        let song_beat = song_playback
+            .as_ref()
+            .map_or(clock.total_beats, |song| song.song_beat_at(clock.total_beats));
+        let scene_latched = state.song_scene_latch() || latched_scene.is_some();
         // Prebuilt snapshots play with the live rack grooves and members
         // (see `with_live_rack_config`).
         let prebuilt_snapshot = song_row_snapshot
@@ -993,17 +999,13 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     prebuilt,
                     base_snapshot,
                 );
-                // Push regions are in song beats; the clock is not (it
-                // starts at zero on Play and rewinds at every loop wrap).
-                let song_beat = song_playback
-                    .as_ref()
-                    .map_or(clock.total_beats, |song| song.song_beat_at(clock.total_beats));
                 with_live_macro_overrides(
                     &mut scheduler.live_macro_override_chunk,
                     prebuilt,
                     base_snapshot,
-                    song_beat,
-                    state.song_scene_latch() || latched_scene.is_some(),
+                    // A chunk cut at an edge may start a hair before it.
+                    song_beat + super::clock::PATTERN_LENGTH_EPS_BEATS,
+                    scene_latched,
                 )
             });
         let snapshot: &SequencerSnapshot = prebuilt_snapshot.as_deref().unwrap_or(base_snapshot);
@@ -1046,6 +1048,21 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                     (remaining_beats * samples_per_quarter).ceil().max(1.0) as usize;
                 chunk_frames = chunk_frames.min(remaining_frames);
             }
+        }
+        // The chunk's devices hold one value per param, taken at its start:
+        // end it where a push or automation starts, ends or jumps, so a note
+        // on that beat plays the new value rather than the one before it.
+        if let Some(edge) = base_snapshot
+            .scene_push_schedule
+            .as_deref()
+            .filter(|_| prebuilt_snapshot.is_some() && !scene_latched)
+            .and_then(|schedule| {
+                schedule.next_edge_after(song_beat + super::clock::PATTERN_LENGTH_EPS_BEATS)
+            })
+        {
+            let remaining = edge - song_beat - super::clock::PATTERN_LENGTH_EPS_BEATS;
+            let frames = (remaining * samples_per_quarter).ceil().max(1.0);
+            chunk_frames = chunk_frames.min(frames as usize);
         }
         let length_snapshot = clock.patch_pattern_lengths(snapshot);
         let snapshot: &SequencerSnapshot = length_snapshot.as_deref().unwrap_or(snapshot);

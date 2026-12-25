@@ -86,29 +86,12 @@ pub(crate) fn held_plock_value(
     track: usize,
     step: usize,
     has_any: bool,
-    mut plock_at: impl FnMut(usize) -> Option<f32>,
+    plock_at: impl FnMut(usize) -> Option<f32>,
 ) -> Option<f32> {
     if !has_any {
         return None;
     }
-    let num_steps = state
-        .pattern
-        .track_params
-        .get(track)?
-        .get_num_steps()
-        .clamp(1, sequencer::sequencer::MAX_STEPS);
-    let pattern = state.pattern.patterns.get(track)?;
-    let mut s = step % num_steps;
-    for _ in 0..num_steps {
-        if let Some(value) = plock_at(s) {
-            return Some(value);
-        }
-        if pattern.is_active(s) {
-            return None;
-        }
-        s = if s == 0 { num_steps - 1 } else { s - 1 };
-    }
-    None
+    state.held_plock_value(track, step, plock_at)
 }
 
 /// What a device param shows at `display_step`, in stored units, and whether

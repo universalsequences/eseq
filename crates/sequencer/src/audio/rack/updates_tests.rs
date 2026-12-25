@@ -227,9 +227,9 @@ fn rack_update_and_release_dispatch_do_not_allocate_or_free() {
         values.as_mut_ptr().cast(), std::mem::size_of_val(&values), &mut size)); }
     assert_eq!(values[cutoff as usize], 333.0);
 
-    let id = crate::sequencer::RackMacroId::from_index(7).unwrap();
-    data.state.take_rack_macro_override.set(0, id, 0.5);
-    let (_, counts) = crate::test_alloc::measure(|| apply_take_rack_macro_updates(&mut data));
+    // A macro the print latch holds, at a step without locks of its own.
+    data.state.rack_macro_print_override.set(0, &[(7, 0.5)]);
+    let (_, counts) = crate::test_alloc::measure(|| apply_rack_params_off_step(&mut data, 0, 5));
     assert_eq!(counts, crate::test_alloc::Counts::default());
     render_for_watch(&mut output);
     unsafe { assert!(graph::get_node_state_into(lg, filter as i32,

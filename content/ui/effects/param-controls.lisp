@@ -1125,6 +1125,13 @@
       (let ((prm (param-edited-prm fx p)))
         (if prm #'prm.has-locks false)))))
 
+;; The dot of a param the arrangement automates, bound the same way.
+(def param-automated-binding (fx p)
+  (if (param-edited-mod-target fx p)
+    false
+    (let ((prm (param-edited-prm fx p)))
+      (if prm #'prm.automated false))))
+
 ;; --- Right-click "clear p-locks" menu (bead eseq-1gy6) ---------------------
 ;; One menu shared by every param control: open at the right-click's grid
 ;; point, on the key tuple of the param whose knob was right-clicked (the
@@ -1486,6 +1493,7 @@
           :border-width 0
           :macro-owned 1
           :plock-any (param-plock-any-binding fx p)
+          :automated (param-automated-binding fx p)
           :capture-pointer true
           :on-click (lambda (info) false)
           :on-right-click (lambda (event) (open-param-plock-menu event fx p))
@@ -1515,6 +1523,7 @@
               :corner-radius 8
               :border-width 1
               :plock-any (param-plock-any-binding fx p)
+              :automated (param-automated-binding fx p)
               :selected (param-print-binding fx p)
               :selected-background-color param-print-bg
               :selected-border-color :widget-plock-accent
@@ -1536,6 +1545,7 @@
     :border-width 1
     :border-color :transparent
     :plock-any (param-plock-any-binding fx p)
+    :automated (param-automated-binding fx p)
     :selected (param-print-binding fx p)
     :selected-background-color param-print-bg
     :selected-border-color :widget-plock-accent
@@ -1748,6 +1758,7 @@
            :border-width 0
            :macro-owned 1
            :plock-any (param-plock-any-binding false p)
+           :automated (param-automated-binding false p)
            :capture-pointer true
            :on-click (lambda (info) false)
            :on-right-click (lambda (event) (open-param-plock-menu event false p))
@@ -1774,6 +1785,7 @@
              :corner-radius 8
              :border-width 1
              :plock-any (param-plock-any-binding false p)
+             :automated (param-automated-binding false p)
              :selected (param-print-binding false p)
              :selected-background-color param-print-bg
              :selected-border-color :widget-plock-accent

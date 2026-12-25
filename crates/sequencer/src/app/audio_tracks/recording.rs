@@ -601,6 +601,13 @@ impl App {
         }
     }
 
+    /// Whether the capture pass is recording `track`'s input.
+    pub(crate) fn audio_take_running(&self, track: usize) -> bool {
+        let id = self.track_registry.id_at(track);
+        (self.audio_input.recording.iter().flat_map(|recording| &recording.takes))
+            .any(|take| Some(take.track) == id)
+    }
+
     /// Whether any audio take is being written or waiting to land.
     pub fn audio_takes_pending(&self) -> bool {
         self.audio_input.recording.is_some()

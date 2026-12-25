@@ -1213,6 +1213,14 @@ impl App {
                         self.graph_controller().apply_track_bus_sends(track);
                     }
                 }
+                (
+                    crate::macro_engine::ParamScope::Track(track),
+                    crate::process::ParamTarget::TrackVolume,
+                ) if track < self.tracks.len() => self.push_track_volume(track),
+                (
+                    crate::macro_engine::ParamScope::Track(track),
+                    crate::process::ParamTarget::TrackPan,
+                ) if track < self.tracks.len() => self.push_track_pan(track),
                 _ => {}
             }
         }
@@ -1221,15 +1229,14 @@ impl App {
         }
     }
 
-    /// Resolves a host target against the live descriptor and captures its
-    /// absolute device range and stable node identity at mapping time.
-    pub(super) fn map_macro_param(
-        &mut self,
-        id: crate::macro_engine::MacroId,
+    /// `target` as the live device in `scope` has it now: with its stable node
+    /// identity, its param index and its range.
+    pub(super) fn resolve_macro_target(
+        &self,
         scope: crate::macro_engine::ParamScope,
         target: crate::process::ParamTarget,
-    ) -> Result<(), crate::macro_engine::MacroEngineError> {
-        let (target, param_idx, min, max) = match (scope, target) {
+    ) -> Result<(crate::process::ParamTarget, usize, f32, f32), crate::macro_engine::MacroEngineError> {
+        Ok(match (scope, target) {
             (
                 crate::macro_engine::ParamScope::Bus(bus_id),
                 crate::process::ParamTarget::EffectParam {
@@ -1370,7 +1377,18 @@ impl App {
                 (crate::process::ParamTarget::BusSend { bus }, 0, 0.0, 1.0)
             }
             _ => return Err(crate::macro_engine::MacroEngineError::UnsupportedTarget),
-        };
+        })
+    }
+
+    /// Resolves a host target against the live descriptor and captures its
+    /// absolute device range and stable node identity at mapping time.
+    pub(super) fn map_macro_param(
+        &mut self,
+        id: crate::macro_engine::MacroId,
+        scope: crate::macro_engine::ParamScope,
+        target: crate::process::ParamTarget,
+    ) -> Result<(), crate::macro_engine::MacroEngineError> {
+        let (target, param_idx, min, max) = self.resolve_macro_target(scope, target)?;
         let resend_target = target.clone();
         let is_bus_send = matches!(resend_target, crate::process::ParamTarget::BusSend { .. });
         let mapping = crate::macro_engine::MacroMapping::new_resolved(

@@ -57,6 +57,8 @@ pub(crate) struct KindsShared {
     /// The macro engine's override layer, copied by the tick when it
     /// changes (`param.value` shows an engaged macro's value).
     pub(super) macro_overrides: HashMap<sequencer::macro_engine::MacroParamKey, f32>,
+    /// The parameters automated anywhere in the arrangement.
+    pub(super) automated: HashSet<sequencer::macro_engine::MacroParamKey>,
     /// Effect chain slots per track position (the length of its
     /// `app.graph.effect_descriptors` row), for `step.plocked`.
     pub(super) effect_slots: Vec<usize>,
@@ -256,6 +258,7 @@ impl KindsShared {
         if &self.macro_overrides != overrides {
             self.macro_overrides.clone_from(overrides);
         }
+        self.automated = app.automated_params();
         if mod_display && &self.mod_display != meters.mod_display {
             self.mod_display.clone_from(meters.mod_display);
         }
@@ -645,7 +648,12 @@ pub(super) fn live_value<S: KindStore>(
             }
             let params = &sources.state.pattern.track_params[track];
             match key {
-                f::TRACK_VOLUME => number(params.get_volume()),
+                // Where automation has it, as a fader follows it in the mixer.
+                f::TRACK_VOLUME => {
+                    let key = sequencer::macro_engine::MacroParamKey::TrackVolume { track };
+                    let automated = shared.borrow().macro_overrides.get(&key).copied();
+                    number(automated.unwrap_or_else(|| params.get_volume()))
+                }
                 f::TRACK_MUTED => Value::Bool(params.is_muted()),
                 // Effective mute, like the legacy `track-muted-effective`.
                 f::TRACK_AUDIBLE => Value::Bool(
@@ -684,7 +692,7 @@ pub(super) fn live_value<S: KindStore>(
                 }
                 f::TRACK_PEAK_L => number(shared.borrow().peaks.get(track)?[0]),
                 f::TRACK_PEAK_R => number(shared.borrow().peaks.get(track)?[1]),
-                f::TRACK_PAN => number(params.get_pan()),
+                f::TRACK_PAN => number(params.heard_pan()),
                 f::TRACK_SOLOED => Value::Bool(params.is_solo()),
                 f::TRACK_COLLAPSED => Value::Bool(
                     sources

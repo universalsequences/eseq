@@ -82,6 +82,8 @@ impl ParamTarget {
                 format!("rack-macro:macro_{}", macro_id + 1)
             }
             ParamTarget::BusSend { bus } => format!("send:{}", bus_send_label(*bus)),
+            ParamTarget::TrackVolume => "volume".to_string(),
+            ParamTarget::TrackPan => "pan".to_string(),
         }
     }
 }
@@ -317,6 +319,7 @@ impl ParamRef {
                 macro_idx: *macro_id as usize,
             },
             ParamTarget::BusSend { bus } => ParamRef::Send { bus: *bus },
+            ParamTarget::TrackVolume | ParamTarget::TrackPan => return None,
         })
     }
 }

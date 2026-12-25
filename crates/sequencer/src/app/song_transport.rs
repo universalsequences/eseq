@@ -365,8 +365,11 @@ impl App {
         for error in self.release_audio_session_overrides(&audio) {
             eprintln!("audio clip: {error}");
         }
+        let automation = self.release_automation_overrides(None);
         if self.state.song_manual_latch_mask() == 0 && !self.state.song_scene_latch() {
-            return Ok(if audio.is_empty() {
+            return Ok(if automation && audio.is_empty() {
+                "Back to arrangement: automation plays again".to_string()
+            } else if audio.is_empty() {
                 "No manual overrides are latched".to_string()
             } else {
                 "Back to arrangement: session clips stopped".to_string()
@@ -426,6 +429,7 @@ impl App {
     /// manual-override latch so it snaps back to whatever the song resolves
     /// at the current beat; other latched lanes stay the performer's.
     pub fn back_to_song_track(&mut self, track: usize) -> Result<String, String> {
+        let automation = self.release_automation_overrides(Some(track));
         // An audio track hands back by stopping its session clip, playing
         // or not.
         if self.audio_clip_current_launch(track).is_some_and(|launch| launch.clip != 0) {
@@ -438,6 +442,9 @@ impl App {
             return Err(format!("Track {} does not exist", track + 1));
         }
         if self.state.song_manual_latch_mask() >> track.min(63) & 1 == 0 {
+            if automation {
+                return Ok(format!("Track {}: automation plays again", track + 1));
+            }
             return Ok(format!("Track {} is not manually overridden", track + 1));
         }
         // Nor may a launch still waiting for its bar take the lane again.
@@ -589,11 +596,12 @@ impl App {
 
     /// What each track plays over the timeline, or will once Play is
     /// pressed: 0 for nothing (it follows the timeline), a pattern's or
-    /// session clip's id, or -1 for a launch that plays nothing there.
+    /// session clip's id, -1 for a launch that plays nothing there, or -2
+    /// when only automation of its parameters is overridden by hand.
     pub fn arrangement_overrides(&self) -> Vec<i64> {
         let mask = self.state.arrangement_override_mask();
         let forecast = self.play_would_launch_scene();
-        if mask == 0 && !forecast {
+        if mask == 0 && !forecast && self.automation_overrides.is_empty() {
             return vec![0; self.tracks.len()];
         }
         let held = self.arrangement_hold_mask();
@@ -616,7 +624,8 @@ impl App {
                     return if playing == 0 { -1 } else { playing as i64 };
                 }
                 if !forecast || bit(held) {
-                    return 0;
+                    // Its clips follow the timeline, but not every knob does.
+                    return if self.automation_overridden(track) { -2 } else { 0 };
                 }
                 match audio {
                     Some(id) => scene_id
@@ -809,6 +818,7 @@ impl App {
         self.state
             .start_song_playback(Arc::clone(&song), start_beat, true)
             .map_err(|error| format!("Song playback could not start: {error}"))?;
+        self.release_automation_overrides(None);
         self.active_runtime_song = Some(song);
         self.active_song_start_beat = Some(start_beat);
         self.song_mirrored_row = Some(row_ordinal);
@@ -819,6 +829,8 @@ impl App {
         // sound its own device snapshot from the first sample, not one frame
         // late — and a non-audible selection stays display-only.
         self.sync_track_sound_bindings();
+        // The first notes are scheduled before the next frame can do this.
+        self.drive_arrangement_params_at_sample(self.state.audio_rendered_sample());
         Ok(())
     }
 

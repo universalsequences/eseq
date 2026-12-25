@@ -1549,7 +1549,6 @@ impl App {
         id: crate::sequencer::RackMacroId,
         step: Option<usize>,
     ) -> Option<f32> {
-        let take = self.state.take_rack_macro_override.values_for_track(track)[id.index()];
         let racks = self.state.pattern.rack_tracks.lock().unwrap();
         let rack_macro = racks
             .get(track)
@@ -1557,7 +1556,7 @@ impl App {
             .and_then(|rack| rack.macros.get(id.index()))?;
         let overrides = self.macro_engine.overrides();
         Some(rack_macro_shown_value(
-            take, overrides, track, rack_macro, step,
+            None, overrides, track, rack_macro, step,
         ))
     }
 
@@ -1950,18 +1949,19 @@ impl App {
     }
 }
 
-/// A rack macro's shown value: a take's override (`take`), else its p-lock
+/// A rack macro's shown value: what the print latch holds
+/// (`printing`), else its p-lock
 /// on `step`, else its own value under an engaged project macro (the
 /// `overrides` layer). Shared by [`App::effective_rack_macro_value`] and the
 /// host kinds' `rack-macro.value`, which reads a copy of the layer.
 pub fn rack_macro_shown_value(
-    take: Option<f32>,
+    printing: Option<f32>,
     overrides: &std::collections::HashMap<crate::macro_engine::MacroParamKey, f32>,
     track: usize,
     rack_macro: &crate::sequencer::RackMacro,
     step: Option<usize>,
 ) -> f32 {
-    if let Some(value) = take {
+    if let Some(value) = printing {
         return value;
     }
     if let Some(value) = step

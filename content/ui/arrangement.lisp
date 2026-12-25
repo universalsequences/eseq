@@ -101,7 +101,9 @@
         push-items
         pending-push-items
         push-selection-rect
-        push-lane-action)
+        push-lane-action
+        toggle-automation!
+        automation-action)
 
 ;; ── View state (`:key ()` singletons) ──────────────────────────────────────
 ;; Every fast-changing surface a lane draws is a field bound with #': scroll
@@ -321,7 +323,10 @@
 ;; One cell (~20 px at the default scale) between ruler/loop chrome and the
 ;; scene lane. The transport-start triangle lives in this gutter.
 (def cursor-gutter-height 0.5)
-(def scene-lane-height 4.35)
+;; Scenes are the arrangement's locators: one slim labeled bar per scene
+;; change, right under the ruler and its loop brace.
+(def scene-bar-height 1.15)
+(def scene-lane-height (+ header-height scene-bar-height))
 ;; The gutter is the bottom of `header-height`, not on top of it: the scene
 ;; clips start right below.
 (def scene-ruler-band-height header-height)
@@ -331,6 +336,7 @@
 (def collapsed-lane-height 1.75)
 (def lane-resize-step 0.75)
 (def track-lane-height 3.25)
+(def automation-lane-height 3.0)
 (def max-lane-height 16.0)
 ;; Timeline borders are drawn inside the widget, in physical pixels, without
 ;; changing row pitch or the shared ruler/grid alignment. Lanes that stack
@@ -486,25 +492,6 @@
                 (resize-lane! t (get s :start) (get s :restore) rows))
         :end (lambda (e s) (set! h.resizing 0))))))
 
-;; Scene row header icon: three scene pads, styled after the transport's.
-(defwidget arr-scene-icon
-  :width 2.4 :height 1.0
-  :shader
-  (let ((pw (* 0.25 width))
-        (ph 0.56)
-        (rad 0.18)
-        (step (* 0.62 width))
-        (c-lit (rgba 0.05 0.05 0.07 0.95))
-        (c-mid (rgba 0.05 0.05 0.07 0.55))
-        (c-dim (rgba 0.05 0.05 0.07 0.28)))
-    (sdf/layer
-      (sdf/fill (sdf/translate (- step) 0.0 (sdf/rounded-rect pw ph rad))
-        (material :color c-lit))
-      (sdf/fill (sdf/rounded-rect pw ph rad)
-        (material :color c-mid))
-      (sdf/fill (sdf/translate step 0.0 (sdf/rounded-rect pw ph rad))
-        (material :color c-dim)))))
-
 ;; Scene push row header icon: a source orb melting along a thread into a
 ;; glowing target orb, styled after the transport's `scene-morph-bg`.
 (defwidget arr-scene-push-icon
@@ -548,6 +535,35 @@
         (stroke (- (sqrt (+ (* du du) (* dv dv))) 0.085)))
     (sdf/fill stroke
       (material :color (rgba 0.08 0.08 0.10 (if hit/hover 1.0 0.80))))))
+
+;; An automation lane's toggle: a ramp between two breakpoints, light on
+;; a dark tile while the lane shows. Its three segments are drawn by true
+;; distance, as the chevron's are, so the strokes stay even and sharp.
+(defwidget arr-automation-icon
+  :width 1.9 :height 0.95
+  :state (shown)
+  :shader
+  (let ((ends (max (- (abs x) 0.64) 0.0))
+        (inner (max (- 0.26 (abs x)) 0.0))
+        (side (if (> x 0.0) -0.30 0.30))
+        (dx (+ ends inner))
+        (dy (- y side))
+        (flat (sqrt (+ (* dx dx) (* dy dy))))
+        ;; the rise, from (-0.26, 0.30) to (0.26, -0.30)
+        (h (clamp (/ (+ (* 0.52 (+ x 0.26)) (* -0.60 (- y 0.30))) 0.6304) 0.0 1.0))
+        (rx (- (+ x 0.26) (* 0.52 h)))
+        (ry (- (- y 0.30) (* -0.60 h)))
+        (rise (sqrt (+ (* rx rx) (* ry ry))))
+        (nx (- (abs x) 0.26))
+        (node (- (sqrt (+ (* nx nx) (* dy dy))) 0.21))
+        (glyph (min node (- (min flat rise) 0.085)))
+        (tone (if (> shown 0.5) 0.96 0.08))
+        (ink (if (> shown 0.5) 1.0 (if hit/hover 1.0 0.80))))
+    (sdf/layer
+      (sdf/fill (sdf/rounded-rect (* 0.92 width) (* 0.92 height) 0.30)
+        (material :color (rgba 0.09 0.09 0.11 (if (> shown 0.5) 0.88 0.0))))
+      (sdf/fill glyph
+        (material :color (rgba tone tone tone ink))))))
 
 (def lane-collapse-toggle (t)
   (let ((h (arr-lane t.tid)))
@@ -1361,7 +1377,9 @@
 ;; A visible row's height in cells (rack rows keep the stock lane height).
 (def row-item-height (item)
   (if (= (get item :rack) nil)
-    (lane-height-for (track (get item :track)))
+    (let ((t (track (get item :track))))
+      (+ (lane-height-for t)
+        (if (and t t.automation-open) automation-lane-height 0)))
     track-lane-height))
 
 ;; The row a drag lands on that started at the middle of row `ordinal` and
@@ -1528,7 +1546,9 @@
 
 ;; The push lane's own selection (picked pushes, a swept range) yields to
 ;; any other selection gesture, as the lanes' selections yield to it.
+;; The automation lanes' swept range goes with it.
 (def drop-push-selection! ()
+  (set! arr-automation.track -1)
   (set! arr-push.selected '())
   (set! arr-push.range nil))
 
@@ -1568,6 +1588,31 @@
   (set! arr-select.scenes (real-scene-ids (get event :ids)))
   (release-selection!)
   (set-cursor (get event :time) -1))
+
+;; Play the arrangement from `beat`, restarting it when it already runs.
+;; While recording it only moves the cursor: a restart would end the take.
+(def play-from (beat)
+  (set-cursor beat -1)
+  (unless (and transport.playing transport.recording)
+    (when transport.playing (set! transport.playing false))
+    (set! transport.playing true)))
+
+;; Go to the scene bar before or after the playhead (the edit cursor while
+;; stopped): play on from it, or just put the cursor there. "Before" goes to
+;; the start of the current bar first, unless it only just began.
+(def scene-jump-slack 1)
+
+(def jump-scene (forward)
+  (let ((at (if transport.playing song.position (or arr-view.cursor-time 0)))
+        (slack (if transport.playing scene-jump-slack 0))
+        (starts (map |span| span.start song.spans))
+        (ahead (filter |beat| (> beat at) starts))
+        (behind (filter |beat| (< beat (- at slack)) starts))
+        (beat (if forward
+                (first ahead)
+                (if (empty? behind) 0 (nth behind (- (len behind) 1))))))
+    (unless (= beat nil)
+      (if transport.playing (play-from beat) (set-cursor beat -1)))))
 
 (def scene-clear-selection (event)
   (set! arr-select.rect nil)
@@ -1610,6 +1655,10 @@
       (scene-clear-selection event)
       :set-cursor
       (set-cursor (get event :time) -1)
+      ;; An item's id is its scene event's beat; a captured launch has none.
+      :double-click-item
+      (let ((ids (real-scene-ids (get event :ids))))
+        (unless (empty? ids) (play-from (first ids))))
       :loop-brace
       (loop-brace-drag event)
       :finish-loop-brace
@@ -2394,6 +2443,9 @@
     :item-tint-bright eseq.seq-core-state/arrangement-bright-clips
     :item-corner-radius clip-corner-radius
     :item-color :scene-clip-bg
+    ;; The whole bar is a title strip: drag it anywhere, double-click plays.
+    :collapsed true
+    :double-click-items true
     :loop-brace true
     :loop-start #'arr-view.loop-start
     :loop-end #'arr-view.loop-end
@@ -2449,6 +2501,11 @@
 (def push-lane-height 2.5)
 ;; The shortest a push resizes to, in beats (the ghost clamps to it).
 (def push-min-length 0.25)
+
+;; The range swept in an automation lane: its track's tid, or -1.
+(def-kind arr-automation
+  :key ()
+  :state ((track -1) (start 0) (end 0)))
 
 (def-kind arr-push
   :key ()
@@ -2714,6 +2771,16 @@
                 (box :width 0.1 :height 1)
                 (box :key icon-key :width 2.0 :height 0.85 :background icon)
                 (label title :font-size 10.5 :color :black :bg :transparent))))))))))
+
+;; The scene bars' header: a quiet name in line with the tracks' slabs. No
+;; card, so the bars read as part of the ruler and not as a lane of clips.
+(def scene-bar-header ()
+  (h-stack :width :fill :height scene-bar-height :gap 0.5 :align :center
+    (box :width 0 :flex 1 :height 1)
+    (box :width (+ header-name-width header-return-width 0.55) :height scene-bar-height :v-align :center
+      (h-stack :gap 0.5 :align :center
+        (box :width 0.1 :height 0.8)
+        (label "Scenes" :font-size 10 :color :dim :bg :transparent)))))
 
 ;; The row: a labeled header with the scene-push icon and the lane. Always
 ;; shown, so the layout does not jump the moment a take records its first push.
@@ -3413,8 +3480,7 @@
     :title-bar-height clip-title-bar-height
     ;; Title-bar double-click opens an existing clip; background double-click
     ;; uses the timeline's standard :finish-create-item action to create an
-    ;; empty take clip. The scene lane deliberately does NOT opt into item
-    ;; double-clicks.
+    ;; empty take clip.
     :double-click-items true
     :item-label-font-size clip-label-font-size
     :item-tint true
@@ -4167,6 +4233,7 @@
       :corner-radius (eseq.seq-core-state/radius header-slab-radius)
       :padding header-slab-pad :v-align :start
       :on-click (lambda (event) (eseq.sequencer/track-click event t))
+      (v-stack :gap 0 :width :fill :align :end
       (h-stack :gap 0.2 :align :center :height header-row-height
         (box :key (str "select-" i)
           :width (- header-name-width 2.8) :height 1
@@ -4191,7 +4258,16 @@
             :color (rgba 0.80 0.80 0.83 1.0)
             :muted-color :black
             :bg :transparent))
-        (lane-collapse-toggle t)))))
+        (lane-collapse-toggle t))
+      (when (> height (+ header-row-height 1.15)) (automation-toggle t))))))
+
+;; Shows or hides the track's automation lane; under the name's disclosure.
+(def automation-toggle (t)
+  (subtree :key (str "arr-automation-toggle-row-" t.tid)
+    (box :key (str "arr-automation-toggle-" t.tid)
+      :width 1.9 :height 0.95
+      :background "arr-automation-icon" :shown (if t.automation-open 1 0)
+      :on-click |e| (toggle-automation! t))))
 
 ;; Arming an audio track with nothing to record shows the I/O section, where
 ;; its input is picked.
@@ -4276,7 +4352,9 @@
 ;; instead of the timeline. Lit in the track's color with the pattern's (or
 ;; session clip's) number while something overrides the lane, and empty while
 ;; the track follows the timeline. Stopped, it shows what Play will do. A
-;; click takes the pattern off, or brings the scene's back.
+;; click takes the pattern off, or brings the scene's back. "A": the track
+;; follows the timeline, but a knob set by hand has replaced its automation;
+;; a click plays the automation again.
 (defwidget arr-override-tile
   :width 2.6 :height 3.25
   :state (lit)
@@ -4290,16 +4368,18 @@
       (first (filter |c| c.active t.cells))))
 
 (def toggle-override! (t)
-  (if (not (= t.overriding 0))
+  (cond
+    ((= t.overriding -2) (set! t.latched false))
     ;; Held: Play leaves the pattern off too.
-    (set! t.held true)
-    (let ((c (scene-cell t)))
-      (when c
-        ;; Only the hold kept Play from launching it: Play still will.
-        (if (and song.play-launches t.held)
-          (set! t.held false)
-          (host-command "launch-track-pattern"
-            (dict :track t.index :pattern-id c.pid :quantize (eseq.kinds/launch-quantize))))))))
+    ((not (= t.overriding 0)) (set! t.held true))
+    (else
+      (let ((c (scene-cell t)))
+        (when c
+          ;; Only the hold kept Play from launching it: Play still will.
+          (if (and song.play-launches t.held)
+            (set! t.held false)
+            (host-command "launch-track-pattern"
+              (dict :track t.index :pattern-id c.pid :quantize (eseq.kinds/launch-quantize)))))))))
 
 (def override-tile (t height)
   (subtree :key (str "arr-override-" t.tid)
@@ -4314,7 +4394,7 @@
         :lit (if lit 1 0)
         :h-align :center :v-align :center
         :on-click (lambda (event) (toggle-override! t))
-        (label (if lit (if (< playing 0) "–" (str playing)) (if coming (str coming.pid) ""))
+        (label (if lit (cond ((= playing -2) "A") ((< playing 0) "–") (else (str playing))) (if coming (str coming.pid) ""))
           :font-size 11 :color (if lit :black :dim) :bg :transparent)))))
 
 ;; A full-height meter and two columns of cells:
@@ -4442,6 +4522,117 @@
         (h-stack :width 0 :flex 1 :align :start :gap 0
           (track-lane i t top?))))))
 
+;; ── Automation lanes (docs/arrangement-automation-spec.md §6) ──
+;; One per track, under it: the parameter last touched on the track, or
+;; picked in the lane's header. The host holds which are shown, and sends
+;; what they draw as `t.automation`.
+(def toggle-automation! (t)
+  (host-command "automation-show" (dict :track t.index :open (not t.automation-open))))
+
+(views/def-saved-state "eseq.arrangement.automation"
+  (lambda () (map |t| t.tid (filter |t| t.automation-open (tracks))))
+  (lambda (tids)
+    (host-command "automation-restore" (dict :ids (if (list? tids) tids '())))))
+
+(def automation-picker (t)
+  (let ((options (or t.automation-options '()))
+        (automated (filter |o| (get o :automated) options))
+        (rest (filter |o| (not (get o :automated)) options))
+        (section (lambda (title items)
+                   (if (empty? items) '() (cons title (map |o| (get o :label) items)))))
+        (first-section (section "Automated" automated)))
+    (dropdown :key (str "arr-automation-param-" t.tid)
+      :focusable false
+      :width :fill :height 1.15 :font-size 9.5
+      :badge false :bg-color :transparent :border-color :transparent
+      :text-color :fg :chevron-color :dim
+      :value (if t.automation (get t.automation :label) "Nothing to automate")
+      :options (append first-section (section "Parameters" rest))
+      :headers (append (if (empty? automated) '() '(0))
+                 (if (empty? rest) '() (list (len first-section))))
+      :filterable true
+      :on-change |label| (host-command "automation-pick" (dict :track t.index :label label)))))
+
+(def automation-header (t)
+  (box :width (header-width) :height automation-lane-height :padding header-inset
+    (h-stack :width :fill :height :fill :gap 0 :align :center
+      (box :width 0 :flex 1 :height 1)
+      (box :width (+ header-name-width header-return-width 0.55) :height 1.3
+        :background-color :mixer-control-bg
+        :corner-radius (eseq.seq-core-state/radius header-slab-radius)
+        :v-align :center
+        (automation-picker t)))))
+
+(def automation-action (t event)
+  (cond
+    ((view-action? event) (view-action event))
+    ((= event.type :select-range)
+     (do
+       (drop-other-selections!)
+       (when (> (get event :end) (get event :start))
+         (set! arr-automation.start (get event :start))
+         (set! arr-automation.end (get event :end))
+         (set! arr-automation.track t.tid))))
+    ((= event.type :delete-range)
+     (do
+       (set! arr-automation.track -1)
+       (host-command "automation-edit"
+         (dict :track t.index :type :clear
+           :start arr-automation.start :end arr-automation.end))))
+    ((or (= event.type :add-point) (= event.type :move-point) (= event.type :delete-point))
+     (host-command "automation-edit" (merge event :track t.index)))
+    (else nil)))
+
+(def automation-lane (t)
+  (let ((shown t.automation))
+    (curve-lane :key (str "arr-automation-" t.tid)
+      :width 0 :flex 1 :height automation-lane-height
+      :focusable true
+      :sidebar-width 0 :header-height 0
+      :border-top-color :transparent
+      :border-bottom-color lane-border-bottom-color
+      :border-width lane-border-width
+      :scroll-passthrough :vertical
+      :time-ruler (dict :mode :bars-beats :beats-per-bar beats-per-bar)
+      :grid-density grid-density
+      :fine-grid true
+      :background-color timeline-background-color
+      :loop-visible false
+      :spans (if shown (get shown :spans) '())
+      :base (if shown (get shown :base) '())
+      :min (if shown (get shown :min) 0)
+      :max (if shown (get shown :max) 1)
+      :shape (if shown (get shown :shape) :linear)
+      :choices (if shown (get shown :choices) '())
+      :unit (if shown (get shown :unit) "")
+      :display-scale (if shown (get shown :scale) 1)
+      :display-offset (if shown (get shown :offset) 0)
+      :color t.color
+      :selection-rect
+        (when (= arr-automation.track t.tid)
+          (dict :time-a arr-automation.start :time-b arr-automation.end :lane-a 0 :lane-b 0))
+      :playhead-time #'song.position
+      :view-start #'arr-view.start
+      :view-duration #'arr-view.duration
+      :zoom-min-duration min-view-duration
+      :zoom-max-duration max-view-duration
+      :magnify-sensitivity arrangement-pinch-zoom
+      :content-length #'arr-view.content-length
+      :open-ended true
+      :snap snap
+      :resize-snap :grid
+      :scroll-mode :smooth
+      :on-action |event| (automation-action t event))))
+
+(def automation-row (t)
+  (box :width :fill :border-color :bg :border-width 3
+    (h-stack :width :fill :align :start :gap 0
+      (subtree :key (str "arr-automation-header-" t.tid)
+        (automation-header t))
+      (subtree :key (str "arr-automation-lane-" t.tid)
+        (h-stack :width 0 :flex 1 :align :start :gap 0
+          (automation-lane t))))))
+
 ;; The visible tracks' rows, keyed by track so a reorder moves them, with a
 ;; rack row above each clip-bearing rack's first member.
 (def track-rows ()
@@ -4459,7 +4650,9 @@
             (if (= t nil)
               (nothing)
               (subtree :key (str "arr-track-" t.tid)
-                (track-row i t (= idx 0) prev-t)))))))))
+                (v-stack :width :fill :gap 0
+                  (track-row i t (= idx 0) prev-t)
+                  (when t.automation-open (automation-row t)))))))))))
 
 ;; The step tile hides the global status line, so song-primitive rejections
 ;; (including "song editing is unavailable during arrangement capture")
@@ -4597,7 +4790,7 @@
                 (arrangement-return-button)))
             (box :key "scene-row-header"
               :width :fill :height scene-row-band-height
-              (lane-card scene-row-band-height "arr-scene-icon" "arr-scene-icon" "Scenes"))))
+              (scene-bar-header))))
         (subtree :key "arr-scene-row-lane"
           (h-stack :width 0 :flex 1 :align :start :gap 0
             (scene-lane)))))
@@ -4632,6 +4825,8 @@
 (def arrangement-region-copy-key () (song-region-copy))
 (def arrangement-region-paste-key () (song-region-paste))
 (def arrangement-region-duplicate-key () (song-region-duplicate))
+(def arrangement-previous-scene-key () (jump-scene false) true)
+(def arrangement-next-scene-key () (jump-scene true) true)
 (def arrangement-audio-mute-key () (audio-toggle-mute-selected))
 (def arrangement-audio-reverse-key () (audio-toggle-reverse-selected))
 (def arrangement-audio-consolidate-key () (audio-consolidate-selected))
@@ -4665,6 +4860,8 @@
 (mode-bind-key "arrangement-mode" "C-d" "arrangement-region-duplicate-key")
 (mode-bind-key "arrangement-mode" "s-j" "arrangement-audio-consolidate-key")
 (mode-bind-key "arrangement-mode" "C-j" "arrangement-audio-consolidate-key")
+(mode-bind-key "arrangement-mode" "M-LEFT" "arrangement-previous-scene-key")
+(mode-bind-key "arrangement-mode" "M-RIGHT" "arrangement-next-scene-key")
 (mode-bind-key "arrangement-mode" "0" "arrangement-audio-mute-key")
 (mode-bind-key "arrangement-mode" "r" "arrangement-audio-reverse-key")
 (mode-bind-key "arrangement-mode" "," "arrangement-audio-nudge-left-key")

@@ -494,6 +494,33 @@ impl SequencerState {
         self.audio_session_overrides.store(mask, Ordering::Release);
     }
 
+    /// The p-lock `plock_at` reads that is in force on `track` at `step`: the
+    /// step's own, else the nearest one before it (around the loop) with no
+    /// trigger in between, since a trigger without its own returns the param
+    /// to its base.
+    pub fn held_plock_value(
+        &self,
+        track: usize,
+        step: usize,
+        mut plock_at: impl FnMut(usize) -> Option<f32>,
+    ) -> Option<f32> {
+        let num_steps = (self.pattern.track_params.get(track)?)
+            .get_num_steps()
+            .clamp(1, crate::sequencer::MAX_STEPS);
+        let pattern = self.pattern.patterns.get(track)?;
+        let mut s = step % num_steps;
+        for _ in 0..num_steps {
+            if let Some(value) = plock_at(s) {
+                return Some(value);
+            }
+            if pattern.is_active(s) {
+                return None;
+            }
+            s = if s == 0 { num_steps - 1 } else { s - 1 };
+        }
+        None
+    }
+
     /// Every track that does not follow the arrangement: MIDI lanes a launch
     /// latched and audio tracks a session clip plays on.
     pub fn arrangement_override_mask(&self) -> u64 {

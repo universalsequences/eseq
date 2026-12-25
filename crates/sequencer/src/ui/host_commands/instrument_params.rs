@@ -73,6 +73,17 @@ pub(super) fn handle(
                                 "Edit neural override",
                             );
                         }
+                        if !wrote_neural_plock
+                            && neural_selection.is_empty()
+                            && automate_param_edit(
+                                app,
+                                ctx.shared,
+                                track,
+                                &[(PrintTarget::Instrument { param_idx }, stored)],
+                            )
+                        {
+                            return;
+                        }
                         let print_gesture = !wrote_neural_plock
                             && neural_selection.is_empty()
                             && selected_steps.lock().unwrap().is_empty()
@@ -447,6 +458,10 @@ pub(super) fn handle(
                                 .min()
                                 .and_then(|step| slot.plocks.get(step, param_idx))
                         })
+                        .or_else(|| {
+                            let target = app.instrument_automation_target(track, param_idx)?;
+                            app.automated_value(track, &target)
+                        })
                         .unwrap_or(default);
                         let next = desc.clamp(if current > 0.5 { 0.0 } else { 1.0 });
                         let neural_history_before = (!neural_selection.is_empty())
@@ -469,6 +484,13 @@ pub(super) fn handle(
                         }
                         if wrote_neural_plock {
                             // The override shows through the param's value.
+                        } else if automate_param_edit(
+                            app,
+                            ctx.shared,
+                            track,
+                            &[(PrintTarget::Instrument { param_idx }, next)],
+                        ) {
+                            // It shows through the param's value too.
                         } else if selected.is_empty() {
                             app::apply_command(
                                 &mut app,
@@ -533,7 +555,14 @@ pub(super) fn handle(
                                     "Edit neural override",
                                 );
                             }
-                            if !wrote_neural_plock {
+                            if !wrote_neural_plock
+                                && !automate_param_edit(
+                                    app,
+                                    ctx.shared,
+                                    track,
+                                    &[(PrintTarget::Instrument { param_idx }, value)],
+                                )
+                            {
                                 app::apply_command(
                                     &mut app,
                                     app::AppCommand::SetInstrumentParam {

@@ -158,7 +158,11 @@ pub use crate::groove::{
 //       to save when the arrangement used one. Older builds would drop them,
 //       and cannot resolve the arrangement clips naming them, so they must
 //       refuse the file.
-const PROJECT_FILE_VERSION: u32 = 25;
+//  26 - arrangement automation (docs/arrangement-automation-spec.md):
+//       `ProjectArrangement::automation` holds the automated parameters.
+//       Older files have none. Older builds would drop it on the next save,
+//       so they must refuse the file.
+const PROJECT_FILE_VERSION: u32 = 26;
 
 /// The first file version whose `track_sounds` is the lane's loaded sound in
 /// either view (version history entry 22).
@@ -6211,6 +6215,7 @@ mod tests {
             audio_sources: std::collections::BTreeMap::new(),
             next_audio_source_id: 0,
             push_lane: Vec::new(),
+            automation: Vec::new(),
         }
     }
 
@@ -6493,6 +6498,7 @@ mod tests {
         audio_sources: std::collections::BTreeMap::new(),
         next_audio_source_id: 0,
         push_lane: Vec::new(),
+        automation: Vec::new(),
         };
 
         let migrated = migrate_legacy_backdrops(&v5, &scenes).expect("migrates");

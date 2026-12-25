@@ -152,6 +152,8 @@ With Record and Play on and **no steps selected**, hold a control and move it. W
 
 Printing stops when you release the control, stop the transport, turn off Record, or select another track. The pattern's base values do not change.
 
+A pass recorded in the arrangement view does this differently: instrument, audio effect, rack macro, volume, pan and send moves are written as automation on the timeline instead of p-locks. See [Automation](arrangement#automation).
+
 ## Roll
 
 With **ROLL** on in the transport (the `;` key), a held key repeats on every armed track at the roll rate instead of sounding once. Keys `1` to `8` choose the rate: 1/4, 1/4 triplet, 1/8, 1/8 triplet, 1/16, 1/16 triplet, 1/32 and 1/32 triplet. The first hit falls on the next line of the roll grid, and with the transport stopped a held key stays silent until Play. During a recording pass every audible hit is written as a step on the roll grid, without record quantization.

@@ -16,6 +16,7 @@ use crate::layout::{Constraints, LayoutNode, MeasureCtx, Rect, Size, f64_to_f32,
 use crate::theme;
 use crate::vm::Value;
 
+pub(super) mod curve_lane;
 mod fades;
 mod loop_brace;
 
@@ -1449,7 +1450,7 @@ fn build_primitives(
     node: &LayoutNode,
     viewport: super::WidgetViewport,
 ) -> Vec<GpuPrimitive> {
-    if node.widget_type != "timeline" {
+    if !matches!(node.widget_type.as_str(), "timeline" | "curve-lane") {
         return Vec::new();
     }
 
@@ -2334,7 +2335,13 @@ fn build_primitives(
                         text: label.clone(),
                         font_size: view.item_label_font_size,
                         scale: 1.0,
-                        fg: label_color,
+                        // A collapsed item is all body, so a selected one's
+                        // name sits on the lit color.
+                        fg: if view.collapsed && selected && view.item_tint {
+                            lit_ink
+                        } else {
+                            label_color
+                        },
                         bg: if view.collapsed { body_color } else { item_color },
                         face: crate::ui::glyph_atlas::TextFace::Regular,
                         fade_width: 0.0,
@@ -9283,6 +9290,64 @@ mod tests {
             }
         }
         assert_eq!(notes, vec![(false, Some((0.0, 80.0))), (true, Some((80.0, 160.0)))]);
+    }
+
+    /// A selected collapsed item is lit from edge to edge: its name takes
+    /// the ink that reads on that, not the tint's.
+    #[test]
+    fn a_selected_collapsed_tinted_item_keeps_a_readable_name() {
+        let item = map_value_raw(vec![
+            ("id", number_value(1.0)),
+            ("lane", number_value(0.0)),
+            ("start", number_value(0.0)),
+            ("end", number_value(16.0)),
+            ("selected", bool_value(true)),
+            ("label", Value::String("Drop".to_string())),
+            ("color", list_value_raw(vec![number_value(0.55), number_value(0.6), number_value(0.7)])),
+        ]);
+        let props = HashMap::from([
+            ("items".to_string(), list_value_raw(vec![item])),
+            ("item-tint".to_string(), bool_value(true)),
+            ("collapsed".to_string(), bool_value(true)),
+            ("title-bar-height".to_string(), number_value(1.0)),
+            ("header-height".to_string(), number_value(0.0)),
+            ("view-start".to_string(), number_value(0.0)),
+            ("view-duration".to_string(), number_value(16.0)),
+        ]);
+        let node = LayoutNode {
+            widget_id: 1,
+            stable_widget_id: None,
+            subtree_root_id: None,
+            parent_subtree_root_id: None,
+            stable_key: None,
+            widget_type: "timeline".to_string(),
+            rect: Rect { row: 0.0, col: 0.0, width: 160.0, height: 1.15 },
+            props,
+            children: Vec::new(),
+            focusable: false,
+            animation: Default::default(),
+        };
+        let viewport = WidgetViewport {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            vp_w: 1920.0,
+            vp_h: 1080.0,
+            time_seconds: 0.0,
+            focused_widget_id: None,
+            focused_branch: false,
+            overlay_viewport_bottom: 12.0,
+            scroll_top: 0.0,
+            scroll_left: 0.0,
+            inherited_hover: false,
+        };
+        let ink = build_primitives(&node, viewport)
+            .into_iter()
+            .find_map(|primitive| match primitive {
+                GpuPrimitive::ProportionalText(text) if text.text == "Drop" => Some(text.fg),
+                _ => None,
+            })
+            .expect("the item's name");
+        assert!(contrast_ratio(ink, SELECTED_ITEM_BODY_COLOR) >= ITEM_INK_CONTRAST);
     }
 
     #[test]

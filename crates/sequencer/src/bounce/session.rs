@@ -227,6 +227,10 @@ impl PreparedExport {
         app.sample_analysis.require_complete().map_err(io::Error::other)?;
         app.publish_all_sampler_analysis_runtime();
         publish_instance_sequencers(&app, &engine.state)?;
+        // Each block is scheduled before its controls run, so what a control
+        // pass schedules (automation, recorded pushes) must reach the end of
+        // the block after it.
+        engine.state.set_scheduler_lookahead_samples(2 * engine.block_size as u64);
         app.start_bounce_playback(options.selection.map(|(_, end)| end).unwrap_or(end_beat))
             .map_err(io::Error::other)?;
         let latency = unsafe { app.prepare_bounce_latency() }.map_err(io::Error::other)?;
@@ -295,7 +299,7 @@ impl PreparedExport {
                         if !outcome.errors.is_empty() { return Err(io::Error::other(outcome.errors.join("; "))); }
                         app.mirror_song_row_applied(&row).map_err(io::Error::other)?;
                     }
-                    app.drive_arrangement_scene_push_at_sample(control_frame);
+                    app.drive_arrangement_params_at_sample(control_frame);
                     let outcome = app.drain_due_mixer_controls(control_frame);
                     if !outcome.errors.is_empty() { return Err(io::Error::other(outcome.errors.join("; "))); }
                     let installed = unsafe { app.prepare_bounce_latency() }.map_err(io::Error::other)?;

@@ -298,6 +298,7 @@ pub(super) struct ParamBits {
     pub(super) locked: ObservedMask,
     pub(super) overridden: ObservedMask,
     pub(super) has_locks: ObservedMask,
+    pub(super) automated: ObservedMask,
     pub(super) text: ObservedMask,
     pub(super) printing: ObservedMask,
     pub(super) visible: ObservedMask,
@@ -348,6 +349,7 @@ pub(super) static PARAM_BITS: LazyLock<ParamBits> = LazyLock::new(|| ParamBits {
     locked: PARAM_LIVE.bit(f::PARAM_LOCKED),
     overridden: PARAM_LIVE.bit(f::PARAM_OVERRIDDEN),
     has_locks: PARAM_LIVE.bit(f::PARAM_HAS_LOCKS),
+    automated: PARAM_LIVE.bit(f::PARAM_AUTOMATED),
     text: PARAM_LIVE.bit(f::PARAM_TEXT),
     printing: PARAM_LIVE.bit(f::PARAM_PRINTING),
     visible: PARAM_LIVE.bit(f::PARAM_VISIBLE),
@@ -621,6 +623,11 @@ pub(super) fn param_live_fields<'a>(
     }
     if let Some(any) = reading.has_locks {
         emit(f::PARAM_HAS_LOCKS, ParamField::Bool(any));
+    }
+    if mask & bits.automated != 0 {
+        let key = device.device.macro_key(&sources.state, &[], device.owner, index);
+        let automated = key.is_some_and(|key| shared.borrow().automated.contains(&key));
+        emit(f::PARAM_AUTOMATED, ParamField::Bool(automated));
     }
     if let Some(locks) = &reading.step_locks {
         // `(step value)` rows, the value in display units (the tracker's

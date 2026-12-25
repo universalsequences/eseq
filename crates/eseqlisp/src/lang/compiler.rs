@@ -570,6 +570,7 @@ fn is_widget_name(name: &str) -> bool {
             | "xy-pad"
             | "drum-pad"
             | "automation-lane"
+            | "curve-lane"
             | "color-picker"
             | "preview"
             | "clip-overview"

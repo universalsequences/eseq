@@ -61,7 +61,7 @@ pub(super) fn paint_bounds(node: &LayoutNode, viewport: WidgetViewport, backgrou
             height: (bounds.row + bounds.height).max(paint.row + paint.height) - row };
     }
     // Reserve every declared indicator, even while a reactive flag is off.
-    let dots = ["macro-owned", "plock-any"].iter().filter(|prop| node.props.contains_key(**prop)).count();
+    let dots = ["macro-owned", "plock-any", "automated"].iter().filter(|prop| node.props.contains_key(**prop)).count();
     if dots > 0 {
         let outer = super::ui_design_px(STATE_DOT_OUTER_PX);
         let margin = super::ui_design_px(STATE_DOT_MARGIN_PX);
@@ -294,7 +294,7 @@ name) (label detail :color :dim)))"
     }
 
     fn bindable_props(&self) -> &'static [&'static str] {
-        &["selected", "muted", "macro-owned", "plock-any"]
+        &["selected", "muted", "macro-owned", "plock-any", "automated"]
     }
 
     fn completion_props(&self) -> &'static [&'static str] {
@@ -308,7 +308,7 @@ name) (label detail :color :dim)))"
             "capture-pointer", "hidden-drag", "cursor", "focusable", "focus-decoration", "focus-color",
             "key", "on-click", "on-right-click",
             "on-double-click", "on-drag", "on-drop", "on-mouse-down", "on-mouse-up",
-            "drop-types", "drop-meta", "macro-owned", "plock-any",
+            "drop-types", "drop-meta", "macro-owned", "plock-any", "automated",
         ]
     }
 
@@ -906,11 +906,12 @@ name) (label detail :color :dim)))"
 
         // Corner state dots. `macro-owned` marks a param a macro drives;
         // `plock-any` (bead eseq-yr6w) marks a param that has at least one
-        // p-lock somewhere in the pattern. Both can be true at once, so the
-        // p-lock dot steps one slot to the right when the macro dot is there.
+        // p-lock somewhere in the pattern; `automated` one the arrangement
+        // automates. They can be true at once: the dots sit side by side.
         let macro_owned = box_state_active(&node.props, "macro-owned");
         let plock_any = box_state_active(&node.props, "plock-any");
-        if macro_owned || plock_any {
+        let automated = box_state_active(&node.props, "automated");
+        if macro_owned || plock_any || automated {
             let outer_px = super::ui_design_px(STATE_DOT_OUTER_PX);
             let inner_px = super::ui_design_px(8.0);
             let margin_px = super::ui_design_px(STATE_DOT_MARGIN_PX);
@@ -935,11 +936,13 @@ name) (label detail :color :dim)))"
             if macro_owned {
                 push_dot(0.0, Color::rgba(0.12, 0.95, 0.38, 1.0));
             }
+            let mut slot = if macro_owned { 1.0 } else { 0.0 };
             if plock_any {
-                push_dot(
-                    if macro_owned { 1.0 } else { 0.0 },
-                    crate::theme::WIDGET_PLOCK_ACCENT(),
-                );
+                push_dot(slot, crate::theme::WIDGET_PLOCK_ACCENT());
+                slot += 1.0;
+            }
+            if automated {
+                push_dot(slot, Color::rgba(0.95, 0.33, 0.30, 1.0));
             }
         }
 
@@ -1014,7 +1017,7 @@ mod tests {
             scroll_left: 0.0,
             inherited_hover: false,
         };
-        for prop in ["macro-owned", "plock-any"] {
+        for prop in ["macro-owned", "plock-any", "automated"] {
             node.props.clear();
             node.props.insert(prop.to_string(), Value::Number(1.0));
             let primitives = BOX_WIDGET.build_primitives("box", &node, viewport);

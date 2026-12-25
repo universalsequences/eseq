@@ -24,10 +24,15 @@ pub(super) const COMMANDS: &[&str] = &[
 /// Set `track`'s own send level to `bus` (adding the send when missing).
 fn set_track_send_base(
     app: &mut app::App,
+    shared: &SharedHandles,
     track: usize,
     bus: sequencer::sequencer::BusId,
     amount: f32,
 ) {
+    let target = sequencer::process::ParamTarget::BusSend { bus: bus.0 };
+    if crate::step_print::automate_edit(app, shared, track, &[(target, amount)]) {
+        return;
+    }
     let mut sends = app.state.pattern.track_params[track].sends();
     if let Some(send) = sends.iter_mut().find(|send| send.destination == bus) {
         send.amount = amount;
@@ -322,7 +327,7 @@ pub(super) fn handle(
                     };
                     let has_selection = !selected.is_empty();
                     if !has_selection {
-                        set_track_send_base(app, track, bus_id, amount);
+                        set_track_send_base(app, ctx.shared, track, bus_id, amount);
                     } else {
                         // A zero baseline still needs a persistent graph edge so the
                         // realtime scheduler can address this destination at a lock.
@@ -394,7 +399,7 @@ pub(super) fn handle(
                 )));
                 return;
             }
-            set_track_send_base(app, track, bus_id, amount as f32);
+            set_track_send_base(app, ctx.shared, track, bus_id, amount as f32);
             let rt = editor.runtime_mut();
             rt.run_reactive_cycle();
             editor.refresh_runtime_side_effects();

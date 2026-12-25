@@ -236,6 +236,10 @@ pub struct ArrangementClipboard {
     /// Paste registers each source into the target arrangement and remaps its
     /// `AudioSourceId` onto the pasted regions.
     pub audio_sources: Vec<(crate::sequencer::AudioSourceId, crate::sequencer::AudioSourceMeta)>,
+    /// Every track the rectangle covers → its automation there. A track with
+    /// none still appears, so paste clears the destination's. Empty for a
+    /// clip copied from outside the arrangement, which leaves it alone.
+    pub automation: Vec<(usize, Vec<crate::sequencer::AutomationLane>)>,
 }
 
 impl ArrangementClipboard {
@@ -437,6 +441,22 @@ impl App {
             .collect()
     }
 
+    /// The tracks whose automation a region edit takes along: those it
+    /// covers, and the members of every rack whose lane it covers.
+    fn region_automation_tracks(
+        &self,
+        region: &SongRegionSelection,
+        scenes: &ProjectScenes,
+    ) -> Vec<usize> {
+        let mut tracks = self.region_tracks(region);
+        for group_id in self.region_racks(region) {
+            tracks.extend(crate::app::arr_edit::rack_clip_tracks(scenes, group_id));
+        }
+        tracks.sort_unstable();
+        tracks.dedup();
+        tracks
+    }
+
     /// Advance a lane source's offset by `delta_beats` of playback, in the
     /// source's own step domain: patterns wrap at the pattern length, takes
     /// advance linearly and never wrap (takes spec 6.1/7.4).
@@ -565,6 +585,9 @@ impl App {
         if tracks.is_empty() && racks.is_empty() && audio.is_empty() {
             return Err("The selected region covers no existing track".to_string());
         }
+        let automation = (self.region_automation_tracks(&region, &scenes).into_iter())
+            .map(|track| (track, arrangement.track_automation_in(track, start_beat, end_beat)))
+            .collect();
         let len_beats = end_beat - start_beat;
         // Scene-lane regions carry the scene lane too (lane spec 8). The
         // leading entry restates the scene marked at the region's start, so
@@ -600,6 +623,7 @@ impl App {
             racks,
             audio,
             audio_sources: Vec::new(),
+            automation,
         })
     }
 
@@ -817,6 +841,9 @@ impl App {
             for (track, _) in &clipboard.audio {
                 ripple_audio_lane_right(&mut arrangement, *track, insert_beat, len_beats, spb)?;
             }
+            for (track, _) in &clipboard.automation {
+                arrangement.ripple_track_automation_right(*track, insert_beat, len_beats)?;
+            }
             if covers_every_track {
                 for event in &mut arrangement.scene_lane {
                     if event.start_beat >= insert_beat && event.start_beat > 0.0 {
@@ -934,6 +961,9 @@ impl App {
             let spb = self.seconds_per_beat();
             for (track, _) in &clipboard.audio {
                 arrangement.occlude_audio_span(*track, source_start, source_end, spb)?;
+            }
+            for (track, _) in &clipboard.automation {
+                arrangement.occlude_track_automation(*track, source_start, source_end)?;
             }
             // A scene-lane region moves its scene events too, restoring what
             // governed the vacated span's end so nothing after it changes.
@@ -1149,6 +1179,11 @@ impl App {
                 pasted.start_beat += dest_beat;
                 pasted.end_beat += dest_beat;
                 arrangement.insert_audio_region_sorted(target_track, pasted);
+            }
+        }
+        for (track, lanes) in &clipboard.automation {
+            if *track < arrangement.track_lanes.len() {
+                arrangement.paste_track_automation(*track, lanes, dest_beat, clipboard.len_beats)?;
             }
         }
         if clipboard.scene_lane {
@@ -1369,6 +1404,9 @@ impl App {
         let spb = self.seconds_per_beat();
         for track in self.region_tracks(&region).into_iter().filter(|t| self.is_audio_track(*t)) {
             arrangement.occlude_audio_span(track, start_beat, end_beat, spb)?;
+        }
+        for track in self.region_automation_tracks(&region, &scenes) {
+            arrangement.occlude_track_automation(track, start_beat, end_beat)?;
         }
         if cleared == 0 {
             return Err("The selected region covers no existing track".to_string());
@@ -2539,6 +2577,65 @@ mod tests {
         app.set_song_region(SongRegionSelection::new_in_lane(0, 1, 0.0, 8.0, true));
         app.song_region_move(16.0).expect("move");
         assert_eq!(pushes(&app), vec![(10.0, 14.0), (18.0, 22.0)], "lifted and set down");
+    }
+
+    /// Region and clip edits take a track's automation along, on the tracks
+    /// they cover and no others.
+    #[test]
+    fn edits_carry_the_automation_of_their_tracks() {
+        use crate::sequencer::{AutomationShape, ScenePushPoint};
+        let mut app = app_with_scene_change();
+        let target = crate::process::ParamTarget::EffectParam {
+            slot: 0,
+            effect: "Filter".to_string(),
+            param: "cutoff".to_string(),
+            param_id: None,
+        };
+        let named = target.clone();
+        app.edit_arrangement("Automate", |arrangement, _| {
+            for track in 0..2 {
+                let points = vec![ScenePushPoint { beat: 0.0, value: track as f32 + 1.0 }];
+                arrangement.write_automation(track, &named, (2.0, 6.0), points, AutomationShape::Linear)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let spans = |app: &App, track: usize| -> Vec<(f64, f64)> {
+            let arrangement = app.state.committed_arrangement().unwrap();
+            (arrangement.automation_lane(track, &target).into_iter())
+                .flat_map(|lane| lane.spans.iter().map(|span| (span.start_beat, span.end_beat)))
+                .collect()
+        };
+        app.set_song_region(SongRegionSelection::new(0, 0, 0.0, 4.0));
+        app.song_region_duplicate().unwrap();
+        assert_eq!(spans(&app, 0), [(2.0, 4.0), (6.0, 8.0), (8.0, 10.0)], "copied, the rest pushed on");
+        assert_eq!(spans(&app, 1), [(2.0, 6.0)]);
+        undo(&mut app);
+        assert_eq!(spans(&app, 0), [(2.0, 6.0)], "one undo");
+
+        app.set_song_region(SongRegionSelection::new(0, 0, 0.0, 4.0));
+        app.song_region_move(8.0).unwrap();
+        assert_eq!(spans(&app, 0), [(4.0, 6.0), (10.0, 12.0)]);
+        undo(&mut app);
+        app.set_song_region(SongRegionSelection::new(0, 1, 0.0, 4.0));
+        app.song_region_delete().unwrap();
+        assert_eq!([spans(&app, 0), spans(&app, 1)], [[(4.0, 6.0)], [(4.0, 6.0)]]);
+        undo(&mut app);
+
+        app.edit_arrangement("Clip", |arrangement, _| {
+            let source = arrangement.track_lanes[0][0].pattern_id;
+            arrangement.track_lanes[0] = vec![ArrClip::new(ClipId(900), 0.0, 8.0, source)];
+            arrangement.next_clip_id = 901;
+            Ok(())
+        })
+        .unwrap();
+        let clip = app.state.committed_arrangement().unwrap().track_lanes[0][0];
+        app.arr_clip_move(clip.id, clip.start_beat + 1.0).unwrap();
+        assert_eq!(spans(&app, 0), [(3.0, 7.0)]);
+        app.arr_clip_split(clip.id, 5.0).unwrap();
+        assert_eq!(spans(&app, 0), [(3.0, 7.0)], "a split cuts no automation");
+        app.arr_clip_delete(clip.id).unwrap();
+        assert_eq!(spans(&app, 0), [(5.0, 7.0)], "the other half keeps its own");
     }
 
     /// The same rectangle swept in a TRACK lane never touches the scene lane.

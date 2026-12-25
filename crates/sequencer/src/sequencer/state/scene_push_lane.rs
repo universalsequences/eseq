@@ -22,7 +22,7 @@ pub struct ScenePushPoint {
 
 /// Slack for a curve point at its region's end: moving or cutting a region
 /// recomputes its length, which can round just below the point.
-const POINT_ROUNDING: f64 = 1.0e-6;
+pub(super) const POINT_ROUNDING: f64 = 1.0e-6;
 
 /// One push gesture over `[start_beat, end_beat)` toward `target_scene`.
 /// The curve is linear between its points and holds its last value to the
@@ -39,110 +39,134 @@ pub struct ScenePushRegion {
     pub points: Vec<ScenePushPoint>,
 }
 
-impl LaneSpan for ScenePushRegion {
-    fn id(&self) -> ClipId {
-        self.id
-    }
-    fn set_id(&mut self, id: ClipId) {
-        self.id = id;
-    }
-    fn start_beat(&self) -> f64 {
-        self.start_beat
-    }
-    fn end_beat(&self) -> f64 {
-        self.end_beat
-    }
-    fn set_end_beat(&mut self, end: f64) {
-        self.end_beat = end;
-        let length = end - self.start_beat;
-        // Points past the new end can never play; keep the curve's value at
-        // the cut so a later extension holds where it was trimmed.
-        if self.points.iter().any(|point| point.beat > length) {
-            let at_end = self.value_at_offset(length);
-            self.points.retain(|point| point.beat <= length);
-            self.points.push(ScenePushPoint { beat: length, value: at_end });
+/// A lane span carrying a curve of [`ScenePushPoint`]s (`start_beat`,
+/// `end_beat`, `points`): its value over time, and the trims and moves that
+/// keep the curve where it was. One implementation for recorded pushes and
+/// automation; `is_stepped` tells a curve that holds each point's value from
+/// one that ramps between them, by `between`.
+macro_rules! curve_region {
+    ($region:ty) => {
+        impl LaneSpan for $region {
+            fn id(&self) -> ClipId {
+                self.id
+            }
+            fn set_id(&mut self, id: ClipId) {
+                self.id = id;
+            }
+            fn start_beat(&self) -> f64 {
+                self.start_beat
+            }
+            fn end_beat(&self) -> f64 {
+                self.end_beat
+            }
+            fn set_end_beat(&mut self, end: f64) {
+                self.end_beat = end;
+                let length = end - self.start_beat;
+                // Points past the new end can never play; keep the curve's value at
+                // the cut so a later extension holds where it was trimmed.
+                if self.points.iter().any(|point| point.beat > length) {
+                    let at_end = self.value_at_offset(length);
+                    self.points.retain(|point| point.beat <= length);
+                    self.points.push(ScenePushPoint { beat: length, value: at_end });
+                }
+            }
         }
-    }
+
+        impl $region {
+            /// The curve's value `offset` beats after the region's start.
+            pub fn value_at_offset(&self, offset: f64) -> f32 {
+                let Some(first) = self.points.first() else {
+                    return 0.0;
+                };
+                if offset <= first.beat {
+                    return first.value;
+                }
+                let next = self.points.partition_point(|point| point.beat <= offset);
+                let Some(after) = self.points.get(next) else {
+                    return self.points.last().map_or(0.0, |point| point.value);
+                };
+                let before = self.points[next - 1];
+                if self.is_stepped() {
+                    return before.value;
+                }
+                let span = after.beat - before.beat;
+                if span <= 0.0 {
+                    return after.value;
+                }
+                let t = ((offset - before.beat) / span) as f32;
+                self.between(before.value, after.value, t)
+            }
+
+            /// The curve's value at arrangement beat `beat`.
+            pub fn value_at(&self, beat: f64) -> f32 {
+                self.value_at_offset(beat - self.start_beat)
+            }
+
+            /// The part of this region from arrangement beat `beat` on, its curve
+            /// rebased to the new start (`None` when nothing is left).
+            pub fn tail_from(&self, beat: f64) -> Option<Self> {
+                if beat >= self.end_beat {
+                    return None;
+                }
+                let cut = (beat - self.start_beat).max(0.0);
+                let mut points = vec![ScenePushPoint { beat: 0.0, value: self.value_at_offset(cut) }];
+                points.extend(
+                    (self.points.iter())
+                        .filter(|point| point.beat > cut)
+                        .map(|point| ScenePushPoint { beat: point.beat - cut, value: point.value }),
+                );
+                Some(Self { start_beat: beat.max(self.start_beat), points, ..self.clone() })
+            }
+
+            /// This region over `[start, end)` instead, its curve staying where it
+            /// was in time: a later start cuts it there, an earlier one holds the
+            /// first value back to it, and the end trims or holds the same way.
+            pub fn resized(&self, start: f64, end: f64) -> Self {
+                let mut region = if start >= self.start_beat {
+                    self.tail_from(start).unwrap_or_else(|| Self {
+                        start_beat: start,
+                        end_beat: start,
+                        points: vec![ScenePushPoint { beat: 0.0, value: self.value_at(start) }],
+                        ..self.clone()
+                    })
+                } else {
+                    let lead = self.start_beat - start;
+                    let points = (self.points.iter())
+                        .map(|point| ScenePushPoint { beat: point.beat + lead, value: point.value })
+                        .collect();
+                    Self { start_beat: start, points, ..self.clone() }
+                };
+                if end < region.end_beat {
+                    region.set_end_beat(end);
+                } else {
+                    region.end_beat = end;
+                }
+                region
+            }
+
+            /// This region moved to start at `start_beat`, length and curve kept.
+            pub fn moved_to(&self, start_beat: f64) -> Self {
+                Self {
+                    start_beat,
+                    end_beat: start_beat + (self.end_beat - self.start_beat),
+                    ..self.clone()
+                }
+            }
+        }
+    };
 }
+pub(super) use curve_region;
 
 impl ScenePushRegion {
-    /// The push amount `offset` beats after the region's start.
-    pub fn value_at_offset(&self, offset: f64) -> f32 {
-        let Some(first) = self.points.first() else {
-            return 0.0;
-        };
-        if offset <= first.beat {
-            return first.value;
-        }
-        let next = self.points.partition_point(|point| point.beat <= offset);
-        let Some(after) = self.points.get(next) else {
-            return self.points.last().map_or(0.0, |point| point.value);
-        };
-        let before = self.points[next - 1];
-        let span = after.beat - before.beat;
-        if span <= 0.0 {
-            return after.value;
-        }
-        let t = ((offset - before.beat) / span) as f32;
-        before.value + (after.value - before.value) * t
+    const fn is_stepped(&self) -> bool {
+        false
     }
 
-    /// The push amount at arrangement beat `beat`.
-    pub fn value_at(&self, beat: f64) -> f32 {
-        self.value_at_offset(beat - self.start_beat)
-    }
-
-    /// The part of this region from arrangement beat `beat` on, its curve
-    /// rebased to the new start (`None` when nothing is left).
-    pub fn tail_from(&self, beat: f64) -> Option<Self> {
-        if beat >= self.end_beat {
-            return None;
-        }
-        let cut = (beat - self.start_beat).max(0.0);
-        let mut points = vec![ScenePushPoint { beat: 0.0, value: self.value_at_offset(cut) }];
-        points.extend(
-            (self.points.iter())
-                .filter(|point| point.beat > cut)
-                .map(|point| ScenePushPoint { beat: point.beat - cut, value: point.value }),
-        );
-        Some(Self { start_beat: beat.max(self.start_beat), points, ..self.clone() })
-    }
-
-    /// This region over `[start, end)` instead, its curve staying where it
-    /// was in time: a later start cuts it there, an earlier one holds the
-    /// first value back to it, and the end trims or holds the same way.
-    pub fn resized(&self, start: f64, end: f64) -> Self {
-        let mut region = if start >= self.start_beat {
-            self.tail_from(start).unwrap_or_else(|| Self {
-                start_beat: start,
-                end_beat: start,
-                points: vec![ScenePushPoint { beat: 0.0, value: self.value_at(start) }],
-                ..self.clone()
-            })
-        } else {
-            let lead = self.start_beat - start;
-            let points = (self.points.iter())
-                .map(|point| ScenePushPoint { beat: point.beat + lead, value: point.value })
-                .collect();
-            Self { start_beat: start, points, ..self.clone() }
-        };
-        if end < region.end_beat {
-            region.set_end_beat(end);
-        } else {
-            region.end_beat = end;
-        }
-        region
-    }
-
-    /// This region moved to start at `start_beat`, length and curve kept.
-    pub fn moved_to(&self, start_beat: f64) -> Self {
-        Self {
-            start_beat,
-            end_beat: start_beat + (self.end_beat - self.start_beat),
-            ..self.clone()
-        }
+    fn between(&self, from: f32, to: f32, t: f32) -> f32 {
+        from + (to - from) * t
     }
 }
+curve_region!(ScenePushRegion);
 
 /// Drop interior points that the kept curve already reproduces within
 /// `tolerance` (Ramer-Douglas-Peucker), so a gesture sampled every frame
@@ -193,6 +217,9 @@ pub fn thin_scene_push_points(points: &[ScenePushPoint], tolerance: f32) -> Vec<
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScenePushSchedule {
     pub regions: Vec<ScheduledScenePush>,
+    /// The automation about to play, by the same rule and for the same
+    /// reason. Lanes a macro or a held gesture outranks are left out.
+    pub automation: Vec<ScheduledAutomation>,
 }
 
 /// One push region with the params it moves.
@@ -209,8 +236,22 @@ impl ScenePushSchedule {
         Some((push, push.region.value_at(beat)))
     }
 
+    /// The first song beat after `beat` where a scheduled value may jump: a
+    /// push or automation span starting or ending, or a stepped point.
+    pub fn next_edge_after(&self, beat: f64) -> Option<f64> {
+        let pushes =
+            self.regions.iter().flat_map(|push| [push.region.start_beat, push.region.end_beat]);
+        let spans = self.automation.iter().flat_map(|lane| &lane.spans).flat_map(|span| {
+            let steps = span.points.iter().filter(|_| span.shape == AutomationShape::Stepped);
+            [span.start_beat, span.end_beat]
+                .into_iter()
+                .chain(steps.map(|point| span.start_beat + point.beat))
+        });
+        pushes.chain(spans).filter(|edge| *edge > beat).min_by(f64::total_cmp)
+    }
+
     /// The macro table to stamp at song beat `beat`: `live` with every
-    /// scheduled push param replaced by the schedule's value — the region
+    /// scheduled push param and automated param replaced by the schedule's value — the region
     /// playing at `beat` sets it, and outside every region it is dropped so
     /// the row's own value plays. The replay's copy in `live` may lag or
     /// lead the beat being scheduled; the schedule never does.
@@ -225,6 +266,15 @@ impl ScenePushSchedule {
                 table.remove(&param.key);
             }
         }
+        for lane in &self.automation {
+            table.remove(&lane.key);
+        }
+        for lane in &self.automation {
+            if let Some(value) = lane.value_at(beat) {
+                table.insert(lane.key.clone(), value);
+            }
+        }
+        // Last: a push outranks the automation it plays over.
         if let Some((push, amount)) = self.playing_at(beat) {
             for param in &push.params {
                 table.insert(param.key.clone(), param.at(amount));

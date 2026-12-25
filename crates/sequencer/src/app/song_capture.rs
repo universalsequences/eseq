@@ -34,6 +34,7 @@ use crate::sequencer::{
 };
 
 use super::edit::finish_active_gesture;
+use super::automation_record::AutomationPass;
 use super::App;
 
 /// One complete consolidated session state at a capture boundary
@@ -128,6 +129,10 @@ pub struct SongCaptureTake {
     /// Moves whenever `pushes` changes, so the provisional push lane is
     /// republished only then.
     pushes_revision: u64,
+    /// Knobs moved during the take, in order (`automation_record`).
+    pub(super) automation: Vec<AutomationPass>,
+    /// Moves whenever `automation` changes.
+    pub(super) automation_revision: u64,
 }
 
 /// One scene push gesture as performed: absolute arrangement beats, the
@@ -167,6 +172,11 @@ pub(crate) enum ScenePushStep {
 const PUSH_THIN_TOLERANCE: f32 = 0.002;
 
 impl SongCaptureTake {
+    #[cfg(test)]
+    pub(crate) fn push_event(&mut self, event: CaptureLaunchEvent) {
+        self.events.push(event);
+    }
+
     pub(crate) fn event_count(&self) -> usize {
         self.events.len()
     }
@@ -313,7 +323,6 @@ impl App {
     /// (current scene plus current track overrides) as the baseline row.
     /// The committed song is untouched.
     pub(crate) fn begin_song_capture_take(&mut self, timeline_start_beat: f64) {
-        self.state.take_rack_macro_override.clear();
         self.song_capture_failed = false;
         self.song_capture_error = None;
         // A stale overflow left over from earlier song playback must not
@@ -363,6 +372,8 @@ impl App {
             // begins), so a take started inside one UI tick of the last
             // never matches its published revision.
             pushes_revision: self.pending_revision << 32,
+            automation: Vec::new(),
+            automation_revision: self.pending_revision << 32,
         });
         // Take recording rides the same capture pass (takes spec 8.2): one
         // transport gesture, two streams, one commit. Same timeline offset.
@@ -383,7 +394,6 @@ impl App {
     /// Discard the staging take (Cancel, spec 7.4.8). The committed song is
     /// preserved by construction: the take never touched it.
     pub(crate) fn discard_song_capture_take(&mut self) {
-        self.state.take_rack_macro_override.clear();
         self.song_capture_take = None;
         // Pending take content lives in detached buffers (takes spec 8.5
         // Cancel): dropping it touches neither the pattern pool nor the song.
@@ -667,6 +677,11 @@ impl App {
         &mut self,
         end_raw_beats: f64,
     ) -> Result<String, String> {
+        // Knobs still held are let go at Stop.
+        if let Some(take) = self.song_capture_take.as_ref() {
+            let end = take.timeline_start_beat + end_raw_beats;
+            self.release_automation_at(true, end);
+        }
         // Audio takes stop with the pass whatever becomes of its launches
         // and notes; their regions land as their own edit once written.
         self.finish_audio_takes();
@@ -679,7 +694,6 @@ impl App {
         if let Some(message) = printed {
             self.set_status(message);
         }
-        self.state.take_rack_macro_override.clear();
         self.song_capture_take = None;
         if result.is_ok() {
             self.take_recording = None;
@@ -766,7 +780,7 @@ impl App {
                 // No launches performed: nothing to splice; the committed
                 // arrangement is untouched (spec 9.1) — unless takes were
                 // recorded, in which case they paint onto it unchanged.
-                if !has_pending_takes {
+                if !has_pending_takes && take.automation.is_empty() {
                     return Ok(
                         "Arrangement capture ended: no launches captured; the committed \
                          song is unchanged"
@@ -801,6 +815,8 @@ impl App {
 
         if !has_pending_takes {
             let before = previous;
+            let mut arrangement = arrangement;
+            self.commit_automation(&mut arrangement, &take.automation, end_beat, &mut push_error);
             self.commit_arrangement_edit("Capture arrangement", before, Some(arrangement))
                 .map_err(|error| format!("the captured take could not be committed: {error}"))?;
             let row_count = self
@@ -829,7 +845,13 @@ impl App {
         // survive with it (takes spec 8.5 — only Cancel discards notes).
         let restore = session.clone();
         let pending = session.into_pending();
-        match self.commit_capture_with_takes(arrangement, previous, pending) {
+        match self.commit_capture_with_takes(
+            arrangement,
+            previous,
+            pending,
+            (&take.automation, end_beat),
+            &mut push_error,
+        ) {
             Ok(status) => Ok(with_push_error(status, push_error)),
             Err(error) => {
                 self.take_recording = Some(restore);
@@ -1162,6 +1184,23 @@ impl App {
         Ok(())
     }
 
+    /// Write the take's knob moves onto `arrangement`. Like its pushes, they
+    /// must not take the recording down with them: what cannot be written is
+    /// left out and named in `dropped`.
+    fn commit_automation(
+        &self,
+        arrangement: &mut ProjectArrangement,
+        passes: &[AutomationPass],
+        stop: f64,
+        dropped: &mut Option<String>,
+    ) {
+        let mut automated = arrangement.clone();
+        match self.splice_automation(&mut automated, passes, stop) {
+            Ok(()) => *arrangement = automated,
+            Err(error) => *dropped = Some(format!("knob moves: {error}")),
+        }
+    }
+
     /// Atomic commit of the launch splice PLUS the recorded takes (takes
     /// spec 8.5): register every pending take, paint one take clip per
     /// recorded lane onto the spliced arrangement, and commit ONE composite
@@ -1171,6 +1210,8 @@ impl App {
         arrangement: ProjectArrangement,
         arrangement_before: Option<ProjectArrangement>,
         pending: Vec<(usize, super::take_recording::PendingTakeLane)>,
+        (automation, stop): (&[AutomationPass], f64),
+        dropped: &mut Option<String>,
     ) -> Result<String, String> {
         use super::history::{ArrangementStructurePatch, EditPatch, SceneStructurePatch};
 
@@ -1199,6 +1240,7 @@ impl App {
             rollback(self, &lanes)?;
             return Err(format!("recorded takes could not be committed: {error}"));
         }
+        self.commit_automation(&mut arrangement, automation, stop, dropped);
         if let Err(error) = self
             .state
             .set_committed_arrangement(Some(arrangement.clone()))
@@ -1248,10 +1290,11 @@ impl App {
     }
 }
 
-/// The commit's status, saying so when its scene pushes were left out.
+/// The commit's status, saying so when scene pushes or knob moves were left
+/// out.
 fn with_push_error(status: String, push_error: Option<String>) -> String {
     match push_error {
-        Some(error) => format!("{status}; scene pushes were not recorded: {error}"),
+        Some(error) => format!("{status}; not everything was recorded: {error}"),
         None => status,
     }
 }

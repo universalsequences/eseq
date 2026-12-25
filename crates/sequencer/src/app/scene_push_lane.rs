@@ -8,6 +8,8 @@
 //! starts on a scene change morphs from the new scene. A live gesture always
 //! wins: while one is held the driver leaves the push alone.
 
+use std::sync::atomic::Ordering;
+
 use crate::sequencer::ClipId;
 
 use super::App;
@@ -66,70 +68,105 @@ impl App {
         }
     }
 
-    /// [`Self::drive_arrangement_scene_push`] at rendered sample
-    /// `rendered_sample` of the song clock, then the schedule of the pushes
-    /// the scheduler is about to stamp note-ons through
-    /// ([`Self::schedule_arrangement_scene_pushes`]).
-    pub fn drive_arrangement_scene_push_at_sample(&mut self, rendered_sample: u64) {
-        let beat = self.state.song_playback().shared().position_beats(rendered_sample);
+    /// Play the recorded pushes and the automation at rendered sample
+    /// `rendered_sample` of the song clock, then schedule what the scheduler
+    /// is about to stamp note-ons through
+    /// ([`Self::schedule_arrangement_params`]).
+    pub fn drive_arrangement_params_at_sample(&mut self, rendered_sample: u64) {
+        let beat = self.arrangement_window(rendered_sample).map(|(now, _)| now);
         self.drive_arrangement_scene_push(beat);
-        self.schedule_arrangement_scene_pushes(rendered_sample);
+        self.drive_arrangement_automation(beat);
+        self.schedule_arrangement_params(rendered_sample);
     }
 }
 
-/// How far past the scheduler's lookahead the push schedule reaches: the
+/// How far past the scheduler's lookahead the schedule reaches: the
 /// frames between two passes of the UI loop.
 const SCHEDULE_SLACK_LOOKAHEADS: f64 = 0.5;
 
 impl App {
-    /// Hand the scheduler the recorded pushes it is about to schedule
-    /// through: every push region overlapping song time from rendered
+    /// The song beats at `rendered_sample` and at the end of what the
+    /// scheduler may schedule before the next pass; `None` while the
+    /// arrangement is not playing. Between Play and the scheduler's first
+    /// pass, which starts the song clock, they run from the beat playback
+    /// starts at, so the first notes find their values already scheduled.
+    fn arrangement_window(&self, rendered_sample: u64) -> Option<(f64, f64)> {
+        let ahead = self.state.scheduler_lookahead_samples() as f64
+            * (1.0 + SCHEDULE_SLACK_LOOKAHEADS);
+        let shared = self.state.song_playback().shared();
+        if let Some(now) = shared.position_beats(rendered_sample) {
+            return Some((now, shared.position_beats(rendered_sample + ahead as u64)?));
+        }
+        let start = self.active_song_start_beat.filter(|_| self.song_playback_authority_active())?;
+        let bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed));
+        Some((start, start + ahead / f64::from(self.graph.sample_rate) * bpm / 60.0))
+    }
+
+    /// Hand the scheduler the recorded pushes and automation it is about to
+    /// schedule through: every region overlapping song time from rendered
     /// sample `rendered_sample` to the scheduler's lookahead past it (plus
     /// slack). Republished only when that set, the song or the playing scene
-    /// (what a push morphs from) changes; cleared while a live gesture owns
-    /// the push or the song is stopped.
-    pub fn schedule_arrangement_scene_pushes(&mut self, rendered_sample: u64) {
-        let lookahead = self.state.scheduler_lookahead_samples();
-        let frontier_sample =
-            rendered_sample + (lookahead as f64 * (1.0 + SCHEDULE_SLACK_LOOKAHEADS)) as u64;
-        let shared = self.state.song_playback().shared();
-        let window = shared
-            .position_beats(rendered_sample)
-            .zip(shared.position_beats(frontier_sample));
-        let regions: Vec<crate::sequencer::ScenePushRegion> = match window {
-            Some((now, frontier))
-                if !self.scene_push_owner.is_live() && !self.state.song_scene_latch() =>
-            {
-                self.state.with_committed_arrangement(|arrangement| {
-                    let Some(arrangement) = arrangement else {
-                        return Vec::new();
-                    };
-                    // A loop wrap inside the window: it runs to the loop end,
-                    // then on from the loop start.
-                    let (loop_start, loop_end) = arrangement.loop_window();
-                    let (first, wrapped) = if frontier >= now {
-                        ((now, frontier), None)
-                    } else {
-                        ((now, loop_end), Some((loop_start, frontier)))
-                    };
-                    (arrangement.push_lane.iter())
-                        .filter(|region| {
-                            std::iter::once(first)
-                                .chain(wrapped)
-                                .any(|(a, b)| region.start_beat <= b && region.end_beat > a)
-                        })
-                        .cloned()
-                        .collect()
+    /// (what a push morphs from) changes; empty while a scene launch holds
+    /// the session or the song is stopped. A held push gesture keeps the
+    /// recorded pushes out, and the automation of what it moves.
+    pub fn schedule_arrangement_params(&mut self, rendered_sample: u64) {
+        let window = self.arrangement_window(rendered_sample);
+        let scene_latched = self.state.song_scene_latch();
+        let live_push = self.scene_push_owner.is_live();
+        let (regions, lanes) = window.map_or_else(Default::default, |(now, frontier)| {
+            self.state.with_committed_arrangement(|arrangement| {
+                let Some(arrangement) = arrangement else {
+                    return Default::default();
+                };
+                // A loop wrap inside the window: it runs to the loop end,
+                // then on from the loop start.
+                let (loop_start, loop_end) = arrangement.loop_window();
+                let (first, wrapped) = if frontier >= now {
+                    ((now, frontier), None)
+                } else {
+                    ((now, loop_end), Some((loop_start, frontier)))
+                };
+                let plays = |start: f64, end: f64| {
+                    std::iter::once(first).chain(wrapped).any(|(a, b)| start <= b && end > a)
+                };
+                let regions: Vec<_> = (arrangement.push_lane.iter())
+                    .filter(|region| !live_push && !scene_latched && plays(region.start_beat, region.end_beat))
+                    .cloned()
+                    .collect();
+                let lanes: Vec<_> = (arrangement.automation.iter())
+                    .filter_map(|lane| {
+                        let spans: Vec<_> = (lane.spans.iter())
+                            .filter(|span| plays(span.start_beat, span.end_beat))
+                            .cloned()
+                            .collect();
+                        (!spans.is_empty()).then(|| (lane.track, lane.target.clone(), spans))
+                    })
+                    .collect();
+                (regions, lanes)
+            })
+        });
+        let held = if window.is_some() { self.held_automation() } else { Vec::new() };
+        let automation: Vec<_> = self
+            .automation_heard(lanes, held)
+            .into_iter()
+            .filter_map(|(track, target, spans)| {
+                let param = self.automatable_param(track, &target)?;
+                let outranked = self.macro_engine.macro_holds(&param.key)
+                    || (live_push && self.macro_engine.scene_push_holds(&param.key));
+                (!outranked).then(|| crate::sequencer::ScheduledAutomation {
+                    key: param.key,
+                    range: param.range,
+                    spans,
                 })
-            }
-            _ => Vec::new(),
-        };
-        let key = ScheduledScenePushesKey {
+            })
+            .collect();
+        let key = ScheduledParamsKey {
             revision: self.state.committed_song_revision(),
             scene: self.state.current_scene_index(),
-            ids: regions.iter().map(|region| region.id).collect(),
+            pushes: regions.iter().map(|region| region.id).collect(),
+            automation,
         };
-        if self.scheduled_scene_pushes == key {
+        if self.scheduled_arrangement_params == key {
             return;
         }
         let regions: Vec<_> = regions
@@ -140,20 +177,22 @@ impl App {
                 Some(crate::sequencer::ScheduledScenePush { region, params })
             })
             .collect();
-        let schedule = (!regions.is_empty())
-            .then(|| std::sync::Arc::new(crate::sequencer::ScenePushSchedule { regions }));
+        let automation = key.automation.clone();
+        let schedule = (!regions.is_empty() || !automation.is_empty())
+            .then(|| std::sync::Arc::new(crate::sequencer::ScenePushSchedule { regions, automation }));
         self.state.publish_scene_push_schedule(schedule);
-        self.scheduled_scene_pushes = key;
+        self.scheduled_arrangement_params = key;
     }
 }
 
-/// What the published push schedule was built from: the push params' `from`
+/// What the published schedule was built from: the push params' `from`
 /// values are the playing scene's, so a scene change rebuilds it.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct ScheduledScenePushesKey {
+pub(crate) struct ScheduledParamsKey {
     revision: u64,
     scene: usize,
-    ids: Vec<ClipId>,
+    pushes: Vec<ClipId>,
+    automation: Vec<crate::sequencer::ScheduledAutomation>,
 }
 
 impl App {

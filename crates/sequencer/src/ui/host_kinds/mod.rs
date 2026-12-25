@@ -102,6 +102,7 @@ use std::sync::LazyLock;
 use sequencer::quantized_launch::LaunchQuantize;
 
 mod arrangement;
+mod automation;
 mod devices;
 mod events;
 mod generators;
@@ -369,6 +370,9 @@ pub(crate) mod f {
     /// The take an audio track is recording, or nil: `{:start :end}` beats,
     /// `:sample` (its waveform so far) and `:span` seconds.
     pub(crate) const TRACK_AUDIO_RECORDING: FieldKey = (TRACK, "audio-recording");
+    pub(crate) const TRACK_AUTOMATION_OPEN: FieldKey = (TRACK, "automation-open");
+    pub(crate) const TRACK_AUTOMATION: FieldKey = (TRACK, "automation");
+    pub(crate) const TRACK_AUTOMATION_OPTIONS: FieldKey = (TRACK, "automation-options");
     /// An audio track's session clips as the Clip View edits them
     /// (docs/audio-session-clips-spec.md §7.1), or nil.
     pub(crate) const TRACK_AUDIO_SESSION: FieldKey = (TRACK, "audio-session");
@@ -1263,6 +1267,7 @@ pub(crate) mod f {
     pub(crate) const PARAM_LOCKED: FieldKey = (PARAM, "locked");
     pub(crate) const PARAM_OVERRIDDEN: FieldKey = (PARAM, "overridden");
     pub(crate) const PARAM_HAS_LOCKS: FieldKey = (PARAM, "has-locks");
+    pub(crate) const PARAM_AUTOMATED: FieldKey = (PARAM, "automated");
     pub(crate) const PARAM_TEXT: FieldKey = (PARAM, "text");
     pub(crate) const PARAM_PRINTING: FieldKey = (PARAM, "printing");
     pub(crate) const PARAM_LABEL: FieldKey = (PARAM, "label");
@@ -1356,6 +1361,7 @@ pub(crate) mod f {
     pub(crate) const RACK_MACRO_BASE: FieldKey = (RACK_MACRO, "base");
     pub(crate) const RACK_MACRO_LOCKED: FieldKey = (RACK_MACRO, "locked");
     pub(crate) const RACK_MACRO_HAS_LOCKS: FieldKey = (RACK_MACRO, "has-locks");
+    pub(crate) const RACK_MACRO_AUTOMATED: FieldKey = (RACK_MACRO, "automated");
     pub(crate) const RACK_MACRO_STEP_LOCKS: FieldKey = (RACK_MACRO, "step-locks");
     pub(crate) const RACK_MACRO_MAPPINGS: FieldKey = (RACK_MACRO, "mappings");
 
@@ -1547,6 +1553,9 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_AUDIO_INPUT, ":any", Model),
     (f::TRACK_INPUT_PEAK, ":number", Model),
     (f::TRACK_AUDIO_RECORDING, ":any", Model),
+    (f::TRACK_AUTOMATION_OPEN, ":bool", Model),
+    (f::TRACK_AUTOMATION, ":any", Model),
+    (f::TRACK_AUTOMATION_OPTIONS, "(list-of :any)", Model),
     (f::TRACK_AUDIO_SESSION, ":any", Model),
     (f::TRACK_EDITED_REGION, ":any", Model),
     (f::TRACK_SESSION_POSITION, ":any", Model),
@@ -1878,6 +1887,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::PARAM_LOCKED, ":bool", Live),
     (f::PARAM_OVERRIDDEN, ":bool", Live),
     (f::PARAM_HAS_LOCKS, ":bool", Live),
+    (f::PARAM_AUTOMATED, ":bool", Live),
     (f::PARAM_TEXT, ":string", Live),
     (f::PARAM_PRINTING, ":bool", Live),
     // Pushed at registration (the descriptor's); the lanes with the params.
@@ -1973,6 +1983,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::RACK_MACRO_BASE, ":number", Live),
     (f::RACK_MACRO_LOCKED, ":bool", Live),
     (f::RACK_MACRO_HAS_LOCKS, ":bool", Live),
+    (f::RACK_MACRO_AUTOMATED, ":bool", Live),
     (
         f::RACK_MACRO_STEP_LOCKS,
         "(list-of (list-of :number))",
@@ -3072,6 +3083,7 @@ pub(crate) struct HostKinds {
     selection_cursor: Option<(usize, usize, usize)>,
     /// The song, its clips and scene spans, and the tracks' cells.
     song: SongState,
+    automation: automation::AutomationState,
     /// The drum racks' pads, clips and grooves, the groove pool and library.
     racks: RackState,
     /// The kits' on/off per bank feed (`kit_parking`).
@@ -3319,6 +3331,7 @@ impl HostKinds {
         sync_phase("sync-audio-inputs", || self.sync_audio_inputs(&mut pusher, app));
         sync_phase("sync-audio-session", || self.sync_audio_session(&mut pusher, app));
         sync_phase("sync-push-lane", || self.sync_push_lane(&mut pusher, app));
+        sync_phase("sync-automation-lanes", || self.sync_automation_lanes(&mut pusher, app));
         sync_phase("sync-rack-lanes", || self.sync_rack_lanes(&mut pusher, app));
         sync_phase("sync-song-pushed", || self.sync_song_pushed(&mut pusher, app));
         sync_phase("sync-song-pending", || self.sync_song_pending(&mut pusher, app));

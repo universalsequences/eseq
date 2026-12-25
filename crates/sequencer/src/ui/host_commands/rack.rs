@@ -884,7 +884,7 @@ pub(super) fn handle(
                         param_idx,
                     }, value)
                 }).collect::<Vec<_>>();
-                if try_latch_param_print(ctx.shared, track, &targets) {
+                if divert_param_edit(app, ctx.shared, track, &targets) {
                     return;
                 }
             }
@@ -970,7 +970,8 @@ pub(super) fn handle(
                     );
                     let value = print_value.unwrap_or(value);
                     if print_value.is_some()
-                        && try_latch_param_print(
+                        && divert_param_edit(
+                            app,
                             ctx.shared,
                             track,
                             &[(PrintTarget::RackSlotEffect {
@@ -1101,7 +1102,8 @@ pub(super) fn handle(
                                 param_idx,
                                 *value,
                             ) {
-                                if try_latch_param_print(
+                                if divert_param_edit(
+                                    app,
                                     ctx.shared,
                                     track,
                                     &[(PrintTarget::RackSlotEffect {
@@ -1391,6 +1393,7 @@ pub(super) fn handle(
                     map_number(map, "value").map(|value| value as f32),
                 ) {
                     if try_latch_rack_slot_param_print(
+                        app,
                         ctx.shared,
                         track,
                         slot_idx,
@@ -1419,6 +1422,7 @@ pub(super) fn handle(
                     map_number(map, "value").map(|value| value as f32),
                 ) {
                     if try_latch_rack_slot_param_print(
+                        app,
                         ctx.shared,
                         track,
                         slot_idx,
@@ -1446,6 +1450,7 @@ pub(super) fn handle(
                 {
                     let value = map_bool(map, "value");
                     if try_latch_rack_slot_param_print(
+                        app,
                         ctx.shared,
                         track,
                         slot_idx,
@@ -1508,6 +1513,7 @@ pub(super) fn handle(
                 {
                     let value = map_bool(map, "value");
                     if try_latch_rack_slot_param_print(
+                        app,
                         ctx.shared,
                         track,
                         slot_idx,
@@ -1536,6 +1542,7 @@ pub(super) fn handle(
                     map_usize(map, "value"),
                 ) {
                     if try_latch_rack_slot_param_print(
+                        app,
                         ctx.shared,
                         track,
                         slot_idx,
@@ -1583,6 +1590,7 @@ pub(super) fn handle(
                     map_number(map, "value").map(|value| value as f32),
                 ) {
                     if try_latch_rack_slot_param_print(
+                        app,
                         ctx.shared,
                         track,
                         slot_idx,
@@ -1641,7 +1649,7 @@ pub(super) fn handle(
         }
         "set-rack-macro-value" => {
             if let Value::Map(ref map) = payload {
-                if try_record_take_rack_macro(ctx.shared, &mut editor, &mut app, map) {
+                if automate_rack_macro(app, ctx.shared, map) {
                     return;
                 }
                 if let (Some(track), Some(macro_idx), Some(value)) = (
@@ -1649,7 +1657,8 @@ pub(super) fn handle(
                     map_usize(map, "id"),
                     map_number(map, "value").map(|value| value as f32),
                 ) {
-                    if try_latch_param_print(
+                    if divert_param_edit(
+                        app,
                         ctx.shared,
                         track,
                         &[(PrintTarget::RackMacro { macro_idx }, value.clamp(0.0, 1.0))],
@@ -1678,7 +1687,7 @@ pub(super) fn handle(
         }
         "set-rack-macro-plock" => {
             if let Value::Map(ref map) = payload {
-                if try_record_take_rack_macro(ctx.shared, &mut editor, &mut app, map) {
+                if automate_rack_macro(app, ctx.shared, map) {
                     return;
                 }
                 apply_rack_macro_host_command(
@@ -1882,7 +1891,7 @@ pub(super) fn handle(
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
-                        if try_latch_param_print(ctx.shared, track, &targets) {
+                        if divert_param_edit(app, ctx.shared, track, &targets) {
                             return;
                         }
                     }
@@ -1977,7 +1986,8 @@ pub(super) fn handle(
                         {
                             let stored =
                                 desc.clamp(desc.user_input_to_stored(user_val));
-                            if try_latch_param_print(
+                            if divert_param_edit(
+                                app,
                                 ctx.shared,
                                 track,
                                 &[(PrintTarget::RackSlotInstrument {
@@ -2081,7 +2091,8 @@ pub(super) fn handle(
                                 .unwrap_or(desc.default);
                             let next =
                                 desc.clamp(if current > 0.5 { 0.0 } else { 1.0 });
-                            if try_latch_param_print(
+                            if divert_param_edit(
+                                app,
                                 ctx.shared,
                                 track,
                                 &[(PrintTarget::RackSlotInstrument {
@@ -2191,7 +2202,8 @@ pub(super) fn handle(
                                 labels.iter().position(|item| item == &label)
                             {
                                 let value = selected_idx as f32;
-                                if try_latch_param_print(
+                                if divert_param_edit(
+                                    app,
                                     ctx.shared,
                                     track,
                                     &[(PrintTarget::RackSlotInstrument {
@@ -2327,7 +2339,7 @@ pub(super) fn handle(
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
-                        if try_latch_param_print(ctx.shared, track, &targets) {
+                        if divert_param_edit(app, ctx.shared, track, &targets) {
                             return;
                         }
                     }
@@ -2372,42 +2384,30 @@ pub(super) fn handle(
     }
 }
 
-fn try_record_take_rack_macro(
-    shared: &SharedHandles,
-    editor: &mut Editor,
+/// A rack macro moved while the song plays: recorded as automation during a
+/// take, or held over the automation playing it.
+fn automate_rack_macro(
     app: &mut app::App,
+    shared: &SharedHandles,
     map: &HashMap<String, Rc<RefCell<Value>>>,
 ) -> bool {
     let (Some(track), Some(macro_idx), Some(value)) = (
         map_usize(map, "track"), map_usize(map, "id"), map_number(map, "value"),
     ) else { return false };
-    if !shared.recording.load(Ordering::Relaxed) || !shared.state.is_playing()
-        || !shared.record_armed.lock().unwrap().get(track).copied().unwrap_or(false)
-    {
-        return false;
-    }
-    app.stamp_recording_kind_for_note();
-    if !app.take_recording_active() { return false; }
-    let result = sequencer::sequencer::RackMacroId::from_index(macro_idx)
-        .ok_or_else(|| "invalid rack macro".to_string())
-        .and_then(|id| app.take_record_rack_macro(track, id, value as f32, Instant::now()));
-    // The knob shows the take's value through `rack-macro.value`.
-    if let Err(error) = result {
-        editor.handle_host_event(HostEvent::Error(error));
-    }
-    // Never fall through into scene-pattern printing during a take, even
-    // if no record clock was available for this input.
-    true
+    let target = PrintTarget::RackMacro { macro_idx };
+    automate_param_edit(app, shared, track, &[(target, value as f32)])
 }
 
 fn try_latch_rack_slot_param_print(
+    app: &mut app::App,
     shared: &SharedHandles,
     track: usize,
     slot_idx: usize,
     param: RackSlotParam,
     value: f32,
 ) -> bool {
-    try_latch_param_print(
+    divert_param_edit(
+        app,
         shared,
         track,
         &[(PrintTarget::RackSlotParam { slot_idx, param }, param.clamp(value))],
@@ -2970,11 +2970,11 @@ mod tests {
                 ]));
             }
             assert!(h.app.take_recording_active());
-            assert_eq!(h.state.take_rack_macro_override.values_for_track(TRACK)[0], Some(1.0));
+            let pass = h.app.recorded_automation().1.first().expect("the turn is automation");
+            assert_eq!((pass.track, pass.points[0].value), (TRACK, 1.0));
             assert!(!h.shared.step_print.lock().unwrap().armed());
             let rack = h.state.pattern.rack_tracks.lock().unwrap()[TRACK].clone().unwrap();
             assert_eq!(rack.macros[0].value, 0.0);
-            // The knob shows the take's override (`rack-macro.value`).
             assert!(rack.macros[0].plocks.iter().all(Option::is_none));
         }
     }

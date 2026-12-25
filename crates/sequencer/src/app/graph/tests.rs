@@ -1004,6 +1004,71 @@
         );
     }
 
+    /// Automation of the fader, pan and a send reaches their nodes, stays
+    /// through a launch or an edit of the track's own values, and gives them
+    /// back at its end.
+    #[test]
+    fn automation_drives_the_mixer_and_gives_it_back() {
+        use crate::effects::stereo_panner::{STEREO_PANNER_PARAM_PAN, STEREO_PANNER_PARAM_VOLUME};
+        use crate::process::ParamTarget;
+        use crate::sequencer::ScenePushPoint;
+        let graph = TestLiveGraph::new("mixer-automation-test");
+        let mut app = test_app_with_track_count(&graph, 0);
+        app.graph_controller().add_blank_sampler_track().expect("add sampler track");
+        let bus = app.add_bus_channel("Echo");
+        let nodes = app.graph.track_node_ids[0].clone();
+        assert!(unsafe { crate::audiograph::add_node_to_watchlist(graph.ptr.0, nodes.pan_id) });
+        let params = |app: &App| app.state.pattern.track_params[0].get_volume();
+        app.state.pattern.track_params[0].set_volume(0.5);
+        app.state.pattern.track_params[0].set_pan(-0.5);
+        for (target, value) in [
+            (ParamTarget::TrackVolume, 0.25),
+            (ParamTarget::TrackPan, 0.75),
+            (ParamTarget::BusSend { bus: bus.0 }, 0.8),
+        ] {
+            let points = vec![ScenePushPoint { beat: 0.0, value }];
+            app.automation_write(0, &target, (4.0, 8.0), points).unwrap();
+        }
+        let missing = ParamTarget::BusSend { bus: 9_999 };
+        assert!(app.automation_write(0, &missing, (0.0, 1.0), Vec::new()).is_err());
+
+        let heard = |app: &App| {
+            // The send's new edge is wired in over the first few.
+            for _ in 0..20 {
+                graph.process_block();
+            }
+            let fader = graph.read_panner_state(nodes.delay_id).expect("fader");
+            let pan = graph.read_panner_state(nodes.pan_id).expect("pan");
+            (
+                fader[STEREO_PANNER_PARAM_VOLUME as usize],
+                pan[STEREO_PANNER_PARAM_PAN as usize],
+                app.state.pattern.track_params[0].heard_pan(),
+            )
+        };
+        let gain = crate::mixer_volume::fader_to_gain;
+        app.push_track_volume(0);
+        app.push_track_pan(0);
+        assert_eq!(heard(&app), (gain(0.5), -0.5, -0.5));
+        app.drive_arrangement_automation(Some(5.0));
+        assert_eq!(heard(&app), (gain(0.25), 0.75, 0.75));
+        assert_eq!(params(&app), 0.5, "the track's own fader is untouched");
+        let send = crate::macro_engine::MacroParamKey::for_bus_send(0, bus);
+        assert_eq!(app.macro_engine.effective_value(&send, 0.0), 0.8);
+        let edges = app.graph.track_node_ids[0].bus_send_ids.len();
+        assert_eq!(edges, 1, "a send with no level of its own has an edge to automate");
+
+        // What a launch pushes.
+        app.state.pattern.track_params[0].set_volume(0.9);
+        app.state.pattern.track_params[0].set_pan(0.1);
+        app.push_track_volume(0);
+        app.push_track_pan(0);
+        assert_eq!(heard(&app), (gain(0.25), 0.75, 0.75));
+        app.drive_arrangement_automation(Some(8.0));
+        assert_eq!(heard(&app), (gain(0.9), 0.1, 0.1));
+        assert_eq!(app.graph.track_node_ids[0].bus_send_ids.len(), edges, "no rewiring while it plays");
+        app.drive_arrangement_automation(None);
+    }
+
     #[test]
     fn track_fader_scales_bus_sends_and_the_bus_meter() {
         let graph = TestLiveGraph::new("post-fader-send-test");

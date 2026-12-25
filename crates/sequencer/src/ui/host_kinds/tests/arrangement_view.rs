@@ -905,6 +905,108 @@ fn recorded_scene_pushes_draw_and_delete_on_the_push_lane() {
     );
 }
 
+/// A fader over its automation: it follows the curve, and moving it by hand
+/// holds it there without touching the track's own level.
+#[test]
+fn a_fader_follows_its_automation_and_a_hand_on_it() {
+    use sequencer::process::ParamTarget;
+    let mut h = distro();
+    let own = h.app.state.pattern.track_params[0].get_volume();
+    let points = vec![sequencer::sequencer::ScenePushPoint { beat: 0.0, value: 0.25 }];
+    h.app.automation_write(0, &ParamTarget::TrackVolume, (0.0, 8.0), points).unwrap();
+    let fader = |h: &mut Harness| match h.eval("(let ((t (nth (eseq.kinds/tracks) 0))) t.volume)") {
+        Value::Number(value) => value as f32,
+        other => panic!("{other:?}"),
+    };
+    h.settle();
+    assert_eq!(fader(&mut h), own);
+    h.app.state.transport.playing.store(true, Ordering::Relaxed);
+    h.app.drive_arrangement_automation(Some(1.0));
+    h.settle();
+    assert_eq!(fader(&mut h), 0.25);
+    h.eval("(seq-set-track-volume 0 0.75)");
+    h.settle();
+    h.app.drive_arrangement_automation(Some(1.5));
+    h.settle();
+    assert_eq!(fader(&mut h), 0.75);
+    assert_eq!(h.app.state.pattern.track_params[0].get_volume(), own);
+    assert!(h.app.automation_overridden(0));
+    assert_eq!(h.app.shown_automation(0), Some(ParamTarget::TrackVolume), "the lane shows it");
+    let view = h.app.automation_lane_view(0, None).unwrap();
+    assert_eq!((view.label.as_str(), view.unit.as_str()), ("Track volume", "dB"));
+    assert!((view.scale + view.offset - 6.0).abs() < 1.0e-4, "its top is +6 dB");
+    // Past the span the fader is the track's own again, and edits it.
+    h.app.drive_arrangement_automation(Some(9.0));
+    h.eval("(seq-set-track-volume 0 0.5)");
+    h.settle();
+    assert_eq!(h.app.state.pattern.track_params[0].get_volume(), 0.5);
+}
+
+/// The automation lane: shown from the header, on a picked parameter, edited
+/// through the widget's events, and marked on the knob. A sweep selects a
+/// range that Delete clears.
+#[test]
+fn an_automation_lane_shows_edits_and_clears() {
+    let mut h = distro();
+    h.app.set_arrangement_view_visible(true);
+    h.rack_track();
+    let track = 2;
+    assert!(!h.app.automation_options(track).is_empty(), "its rack macros");
+    h.app
+        .arr_clip_create(track, 0.0, 16.0, LaneSource::Pattern(PatternId(1)), 0.0)
+        .expect("clip");
+    h.settle();
+    let lane = |h: &Harness| {
+        let mut lanes = Vec::new();
+        widgets_with_prop(&h.buffer_tree("*arrangement*").0, "spans", &mut lanes);
+        lanes.into_iter().next()
+    };
+    assert!(lane(&h).is_none(), "hidden until asked for");
+    h.eval(&format!("(eseq.arrangement/toggle-automation! (nth (eseq.kinds/tracks) {track}))"));
+    h.settle();
+    let shown = lane(&h).expect("the lane");
+    assert_eq!(items(&shown["spans"]).len(), 0);
+    assert!(!items(&shown["base"]).is_empty(), "the patterns' line");
+
+    let options = h.app.automation_options(track);
+    let picked = options.last().unwrap().clone();
+    h.eval(&format!(
+        "(host-command \"automation-pick\" (dict :track {track} :label {:?}))",
+        picked.label
+    ));
+    h.settle();
+    let shown = lane(&h).unwrap();
+    let Value::Number(min) = shown["min"] else { panic!("a range") };
+    let act = |h: &mut Harness, event: &str| {
+        h.eval(&format!(
+            "(eseq.arrangement/automation-action (nth (eseq.kinds/tracks) {track}) (dict {event}))"
+        ));
+        h.settle();
+    };
+    act(&mut h, &format!(":type :add-point :time 4 :value {min}"));
+    assert_eq!(h.app.song_edit_error, None);
+    assert_eq!(h.app.state.committed_arrangement().unwrap().automation.len(), 1);
+    let shown = lane(&h).unwrap();
+    let spans = items(&shown["spans"]);
+    assert_eq!((get(&spans[0], "start"), get(&spans[0], "end")), (Value::Number(0.0), Value::Number(16.0)));
+    assert!(h.app.automation_options(track)[0].automated, "it leads the picker now");
+    assert_eq!(h.app.automated_params().len(), 1);
+
+    act(&mut h, ":type :select-range :start 4 :end 8");
+    assert_ne!(lane(&h).unwrap()["selection-rect"], Value::Nil);
+    act(&mut h, ":type :delete-range");
+    let shown = lane(&h).unwrap();
+    assert_eq!(shown["selection-rect"], Value::Nil);
+    assert_eq!(items(&shown["spans"]).len(), 2, "the range is the pattern's again");
+
+    // The saved view brings the lane back.
+    let saved = h.eval("(map |t| t.tid (filter |t| t.automation-open (eseq.kinds/tracks)))");
+    assert_eq!(items(&saved).len(), 1);
+    h.eval(&format!("(eseq.arrangement/toggle-automation! (nth (eseq.kinds/tracks) {track}))"));
+    h.settle();
+    assert!(lane(&h).is_none());
+}
+
 /// eseq-vum0: a sweep on the push lane selects a time range of it alone;
 /// Backspace clears just that range (cutting the push it straddles). An
 /// edge drag resizes a push: in trims the curve, out holds its value.

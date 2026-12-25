@@ -596,6 +596,7 @@ impl App {
         let mut placed_ids = Vec::with_capacity(ids.len());
         self.edit_arrangement(label, |arrangement, _scenes| {
             let mut moving = Vec::with_capacity(ids.len());
+            let mut clearing = Vec::new();
             for id in &ids {
                 let (from_track, mut region) = if copy {
                     Self::locate_audio_region(arrangement, *id)?
@@ -615,9 +616,25 @@ impl App {
                 }
                 let track = to_track.unwrap_or(from_track);
                 placed_ids.push(region.id);
-                moving.push((track, region));
+                // Automation names a device of its own track: it stays
+                // behind when the region changes tracks.
+                let start = region.start_beat - delta_beats;
+                let end = region.end_beat - delta_beats;
+                let automation = (track == from_track)
+                    .then(|| arrangement.track_automation_in(track, start, end));
+                if !copy && automation.is_some() {
+                    clearing.push((track, start, end));
+                }
+                moving.push((track, region, automation));
             }
-            for (track, region) in moving {
+            for (track, start, end) in clearing {
+                arrangement.occlude_track_automation(track, start, end)?;
+            }
+            for (track, region, automation) in moving {
+                if let Some(lanes) = automation {
+                    let len = region.end_beat - region.start_beat;
+                    arrangement.paste_track_automation(track, &lanes, region.start_beat, len)?;
+                }
                 arrangement.occlude_audio_span(track, region.start_beat, region.end_beat, spb)?;
                 arrangement.end_beat = arrangement.end_beat.max(region.end_beat);
                 arrangement.insert_audio_region_sorted(track, region);
@@ -877,9 +894,10 @@ impl App {
         let ids = ids.to_vec();
         self.edit_arrangement("Delete audio", move |arrangement, _scenes| {
             for id in &ids {
-                arrangement
+                let (track, region) = arrangement
                     .take_audio_region(*id)
                     .ok_or_else(|| format!("Audio region {} does not exist", id.0))?;
+                arrangement.occlude_track_automation(track, region.start_beat, region.end_beat)?;
             }
             Ok(())
         })
@@ -2680,6 +2698,12 @@ fn place_region_in(
     let placed_id = placed.id;
     arrangement.end_beat = arrangement.end_beat.max(placed.end_beat);
     arrangement.insert_audio_region_sorted(track, placed);
+    // Automation names a device of its own track: it stays behind when the
+    // region changes tracks.
+    if track == from_track {
+        let span = (region.start_beat, region.end_beat);
+        arrangement.carry_track_automation(track, span, start_beat, copy)?;
+    }
     Ok(placed_id)
 }
 

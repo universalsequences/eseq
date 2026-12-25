@@ -3107,6 +3107,9 @@ pub(in crate::lisp_host) fn process_param_target_label_for_error(target: &crate:
         crate::process::ParamTarget::BusSend { bus } => {
             format!("send:{}", crate::process::bus_send_label(*bus))
         }
+        crate::process::ParamTarget::TrackVolume | crate::process::ParamTarget::TrackPan => {
+            target.label()
+        }
     }
 }
 

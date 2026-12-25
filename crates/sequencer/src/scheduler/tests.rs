@@ -21187,6 +21187,7 @@ fn prebuilt_chunks_play_scheduled_pushes_at_their_own_beat() {
                 curve: crate::macro_engine::MacroCurve::Linear,
             }],
         }],
+        ..Default::default()
     })));
     let value_at = |state: &SequencerState, beat: f64, scene_latched: bool| {
         let base = crate::sequencer::SequencerSnapshot::capture(state);
@@ -21217,6 +21218,81 @@ fn prebuilt_chunks_play_scheduled_pushes_at_their_own_beat() {
         to,
         "scene-latched: live macro overrides still apply"
     );
+}
+
+/// Automation reaches a note at the note's own beat, ahead of the replay,
+/// and only as the param's base: a p-lock on the step still wins, and a push
+/// on the same param plays over it.
+#[test]
+fn prebuilt_chunks_play_automation_under_plocks_and_pushes() {
+    use std::sync::Arc;
+    let point = |beat, value| crate::sequencer::ScenePushPoint { beat, value };
+    let state = SequencerState::new(1, vec![vec![]]);
+    let desc = crate::effects::EffectDescriptor::builtin_sampler();
+    crate::effects::EffectSlotSnapshot::new_default(&desc, 1)
+        .restore(&state.pattern.instrument_slots[0]);
+    state.pattern.instrument_slots[0].set_plock(2, 0, 9.0);
+    let prebuilt = Arc::new(crate::sequencer::SequencerSnapshot::capture(&state));
+    let slot = &prebuilt.tracks[0].instrument_slot;
+    let param_id = slot.node_param_idx(0).and_then(|raw| {
+        crate::neural::ParamNodeId::from_slot_param(slot.node_id, slot.modulator_node_id, raw)
+    });
+    let key = crate::macro_engine::MacroParamKey::for_instrument(0, 0, param_id);
+    let row_value = slot.defaults[0];
+    let schedule = |push: bool| crate::sequencer::ScenePushSchedule {
+        regions: push
+            .then(|| crate::sequencer::ScheduledScenePush {
+                region: crate::sequencer::ScenePushRegion {
+                    id: crate::sequencer::ClipId(1),
+                    start_beat: 6.0,
+                    end_beat: 7.0,
+                    target_scene: 1,
+                    points: vec![point(0.0, 1.0)],
+                },
+                params: vec![crate::macro_engine::ScenePushParam {
+                    key: key.clone(),
+                    from: row_value,
+                    to: 50.0,
+                    curve: crate::macro_engine::MacroCurve::Linear,
+                }],
+            })
+            .into_iter()
+            .collect(),
+        automation: vec![crate::sequencer::ScheduledAutomation {
+            key: key.clone(),
+            range: (0.0, 100.0),
+            spans: vec![crate::sequencer::AutomationSpan {
+                id: crate::sequencer::ClipId(2),
+                start_beat: 4.0,
+                end_beat: 8.0,
+                points: vec![point(0.0, 10.0), point(4.0, 30.0)],
+                shape: Default::default(),
+            }],
+        }],
+    };
+    let resolved = |beat: f64, step: usize| {
+        let base = crate::sequencer::SequencerSnapshot::capture(&state);
+        let chunk = super::lookahead::with_live_macro_overrides(
+            &mut None,
+            Arc::clone(&prebuilt),
+            &base,
+            beat,
+            false,
+        );
+        let slot = &chunk.tracks[0].instrument_slot;
+        super::params::resolved_slot_param_value(slot, step, 0, 0.0)
+    };
+    state.publish_scene_push_schedule(Some(Arc::new(schedule(false))));
+    assert_eq!(resolved(3.9, 0), row_value);
+    assert_eq!(resolved(4.0, 0), 10.0, "the span's first note");
+    assert_eq!(resolved(6.0, 0), 20.0);
+    assert_eq!(resolved(6.0, 2), 9.0, "the step's p-lock wins");
+    // The replay, behind the scheduler, still holds the automated value.
+    state.publish_macro_overrides(std::collections::HashMap::from([(key.clone(), 30.0)]));
+    assert_eq!(resolved(8.0, 0), row_value, "past its end the row plays");
+    state.publish_scene_push_schedule(Some(Arc::new(schedule(true))));
+    assert_eq!(resolved(6.5, 0), 50.0, "a push plays over it");
+    assert_eq!(resolved(7.0, 0), 25.0, "and lets go to it");
 }
 
 /// A prebuilt chunk (a quantized launch, a song row) plays the live groove

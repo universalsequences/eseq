@@ -248,7 +248,7 @@ pub(super) fn fire_resolved(
     let step_transpose = chord.step_transpose;
     let pan_lid = data.state.runtime.pan_lids[track_idx].load(Ordering::Acquire);
     if pan_lid != 0 {
-        let effective_pan = (tp.get_pan() + resolved.pan).clamp(-1.0, 1.0);
+        let effective_pan = (tp.heard_pan() + resolved.pan).clamp(-1.0, 1.0);
         unsafe {
             crate::audiograph::params_push_wrapper(
                 data.lg.0,

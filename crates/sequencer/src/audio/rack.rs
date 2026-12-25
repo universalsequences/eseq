@@ -743,7 +743,7 @@ pub(super) fn fire_live_keyboard_rack_note(
     transpose: f32,
     rack: &RackTrackSnapshot,
 ) -> bool {
-    let print_values = data.state.rack_macro_values_for_track(parent_track_idx);
+    let print_values = data.state.rack_macro_print_override.values_for_track(parent_track_idx);
     let update = RackParams::live(rack, print_values);
     let gate_mode = if data.state.pattern.track_params[parent_track_idx].is_gate_on() {
         1.0
@@ -1616,19 +1616,6 @@ fn dispatch_rack_slot_params_to_active_voices(
     }
 }
 
-/// Pending takes have no sequenced boundaries of their own yet. Consume
-/// their controller mailbox on the audio thread so held notes respond even
-/// on an empty arrangement lane. Live updates carry no pattern step:
-/// only the latched macro targets are sent, never source-pattern locks.
-pub(super) fn apply_take_rack_macro_updates(data: &mut AudioCallbackData) {
-    let mut tracks = data.state.take_rack_macro_override.take_changed_tracks();
-    while tracks != 0 {
-        let track = tracks.trailing_zeros() as usize;
-        tracks &= tracks - 1;
-        apply_rack_param_updates(data, track, None);
-    }
-}
-
 /// Apply an Instrument Rack's p-locks at an inactive `step` to whatever is
 /// sounding (`ScheduledEventKind::RackParams`). Macros p-locked at the step
 /// or held by the print latch are applied first (they may rewrite slot
@@ -1658,7 +1645,7 @@ pub(super) fn apply_rack_param_values(
     else {
         return;
     };
-    let print_values = data.state.rack_macro_values_for_track(track_idx);
+    let print_values = data.state.rack_macro_print_override.values_for_track(track_idx);
     let update = RackParams::for_direct(rack, rack_macro_values, print_values, rack_slot_params);
     dispatch_rack_param_updates(data, track_idx, &update);
 }
@@ -1675,7 +1662,7 @@ fn apply_rack_param_updates(data: &mut AudioCallbackData, track_idx: usize, step
     else {
         return;
     };
-    let print_values = data.state.rack_macro_values_for_track(track_idx);
+    let print_values = data.state.rack_macro_print_override.values_for_track(track_idx);
     let update = RackParams::for_update(rack, step, print_values);
     dispatch_rack_param_updates(data, track_idx, &update);
 }
@@ -1776,13 +1763,13 @@ pub(super) fn fire_rack_resolved(
     rack_macro_values: [Option<f32>; crate::sequencer::RACK_MACRO_COUNT],
     rack_slot_params: &ScheduledRackSlotParams,
 ) {
-    let print_values = data.state.rack_macro_values_for_track(track_idx);
+    let print_values = data.state.rack_macro_print_override.values_for_track(track_idx);
     let update = RackParams::at_step(rack, step, rack_macro_values, print_values)
         .with_hit_params(rack_slot_params);
     let (track_pan, track_send, gate_mode) = {
         let tp = &data.state.pattern.track_params[track_idx];
         (
-            tp.get_pan(),
+            tp.heard_pan(),
             tp.get_send(),
             if tp.is_gate_on() { 1.0 } else { 0.0 },
         )
@@ -2128,14 +2115,8 @@ mod off_step_solo_tests {
             });
         }
         let state = SequencerState::new(2, Vec::new());
-        let id = crate::sequencer::RackMacroId::from_index(0).unwrap();
-        state.take_rack_macro_override.set(0, id, 0.3);
-        state.take_rack_macro_override.set(1, id, 0.7);
-        state.rack_macro_print_override.clear(); // unrelated mouse-up
-        assert_eq!(state.take_rack_macro_override.take_changed_tracks(), 3);
-        assert_eq!(state.take_rack_macro_override.take_changed_tracks(), 0);
-        assert_eq!(state.rack_macro_values_for_track(1)[0], Some(0.7));
-        let values = state.rack_macro_values_for_track(0);
+        state.rack_macro_print_override.set(0, &[(0, 0.3)]);
+        let values = state.rack_macro_print_override.values_for_track(0);
         let mut onset = rack.clone();
         apply_rack_macros_live(&mut onset, values);
         assert_eq!(onset.slots[0].instrument_slot.defaults[1], 7.2);
@@ -2145,9 +2126,6 @@ mod off_step_solo_tests {
         assert_eq!(params.len(), 1, "no envelope reset or source-pattern lock push");
         assert_eq!(params[0].idx, descriptor.params[0].node_param_idx as u64);
         assert_eq!(params[0].value, onset.slots[0].instrument_slot.defaults[0]);
-        state.take_rack_macro_override.clear();
-        assert!(state.rack_macro_values_for_track(0).iter().all(Option::is_none));
-        assert!(state.rack_macro_values_for_track(1).iter().all(Option::is_none));
     }
 
     /// `MUTED_BY_SOLO` is cross-slot: a Solo p-lock on slot 1 at an inactive

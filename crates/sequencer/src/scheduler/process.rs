@@ -102,6 +102,9 @@ pub(super) fn process_target_label(target: &crate::process::ParamTarget) -> Stri
         crate::process::ParamTarget::BusSend { bus } => {
             format!("send:{}", crate::process::bus_send_label(*bus))
         }
+        crate::process::ParamTarget::TrackVolume | crate::process::ParamTarget::TrackPan => {
+            target.label()
+        }
     }
 }
 
@@ -1128,6 +1131,8 @@ pub(super) fn process_apply_concrete_target_write(
                 .clamp(0.0, 1.0),
             );
         }
+        // Nothing binds a process to the track's own fader or pan.
+        crate::process::ParamTarget::TrackVolume | crate::process::ParamTarget::TrackPan => {}
         crate::process::ParamTarget::BusSend { bus } => {
             match process_apply_bus_send_write(
                 snapshot,

@@ -40,6 +40,11 @@ pub(super) const COMMANDS: &[&str] = &[
     "arrangement-push-move",
     "arrangement-push-resize",
     "arrangement-push-clear",
+    // The automation lane (docs/arrangement-automation-spec.md §6).
+    "automation-show",
+    "automation-restore",
+    "automation-pick",
+    "automation-edit",
     "song-set-end",
     "song-set-loop",
     "song-set-loop-range",
@@ -573,6 +578,58 @@ fn run(name: &str, payload: &Value, app: &mut app::App) -> Result<String, String
             let (start, end) = (require_number(map, "start")?, require_number(map, "end")?);
             app.scene_pushes_clear_span(start, end)?;
             Ok(format!("Cleared scene pushes from beat {start} to {end}"))
+        }
+        "automation-show" => {
+            let map = payload_map(payload)?;
+            let open = map_bool(map, "open");
+            app.set_automation_lane_open(require_track(map)?, open);
+            Ok(if open { "Automation shown" } else { "Automation hidden" }.to_string())
+        }
+        // A project's saved view: `:ids`, the tracks with a lane shown.
+        "automation-restore" => {
+            let tracks = clip_ids(payload_map(payload)?)?;
+            app.restore_automation_lanes(
+                tracks.into_iter().map(|id| sequencer::sequencer::TrackId(id.0)),
+            );
+            Ok(String::new())
+        }
+        "automation-pick" => {
+            let map = payload_map(payload)?;
+            let track = require_track(map)?;
+            let label = map_string(map, "label").ok_or("missing :label")?;
+            let option = (app.automation_options(track).into_iter())
+                .find(|option| option.label == label)
+                .ok_or_else(|| format!("no parameter {label}"))?;
+            app.show_automation(track, &option.target);
+            Ok(format!("Automation of {label}"))
+        }
+        "automation-edit" => {
+            use sequencer::app::automation_lane::AutomationEdit;
+            let map = payload_map(payload)?;
+            let track = require_track(map)?;
+            let number = |key| require_number(map, key);
+            let point = || Ok::<_, String>((
+                ClipId(require_whole(map, "span")?),
+                require_whole(map, "index")? as usize,
+            ));
+            let edit = match map_string(map, "type").as_deref() {
+                Some("add-point") => {
+                    AutomationEdit::AddPoint { beat: number("time")?, value: number("value")? as f32 }
+                }
+                Some("move-point") => {
+                    let (span, index) = point()?;
+                    let (beat, value) = (number("time")?, number("value")? as f32);
+                    AutomationEdit::MovePoint { span, index, beat, value }
+                }
+                Some("delete-point") => {
+                    let (span, index) = point()?;
+                    AutomationEdit::DeletePoint { span, index }
+                }
+                Some("clear") => AutomationEdit::Clear { start: number("start")?, end: number("end")? },
+                other => return Err(format!("unknown automation edit {other:?}")),
+            };
+            app.edit_shown_automation(track, edit)?;
+            Ok("Edited automation".to_string())
         }
         "arrangement-clip-delete" => {
             let map = payload_map(payload)?;
@@ -1135,6 +1192,17 @@ pub(super) fn handle(
         return;
     }
     let result = run(name, &payload, app).map(|status| (!status.is_empty()).then_some(status));
+    // Showing a lane edits nothing: a rejected edit's banner stays.
+    if matches!(name, "automation-show" | "automation-restore" | "automation-pick") {
+        match result {
+            Ok(Some(status)) => editor.handle_host_event(HostEvent::Status(status)),
+            Ok(None) => {}
+            Err(error) => {
+                editor.handle_host_event(HostEvent::Error(format!("{name} failed: {error}")))
+            }
+        }
+        return;
+    }
     song_edit_landed(app, editor, ctx, name, result);
 }
 

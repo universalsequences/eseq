@@ -1398,6 +1398,8 @@ pub struct TrackParams {
     pub loop_end: AtomicU32,
     pub volume: AtomicU32,
     pub pan: AtomicU32,
+    /// The pan automation holds the track at; NaN while none does.
+    pub automated_pan: AtomicU32,
     pub mute: AtomicBool,
     pub solo: AtomicBool,
     pub send: AtomicU32,
@@ -1441,6 +1443,7 @@ impl TrackParams {
             loop_end: AtomicU32::new(0),
             volume: AtomicU32::new(crate::mixer_volume::default_fader().to_bits()),
             pan: AtomicU32::new(0.0_f32.to_bits()),
+            automated_pan: AtomicU32::new(f32::NAN.to_bits()),
             mute: AtomicBool::new(false),
             solo: AtomicBool::new(false),
             send: AtomicU32::new(0.0_f32.to_bits()),
@@ -1539,6 +1542,14 @@ impl TrackParams {
     pub fn set_pan(&self, val: f32) {
         self.pan
             .store(val.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+    /// Where the track plays: its automation's pan, else its own.
+    pub fn heard_pan(&self) -> f32 {
+        let automated = f32::from_bits(self.automated_pan.load(Ordering::Relaxed));
+        if automated.is_nan() { self.get_pan() } else { automated }
+    }
+    pub fn set_automated_pan(&self, val: Option<f32>) {
+        self.automated_pan.store(val.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
     }
     pub fn is_muted(&self) -> bool {
         self.mute.load(Ordering::Relaxed)

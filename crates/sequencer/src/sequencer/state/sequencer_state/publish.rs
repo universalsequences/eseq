@@ -602,8 +602,18 @@ impl SequencerState {
         &self,
         overrides: HashMap<crate::macro_engine::MacroParamKey, f32>,
     ) -> Arc<SequencerSnapshot> {
-        *self.live_macro_overrides.lock().unwrap() = Arc::new(overrides);
-        self.publish_scheduler_snapshot()
+        let overrides = Arc::new(overrides);
+        let before =
+            std::mem::replace(&mut *self.live_macro_overrides.lock().unwrap(), Arc::clone(&overrides));
+        // Automation moves these every frame: recapture only the tracks whose
+        // values changed.
+        let mut moved = std::collections::BTreeSet::new();
+        for (a, b) in [(&before, &overrides), (&overrides, &before)] {
+            moved.extend(
+                (a.iter()).filter(|(key, value)| b.get(key) != Some(value)).filter_map(|(key, _)| key.track()),
+            );
+        }
+        self.republish_tracks(moved, |next| next.macro_overrides = overrides)
     }
 
     /// Hand the scheduler the recorded pushes about to play (`None`: none,
@@ -612,8 +622,43 @@ impl SequencerState {
         &self,
         schedule: Option<Arc<crate::sequencer::ScenePushSchedule>>,
     ) -> Arc<SequencerSnapshot> {
-        *self.scene_push_schedule.lock().unwrap() = schedule;
-        self.publish_scheduler_snapshot()
+        *self.scene_push_schedule.lock().unwrap() = schedule.clone();
+        self.republish_tracks([], |next| next.scene_push_schedule = schedule)
+    }
+
+    /// Publish the current snapshot with `tracks` recaptured and `change`
+    /// made to it, sharing every other track.
+    fn republish_tracks(
+        &self,
+        tracks: impl IntoIterator<Item = usize>,
+        change: impl FnOnce(&mut SequencerSnapshot),
+    ) -> Arc<SequencerSnapshot> {
+        if self.publish_coalesce_depth.load(Ordering::Acquire) > 0 {
+            self.pending_coalesced_publish.store(true, Ordering::Release);
+            return self.latest_scheduler_snapshot();
+        }
+        let current = self.scheduler_snapshot.lock().unwrap().clone();
+        if current.tracks.len() != self.active_track_count() {
+            return self.publish_scheduler_snapshot();
+        }
+        let mut next = (*current).clone();
+        let mut recaptured = Vec::new();
+        for track in tracks.into_iter().filter(|track| *track < current.tracks.len()) {
+            let Some(captured) = SequencerSnapshot::capture_live_track(self, track) else {
+                return self.publish_scheduler_snapshot();
+            };
+            next.tracks[track] = Arc::new(captured);
+            recaptured.push(track);
+        }
+        next.transport = self.capture_transport_snapshot();
+        change(&mut next);
+        if !recaptured.is_empty() {
+            next.resolve_pad_variants(self);
+        }
+        for track in recaptured {
+            next.apply_track_parking(track);
+        }
+        self.publish_scheduler_snapshot_arc(Arc::new(next))
     }
 
     pub(in crate::sequencer) fn scene_push_schedule(

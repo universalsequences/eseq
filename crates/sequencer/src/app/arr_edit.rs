@@ -69,6 +69,12 @@ fn next_bar_end(beat: f64) -> f64 {
     (beat / 4.0).floor() * 4.0 + 4.0
 }
 
+/// The tracks a clip on rack `group_id`'s lane plays, whose automation goes
+/// where it goes.
+pub(super) fn rack_clip_tracks(scenes: &ProjectScenes, group_id: u64) -> &[usize] {
+    scenes.rack_bank(group_id).map_or(&[], |bank| &bank.members)
+}
+
 impl App {
     /// The arrangement being edited. The arrangement conceptually always
     /// exists (empty-arrangement spec 4.3); a project whose committed slot is
@@ -315,9 +321,9 @@ impl App {
     /// clip not playing.
     pub fn arr_clip_delete(&mut self, clip_id: ClipId) -> Result<(), String> {
         self.edit_arrangement("Delete clip", |arrangement, _scenes| {
-            let (track, _) = Self::locate_clip(arrangement, clip_id)?;
+            let (track, clip) = Self::locate_clip(arrangement, clip_id)?;
             Self::take_clip(arrangement, track, clip_id);
-            Ok(())
+            arrangement.occlude_track_automation(track, clip.start_beat, clip.end_beat)
         })
     }
 
@@ -345,7 +351,8 @@ impl App {
             if track >= arrangement.track_lanes.len() {
                 return Err(format!("Track {} has no arrangement lane", track + 1));
             }
-            occlude_span(arrangement, scenes, track, start_beat, end_beat)
+            occlude_span(arrangement, scenes, track, start_beat, end_beat)?;
+            arrangement.occlude_track_automation(track, start_beat, end_beat)
         })
     }
 
@@ -377,7 +384,12 @@ impl App {
         occlude_span(arrangement, scenes, track, new_start_beat, new_end_beat)?;
         insert_clip_sorted(arrangement, track, moved);
         arrangement.end_beat = arrangement.end_beat.max(new_end_beat);
-        Ok(())
+        arrangement.carry_track_automation(
+            track,
+            (clip.start_beat, clip.end_beat),
+            new_start_beat,
+            false,
+        )
     }
 
     /// Resize a clip to `[new_start_beat, new_end_beat)`.
@@ -942,9 +954,12 @@ impl App {
 
     /// Delete a rack-lane clip: its members go silent over the span.
     pub fn arr_rack_clip_delete(&mut self, clip_id: ClipId) -> Result<(), String> {
-        self.edit_arrangement("Delete rack clip", |arrangement, _scenes| {
-            let (group_id, _) = Self::locate_rack_clip(arrangement, clip_id)?;
+        self.edit_arrangement("Delete rack clip", |arrangement, scenes| {
+            let (group_id, clip) = Self::locate_rack_clip(arrangement, clip_id)?;
             Self::take_rack_clip(arrangement, group_id, clip_id);
+            for &track in rack_clip_tracks(scenes, group_id) {
+                arrangement.occlude_track_automation(track, clip.start_beat, clip.end_beat)?;
+            }
             Ok(())
         })
     }
@@ -959,7 +974,7 @@ impl App {
         if new_start_beat < 0.0 {
             return Err(format!("Clip start beat {new_start_beat} is before the song"));
         }
-        self.edit_arrangement("Move rack clip", move |arrangement, _scenes| {
+        self.edit_arrangement("Move rack clip", move |arrangement, scenes| {
             let (group_id, clip) = Self::locate_rack_clip(arrangement, clip_id)?;
             let delta = new_start_beat - clip.start_beat;
             if delta == 0.0 {
@@ -969,7 +984,12 @@ impl App {
             moved.start_beat += delta;
             moved.end_beat += delta;
             moved.anchor_beat += delta;
-            Self::place_rack_clip(arrangement, group_id, moved)
+            Self::place_rack_clip(arrangement, group_id, moved)?;
+            for &track in rack_clip_tracks(scenes, group_id) {
+                let span = (clip.start_beat, clip.end_beat);
+                arrangement.carry_track_automation(track, span, new_start_beat, false)?;
+            }
+            Ok(())
         })
     }
 
@@ -1033,7 +1053,7 @@ impl App {
     /// Returns the copy's id.
     pub fn arr_rack_clip_duplicate(&mut self, clip_id: ClipId) -> Result<ClipId, String> {
         let mut copy_id = None;
-        self.edit_arrangement("Duplicate rack clip", |arrangement, _scenes| {
+        self.edit_arrangement("Duplicate rack clip", |arrangement, scenes| {
             let (group_id, clip) = Self::locate_rack_clip(arrangement, clip_id)?;
             let span = clip.end_beat - clip.start_beat;
             let id = arrangement.allocate_clip_id()?;
@@ -1045,6 +1065,10 @@ impl App {
                 ..clip
             };
             Self::place_rack_clip(arrangement, group_id, copy)?;
+            for &track in rack_clip_tracks(scenes, group_id) {
+                let span = (clip.start_beat, clip.end_beat);
+                arrangement.carry_track_automation(track, span, clip.end_beat, true)?;
+            }
             copy_id = Some(id);
             Ok(())
         })?;
@@ -1329,6 +1353,7 @@ impl App {
             .map(|clip| clip.end_beat)
             .chain(arrangement.rack_lanes.values().flatten().map(|clip| clip.end_beat))
             .chain(arrangement.push_lane.iter().map(|push| push.end_beat))
+            .chain(arrangement.automation.iter().flat_map(|lane| &lane.spans).map(|span| span.end_beat))
             .fold(0.0f64, f64::max);
         if end_beat < last_clip_end {
             return Err(format!(
@@ -1568,12 +1593,13 @@ impl App {
                 scenes,
             )
         })?;
-        // Rows say nothing about audio, scene pushes or the loop brace: those
+        // Rows say nothing about audio, scene pushes, automation or the loop brace: those
         // lanes (and the audio sources) and the brace carry over unchanged.
         if let Some(before) = &before {
             arrangement.loop_range = before.loop_range;
             arrangement.audio_lanes = before.audio_lanes.clone();
             arrangement.push_lane = before.push_lane.clone();
+            arrangement.automation = before.automation.clone();
             arrangement.inherit_audio_sources(before);
         }
         self.commit_arrangement_edit("Replace arrangement", before, Some(arrangement))
@@ -1753,6 +1779,7 @@ mod tests {
         audio_sources: std::collections::BTreeMap::new(),
         next_audio_source_id: 0,
         push_lane: Vec::new(),
+        automation: Vec::new(),
         };
         let revision = app.state.committed_song_revision();
         app.state
@@ -1898,6 +1925,7 @@ mod tests {
         audio_sources: std::collections::BTreeMap::new(),
         next_audio_source_id: 0,
         push_lane: Vec::new(),
+        automation: Vec::new(),
         };
         let depth = app.history.undo_len();
         app.arr_replace(arrangement.clone()).expect("arr_replace");

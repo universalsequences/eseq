@@ -1982,7 +1982,8 @@ impl HostKinds {
     /// each tick, pushed when they moved.
     pub(super) fn sync_overriding(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
         let tracks = app.arrangement_overrides();
-        let any = tracks.iter().any(|&id| id != 0) || app.state.song_scene_latch();
+        let any = tracks.iter().any(|&id| id != 0) || app.state.song_scene_latch()
+            || app.any_automation_overridden();
         let next = (self.song.generation, (any, app.play_would_launch_scene()), tracks);
         if self.song.overriding.as_ref() == Some(&next) {
             return;

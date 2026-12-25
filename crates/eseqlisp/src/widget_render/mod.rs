@@ -1543,6 +1543,7 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &drum_pad::DRUM_PAD_WIDGET,
     &color_picker::COLOR_PICKER_WIDGET,
     &automation_lane::AUTOMATION_LANE_WIDGET,
+    &timeline::curve_lane::CURVE_LANE_WIDGET,
     &curve_editor::CURVE_EDITOR_WIDGET,
 ];
 

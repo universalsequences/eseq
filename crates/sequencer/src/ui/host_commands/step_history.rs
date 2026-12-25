@@ -43,6 +43,22 @@ pub(super) enum PianoRollLanding {
     Recorded,
 }
 
+/// A track's fader or pan moved by hand: recorded as automation, or set over
+/// the automation driving it (`step_print::automate_edit`).
+fn automate_mixer_edit(app: &mut app::App, shared: &SharedHandles, payload: &Value) -> bool {
+    use sequencer::process::ParamTarget;
+    let Value::Map(map) = payload else { return false };
+    let target = match map_string(map, "op").as_deref() {
+        Some("volume") => ParamTarget::TrackVolume,
+        Some("pan") => ParamTarget::TrackPan,
+        _ => return false,
+    };
+    let (Some(track), Some(value)) = (map_usize(map, "track"), map_number(map, "value")) else {
+        return false;
+    };
+    crate::step_print::automate_edit(app, shared, track, &[(target, value as f32)])
+}
+
 /// What a piano-roll note edit refreshes, the legacy piano roll's actions
 /// and the note setters alike: the piano roll's items (and the views over
 /// the track), the step panels once an entry is committed, and a pause in
@@ -711,6 +727,7 @@ pub(super) fn handle(
                 ))),
             }
         }
+        "slice3-history-action" if automate_mixer_edit(&mut app, ctx.shared, &payload) => {}
         "slice3-history-action" | "track-tuning-action" => match if name == "track-tuning-action" {
             apply_track_tuning_host_command(&mut app, &payload)
         } else {

@@ -739,6 +739,7 @@ pub(super) fn handle(
                         .collect::<Vec<_>>();
                     if !is_step_plock
                         && try_latch_effect_param_print(
+                            app,
                             ctx.shared,
                             track,
                             slot_idx,
@@ -848,6 +849,7 @@ pub(super) fn handle(
                     }
                     let print_gesture = !wrote_neural_plock
                         && try_latch_effect_param_print(
+                            app,
                             ctx.shared,
                             track,
                             slot_idx,
@@ -977,7 +979,8 @@ pub(super) fn handle(
                                 let next =
                                     desc.clamp(if current > 0.5 { 0.0 } else { 1.0 });
                                 if selected.is_empty() {
-                                    if try_latch_param_print(
+                                    if divert_param_edit(
+                                        app,
                                         ctx.shared,
                                         track,
                                         &[(PrintTarget::MidiFx { slot_idx, param_idx }, next)],
@@ -1020,6 +1023,9 @@ pub(super) fn handle(
                             .cloned();
                         if let Some(desc) = desc {
                             let is_audio = app.is_audio_track(track);
+                            let automated = app
+                                .effect_automation_target(track, slot_idx, param_idx)
+                                .and_then(|target| app.automated_value(track, &target));
                             let chain = &state.pattern.effect_chains[track];
                             let neural_selection =
                                 selected_neural_neurons.lock().unwrap().clone();
@@ -1028,7 +1034,7 @@ pub(super) fn handle(
                                 .map(|slot| {
                                     let default = slot.defaults.get(param_idx);
                                     if is_audio {
-                                        return default;
+                                        return automated.unwrap_or(default);
                                     }
                                     sequencer::lisp_host::selected_neural_effect_plock_value(
                                         &state,
@@ -1046,6 +1052,7 @@ pub(super) fn handle(
                                                 slot.plocks.get(step, param_idx)
                                             })
                                     })
+                                    .or(automated)
                                     .unwrap_or(default)
                                 })
                                 .unwrap_or(desc.default);
@@ -1059,6 +1066,11 @@ pub(super) fn handle(
                                     track,
                                     slot_idx,
                                     &[(param_idx, next)],
+                                ) && !divert_param_edit(
+                                    app,
+                                    ctx.shared,
+                                    track,
+                                    &[(PrintTarget::Effect { slot_idx, param_idx }, next)],
                                 ) {
                                     app::apply_command(
                                         &mut app,
@@ -1239,6 +1251,7 @@ pub(super) fn handle(
                             }
                             let print_gesture = !wrote_neural_plock
                                 && try_latch_effect_param_print(
+                                    app,
                                     ctx.shared,
                                     track,
                                     slot_idx,
@@ -1451,7 +1464,8 @@ pub(super) fn handle(
                         .and_then(|slots| slots.get(slot_idx))
                     {
                         let print_gesture = desc.is_some()
-                            && try_latch_param_print(
+                            && divert_param_edit(
+                                app,
                                 ctx.shared,
                                 track,
                                 &[(PrintTarget::MidiFx { slot_idx, param_idx }, clamped)],
@@ -1554,7 +1568,8 @@ pub(super) fn handle(
                             .and_then(|slots| slots.get(slot_idx))
                         {
                             let value = selected_idx as f32;
-                            let print_gesture = try_latch_param_print(
+                            let print_gesture = divert_param_edit(
+                                app,
                                 ctx.shared,
                                 track,
                                 &[(PrintTarget::MidiFx { slot_idx, param_idx }, value)],
@@ -2255,6 +2270,7 @@ fn lock_selected_regions(
 }
 
 fn try_latch_effect_param_print(
+    app: &mut app::App,
     shared: &SharedHandles,
     track: usize,
     slot_idx: usize,
@@ -2276,7 +2292,7 @@ fn try_latch_effect_param_print(
             )
         })
         .collect::<Vec<_>>();
-    try_latch_param_print(shared, track, &targets)
+    divert_param_edit(app, shared, track, &targets)
 }
 
 /// Queue the panel-tree rebuild through the normal post-event invalidation
