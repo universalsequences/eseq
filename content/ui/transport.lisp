@@ -59,7 +59,7 @@
 ;; before the transport body runs.
 (import eseq.scene-banks :refer (scene-viewed-bank view-scene-bank! view-new-scene-bank!
                                  show-all-tracks toggle-show-all-tracks!))
-(import eseq.view-kit :refer (open-menu! menu-of nothing listed? rgb-part palette-color-names))
+(import eseq.view-kit :refer (open-menu! menu-of nothing listed? rgb-part palette-color-names track-palette))
 (import eseq.kinds :refer (transport master engine song project scenes banks launch! roll-rate-options
                            delete-scene! launch-quantize-options record-quantize-options))
 (import eseq.menus :as menus)
@@ -883,7 +883,7 @@
 
 (def scene-color-menu-item ()
   (let ((s scene-bank-menu.scene)
-        (palette (seq-track-palette)))
+        (palette (track-palette)))
     (apply menu-item "Color"
       :key "scene-color-menu" :icon :swatch
       (each (range 0 (len palette)) |i|
@@ -2165,11 +2165,11 @@
 (def scene-colored? (s) (and s (not (= s.color nil)) (>= s.color 0)))
 
 ;; A scene's pad color as (r g b) scaled by `k` and lifted toward white by
-;; `lift`: its palette color, a neutral gray while it has none.
-(def scene-pad-rgb (s k lift)
+;; `lift`: its color in `palette`, a neutral gray while it has none.
+(def scene-pad-rgb (palette s k lift)
   (let ((c (if (= s.color nil)
              nil
-             (if (>= s.color 0) (nth (seq-track-palette) s.color) nil))))
+             (if (>= s.color 0) (nth palette s.color) nil))))
     (map (lambda (i)
            (let ((v (if c (rgb-part c i) 0.52)))
              (+ (* k v (- 1 lift)) lift)))
@@ -2177,15 +2177,15 @@
 
 ;; A playing scene's color: full strength, lifted toward white. The pad and
 ;; its mark share it.
-(def scene-pad-lit-rgb (s) (scene-pad-rgb s 1.0 0.45))
+(def scene-pad-lit-rgb (palette s) (scene-pad-rgb palette s 1.0 0.45))
 
 ;; Click launches (Shift and Command push, as on the transport row's
 ;; pills), drag reorders, right-click opens the scene menu.
-(def scene-pad (s)
+(def scene-pad (palette s)
   (let ((scene s.index)
         ;; Resting: pulled down. Playing: full strength, lifted toward white.
-        (c (scene-pad-rgb s 0.55 0.0))
-        (a (scene-pad-lit-rgb s)))
+        (c (scene-pad-rgb palette s 0.55 0.0))
+        (a (scene-pad-lit-rgb palette s)))
     (box :key (str "rail-scene-pad-" scene)
       :debug-name (str "rail-scene-pad-" scene)
       :width scene-pad-width :height scene-pad-height
@@ -2247,11 +2247,11 @@
 
 ;; The pad row inside the push morph's box (the pads stay in place, hidden,
 ;; while one is pushed: the drag is theirs).
-(def scene-pad-row (b)
+(def scene-pad-row (palette b)
   (let ((target (pushed-scene))
         (from transport.scene))
-    (let ((t (if target (scene-pad-rgb target 1.0 0.15) (list 0 0 0)))
-          (f (if from (scene-pad-rgb from 1.0 0.15) (list 0 0 0))))
+    (let ((t (if target (scene-pad-rgb palette target 1.0 0.15) (list 0 0 0)))
+          (f (if from (scene-pad-rgb palette from 1.0 0.15) (list 0 0 0))))
       (box :key "titlebar-scene-pad-box"
         :background "scene-morph-bg"
         :on (if target 1 0)
@@ -2264,15 +2264,15 @@
         :fr (nth f 0) :fg (nth f 1) :fb (nth f 2)
         :tr (nth t 0) :tg (nth t 1) :tb (nth t 2)
         (h-stack :key "titlebar-scene-pad-row" :gap scene-pad-gap :align :center
-          (each b.scenes |s| (scene-pad s))
+          (each b.scenes |s| (scene-pad palette s))
           (if (bank-full? b) (nothing) (scene-pad-slot (bank-size b))))))))
 
 ;; The marks under the pad row, one per pad (and a gap under the "add"
 ;; pad, so both rows are as wide and their pads line up).
-(def scene-pad-marks (b)
+(def scene-pad-marks (palette b)
   (h-stack :key "titlebar-scene-pad-marks" :gap scene-pad-gap :align :center
     (each b.scenes |s|
-      (let ((a (scene-pad-lit-rgb s)))
+      (let ((a (scene-pad-lit-rgb palette s)))
         (box :key (str "rail-scene-mark-" s.index)
           :debug-name (str "rail-scene-mark-" s.index)
           :width scene-pad-width :height scene-pad-mark-height
@@ -2292,9 +2292,10 @@
 (def scene-pads (b)
   (box :key "titlebar-scene-pads-room"
     :width (scene-pad-row-widest) :h-align :start
-    (v-stack :key "titlebar-scene-pads-stack" :gap 0.1
-      (scene-pad-row b)
-      (scene-pad-marks b))))
+    (let ((palette (track-palette)))
+      (v-stack :key "titlebar-scene-pads-stack" :gap 0.1
+        (scene-pad-row palette b)
+        (scene-pad-marks palette b)))))
 
 (def bank-letter (b) (substring b.label 0 1))
 

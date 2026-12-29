@@ -9967,7 +9967,6 @@ use panel_kinds_seed::*;
         let displayed = |app: &sequencer::app::App| {
             (0..app.tracks.len()).map(|track| track_display_color(app, track)).collect::<Vec<_>>()
         };
-        let original = displayed(&app);
         editor.runtime_mut().eval_str("(seq-theme-phosphor)")
             .expect("apply Phosphor through public command");
         editor.refresh_runtime_side_effects();
@@ -9992,8 +9991,12 @@ use panel_kinds_seed::*;
             let loaded_tint = eseqlisp::theme::TRACK_TINT();
             assert_ne!(loaded_tint, tint, "{} must declare its own :track-tint", path.display());
             let has_palette = eseqlisp::theme::track_palette().iter().any(|c| c.a > 0.0);
-            if loaded_tint.a == 0.0 && !has_palette {
-                assert_eq!(displayed(&app), original, "{}", path.display());
+            // A theme may also set its own `:track-color-<name>`s.
+            let default_theme = eseqlisp::theme::default_theme();
+            let stock_colors = eseqlisp::theme::current().track_color_pink == default_theme.track_color_pink
+                && eseqlisp::theme::current().track_color_orange == default_theme.track_color_orange;
+            if loaded_tint.a == 0.0 && !has_palette && stock_colors {
+                assert_eq!(displayed(&app), authored, "{}", path.display());
             }
         }
         assert_eq!(app.track_colors, authored, "theme switching must not edit project colors");
@@ -10019,7 +10022,7 @@ use panel_kinds_seed::*;
             .expect("apply Aura through its public command");
         editor.refresh_runtime_side_effects();
 
-        let (tint, palette) = eseqlisp::theme::track_display_key();
+        let (tint, palette, _) = eseqlisp::theme::track_display_key();
         assert_eq!(tint.a, 0.0, "Aura recolors tracks via its palette, not a flat tint");
         let set: Vec<_> = palette.iter().filter(|c| c.a > 0.0).collect();
         assert_eq!(set.len(), 6, "Aura sets its six hues");

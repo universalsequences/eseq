@@ -20,7 +20,7 @@
 
 (import eseq.track-collapse)
 (import eseq.drum-rack-v2)
-(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing palette-color-names))
+(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing palette-color-names track-palette))
 (import eseq.preview-strip :refer (sync-preview! toggle-preview! preview-strip))
 (import eseq.kinds :refer (track tracks scenes groups project selection browser banks
                            instance-row activate-instance-like-bank! purge-unused-instances!))
@@ -1175,7 +1175,7 @@
 
 ;; Shared colored-collection items for both preset and sample context menus.
 (def collection-menu-items (key-prefix current-color on-pick)
-  (let ((palette (seq-track-palette)))
+  (let ((palette (track-palette)))
     (append
       (each (range 0 (len palette)) |i|
         (menu-item (nth palette-color-names i)
@@ -1958,12 +1958,12 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; In the Sounds tab a collected row shows its color where the others show
 ;; their type's icon. In a collection's own tab the color is the tab, so
 ;; every row keeps its type icon there.
-(def preset-row (p)
+(def preset-row (palette p)
   (let ((color (preset-collection p))
         (chip (and (>= (preset-collection p) 0) (not (= browser-view.tab "collection")))))
     (dict :kind p.type :label p.name :name p.name :path p.path
           :icon (if chip nil p.icon)
-          :swatch (if chip (nth (seq-track-palette) color) nil)
+          :swatch (if chip (nth palette color) nil)
           :collection color
           :pads p.pads :author p.author :tags p.tags)))
 
@@ -1971,10 +1971,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; the chosen collection, as tree rows.
 (def preset-rows (files)
   (let ((search (string-downcase browser-view.search))
-        (wanted (if (= browser-view.tab "collection") browser-view.collection -1)))
+        (wanted (if (= browser-view.tab "collection") browser-view.collection -1))
+        (palette (track-palette)))
     browser-view.collections-epoch
     (filter (lambda (row) (or (< wanted 0) (= (get row :collection) wanted)))
-      (map preset-row
+      (map (lambda (p) (preset-row palette p))
         (if (= search "")
           files
           (filter |p| (string-contains? (string-downcase p.name) search) files))))))
@@ -1985,7 +1986,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (let ((used (append
                 (map preset-collection (append browser.sound-presets browser.kit-presets))
                 (seq-collection-sample-colors))))
-    (filter (lambda (i) (listed? i used)) (range 0 (len (seq-track-palette))))))
+    (filter (lambda (i) (listed? i used)) (range 0 (len palette-color-names)))))
 
 ;; Show collection `i`'s tab.
 (def select-collection (i)
@@ -4124,7 +4125,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def rail-tab-column ()
   (let ((tabs (rail-tabs))
       (used (collections-in-use))
-      (palette (seq-track-palette)))
+      (palette (track-palette)))
     (box :key "icon-tabs" :width 3.8 :height :fill :padding 0
       (scroll :key "icon-tabs-scroll" :width :fill :height :fill :scrollbar :auto
         (v-stack :key "icon-tabs-column" :width 3.0 :gap 0.28

@@ -36,7 +36,7 @@
 ;; transport strip is viewing (scene-banks spec 10.1).
 (import eseq.scene-banks :refer (scene-viewed-bank scene-viewed-bank-id scene-viewed-bank-label clip-in-viewed-bank?
                                  bank-tracks))
-(import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of prop-if bare-text palette-color-names
+(import eseq.view-kit :refer (open-menu! menu-of nothing listed? index-of prop-if bare-text palette-color-names track-palette
                               rgb-part color-rgba track-color-part find))
 (import eseq.kinds :refer (track tracks buses groups routes graphs selection master project song
                            delete-rack-clip!
@@ -285,7 +285,7 @@
 ;; A "Color" submenu: one row per palette color, its swatch drawn in the
 ;; color and the target's `current` color checked.
 (def color-menu-action (current)
-  (let ((palette (seq-track-palette)))
+  (let ((palette (track-palette)))
     (dict :id :color-menu :label "Color" :icon :swatch :icon-color current
           :children
           (map (lambda (i)
@@ -320,7 +320,7 @@
 (def save-to-collection-prompt (t g)
   (palette-prompt "Save to Collection"
     :placeholder "Choose a color"
-    :choices (let ((palette (seq-track-palette)))
+    :choices (let ((palette (track-palette)))
                (map (lambda (i) (dict :label (nth palette-color-names i) :value i
                                       :swatch (nth palette i)))
                     (range 0 (len palette-color-names))))

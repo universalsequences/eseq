@@ -2933,7 +2933,7 @@ struct ModelRevision {
     device_registry: u64,
     /// The display tint and palette track colors go through (a theme change
     /// bumps no epoch).
-    track_tint: ThemeTint,
+    track_tint: eseqlisp::theme::TrackDisplayKey,
     /// The same for p-lock variant and sound palette colors (the sound
     /// palette's sync compares it; read once per tick here).
     variant_tint: ThemeTint,
