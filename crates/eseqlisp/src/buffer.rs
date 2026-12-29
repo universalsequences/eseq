@@ -2085,7 +2085,7 @@ impl CommittedSubtreeSnapshot {
     }
 }
 
-fn is_subtree_boundary(root_id: Option<u64>, parent_root_id: Option<u64>) -> bool {
+pub(crate) fn is_subtree_boundary(root_id: Option<u64>, parent_root_id: Option<u64>) -> bool {
     root_id.is_some() && root_id != parent_root_id
 }
 

@@ -2993,6 +2993,58 @@ mod tests {
         assert_eq!(text, Value::String("count: 2".to_string()));
     }
 
+    /// State such as scroll offsets is kept by stable id, so a widget in a
+    /// keyed subtree has one id whether its full tree or only the subtree
+    /// rendered. Same-key widgets in one subtree still get their own.
+    #[test]
+    fn subtree_widget_ids_agree_between_full_and_subtree_renders() {
+        fn widget_ids(value: &Value, text: &str, ids: &mut Vec<Value>) {
+            let Value::Map(map) = value else { return };
+            let prop = |name: &str| map.get(name).map(|cell| cell.borrow().clone());
+            if prop("text") == Some(Value::String(text.to_string())) {
+                ids.push(prop("__stable-widget-id").expect("stable id"));
+            }
+            if let Some(Value::List(children)) = prop("children") {
+                children.iter().for_each(|child| widget_ids(&child.borrow(), text, ids));
+            }
+        }
+        let mut runtime = Runtime::new();
+        runtime.register_reactive("APP", vec![("counter", Value::Number(1.0))], false);
+        runtime
+            .eval_str(
+                r#"
+                (module subtree-id-test)
+                (effect-buffer "*subtree-ids*"
+                  (v-stack
+                    (label "static")
+                    (subtree :key "panel"
+                      (v-stack
+                        (label (fmt "count: {}" APP.counter))
+                        (h-stack (label "row" :key "row"))
+                        (h-stack (label "row" :key "row"))))))
+                "#,
+            )
+            .expect("eval subtree effect");
+        let full = runtime.take_pending_buffer_widget_trees();
+        let crate::vm::PendingUiUpdate::FullTree(full) = &full[0] else {
+            panic!("expected full tree");
+        };
+        let mut full_ids = Vec::new();
+        widget_ids(&full.tree, "row", &mut full_ids);
+        assert_eq!(full_ids.len(), 2);
+        assert_ne!(full_ids[0], full_ids[1], "same-key widgets must not share an id");
+
+        runtime.set_reactive("APP", "counter", Value::Number(2.0));
+        runtime.run_reactive_cycle();
+        let pending = runtime.take_pending_buffer_widget_trees();
+        let crate::vm::PendingUiUpdate::ReplaceSubtree { tree, .. } = &pending[0] else {
+            panic!("expected replace subtree update");
+        };
+        let mut subtree_ids = Vec::new();
+        widget_ids(tree, "row", &mut subtree_ids);
+        assert_eq!(subtree_ids, full_ids);
+    }
+
     #[test]
     fn active_subtree_reactive_update_reuses_targeted_layout() {
         let mut runtime = Runtime::new();
