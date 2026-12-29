@@ -5690,10 +5690,8 @@ fn tree_detail_yields_to_the_label_on_narrow_rows() {
     );
     let (default, default_cells) = render(false, 20);
     assert!(default.iter().any(|t| t == "1 bar · 1/16"), "{default:?}");
-    assert!(
-        !default.iter().any(|t| t == "Dilla take"),
-        "label truncates: {default:?}"
-    );
+    // The label keeps its text and fades out where the detail starts.
+    assert!(default.iter().any(|t| t == "Dilla take"), "{default:?}");
     assert!(default_cells.contains("1 bar · 1/16"), "{default_cells}");
     assert!(
         !default_cells.contains("Dilla take"),
@@ -8715,6 +8713,9 @@ fn probing_focused_text_input_for_backspace_does_not_move_its_caret() {
         input.rect.row + 0.5,
     );
 
+    // The click focuses the input; where it puts the caret depends on font
+    // metrics this harness lacks.
+    editor.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     assert!(editor.focused_widget_consumes_key(
         KeyCode::Backspace,
         KeyModifiers::NONE,

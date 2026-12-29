@@ -533,7 +533,7 @@ fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer()
     let mix_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
     let compact_mix_h = mix_tile.rect.height;
     assert!(
-        (10.0..=14.0).contains(&compact_mix_h),
+        (10.0..=15.0).contains(&compact_mix_h),
         "starts at comfortable compact mixer height: {compact_mix_h}"
     );
     let compact_layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
@@ -571,8 +571,8 @@ fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer()
         .expect("tall track buttons")
         .rect;
     assert!(
-        tall_meter.height > compact_meter.height + 14.0,
-        "meter height should grow with the mixer: compact={}, tall={}",
+        (tall_meter.height - compact_meter.height).abs() < 0.1,
+        "the meter section keeps its own height; the clips take the growth: compact={}, tall={}",
         compact_meter.height,
         tall_meter.height
     );

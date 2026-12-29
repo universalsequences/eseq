@@ -7,9 +7,7 @@ fn about_sample_credits_have_visible_geometry_and_can_close() {
     editor.set_active_buffer(id);
     editor.set_layout_viewport(160, 60);
     editor.runtime_mut().eval_str(r#"(eseq.file-dialogs/open-about "test")"#).unwrap();
-    editor.runtime_mut().run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    let layout = editor.widget_layout().unwrap();
+    let layout = modals_layout(&mut editor);
     let credits = find_layout_node_by_stable_key_suffix(&layout, "/about-sample-credits")
         .expect("sample attribution container");
     let viewport = find_layout_node_by_stable_key_suffix(&layout, "/about-credit-scroll").unwrap();
@@ -25,7 +23,5 @@ fn about_sample_credits_have_visible_geometry_and_can_close() {
     let close = find_layout_node_by_stable_key_suffix(&layout, "/about-ok").unwrap();
     assert_finite_nonzero_rect(close, "close about");
     editor.runtime_mut().eval_str("(eseq.file-dialogs/close-about)").unwrap();
-    editor.runtime_mut().run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/about-sample-credits").is_none());
+    assert!(find_layout_node_by_stable_key_suffix(&modals_layout(&mut editor), "/about-sample-credits").is_none());
 }

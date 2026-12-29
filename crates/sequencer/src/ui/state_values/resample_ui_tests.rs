@@ -66,10 +66,7 @@ fn resample_command_prints_the_ring_and_sends_the_crop_with_name_and_tags() {
     assert_eq!(eval(&mut editor, "(let ((v eseq.resample/resample-view)) (first v.tags))"), Value::String("Resampled".into()));
 
     // The modal lays out with the waveform, crop pickers and the Add button.
-    editor.runtime_mut().run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-    let layout = editor.widget_layout().unwrap();
+    let layout = modals_layout(&mut editor);
     for key in ["/resample-wave-container", "resample-wave-resample://", "/resample-start", "/resample-end", "/resample-name", "/resample-commit"] {
         let node = find_layout_node_by_stable_key_prefix_or_suffix(&layout, key).unwrap_or_else(|| panic!("{key}"));
         assert_finite_nonzero_rect(node, key);

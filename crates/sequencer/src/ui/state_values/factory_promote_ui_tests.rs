@@ -71,10 +71,7 @@ fn promote_modal_lists_skips_and_commits_the_name() {
     eval(&mut editor, "(eseq.factory-promote/open \"Chicken Kit\")");
     assert_eq!(eval(&mut editor, &form("open")), Value::Bool(true));
 
-    editor.runtime_mut().run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-    let layout = editor.widget_layout().unwrap();
+    let layout = modals_layout(&mut editor);
     for key in ["/name", "/skip-0", "/commit", "/cancel"] {
         let node = find_by_key_suffix(&layout, key).unwrap_or_else(|| panic!("{key}"));
         assert_finite_nonzero_rect(node, key);

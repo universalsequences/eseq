@@ -23,6 +23,8 @@
 (import eseq.effects.state :as fx-state)
 
 (export new-view
+        panel-tray-count
+        panel-tray-rows
         dock-buffer-in-main
         close-tile
         add-view
@@ -1776,9 +1778,6 @@
         (each (let ((v (if tab-menu-view (find-view tab-menu-view) nil)))
                 (if v (tab-menu-entries v) (list)))
               |entry| entry)))))
-
-(let ((b eseq.browser/browser-view))
-  (set! b.packages-panels (dict :count panel-tray-count :render panel-tray-rows)))
 
 (effect-buffer "*views*"
   (views-rail-body))

@@ -243,6 +243,10 @@ for _name, _updates in CURATED_OPERATOR_UPDATES.items():
     CURATED_OPERATORS.setdefault(_name, {}).update(_updates)
 
 
+# `@role` values: a param's envelope stage, an output's signal.
+ENVELOPE_ROLES = ["attack", "decay", "sustain", "release"]
+SIGNAL_ROLES = ["trigger", "gate", "velocity", "duration", "note", "mod"]
+
 ATTRIBUTE_SPECS = {
     "@amp": {"type": "bool", "summary": "Marks an out as the voice amp envelope; the host releases a voice once it decays to silence."},
     "@N": {"type": "int", "summary": "FFT/window size for spectral operators.", "aliases": ["@n"]},
@@ -295,7 +299,7 @@ ATTRIBUTE_SPECS = {
     "@ratio": {"type": "signal|float", "summary": "Compressor ratio."},
     "@release": {"type": "signal|float", "summary": "Compressor release time."},
     "@repeats": {"type": "int[]", "summary": "Per-axis repeat counts."},
-    "@role": {"type": "enum", "values": ["attack", "decay", "sustain", "release"], "summary": "Envelope role for a param that declares @env."},
+    "@role": {"type": "enum", "values": ENVELOPE_ROLES + SIGNAL_ROLES, "summary": "Envelope role (attack, decay, sustain, release) for a param that declares @env, or signal role (trigger, gate, velocity, duration, note, mod) for an out that declares @modulator."},
     "@shape": {"type": "int[]", "summary": "Tensor shape."},
     "@sidechain": {"type": "symbol|expr", "summary": "Compressor sidechain signal."},
     "@size": {"type": "int", "summary": "Tensor size for tensor noise."},
@@ -306,6 +310,12 @@ ATTRIBUTE_SPECS = {
     "@view": {"type": "enum", "values": ["number", "scope", "spectrogram", "meter"], "summary": "Probe display hint passed through to the manifest. Defaults to number."},
 }
 
+
+# Enum values an operator accepts when it takes only some of an attribute's.
+OPERATOR_ATTRIBUTE_VALUES = {
+    ("param", "@role"): ENVELOPE_ROLES,
+    ("out", "@role"): SIGNAL_ROLES,
+}
 
 CURATED_OPERATOR_ATTRIBUTES = {
     "__modulated-param": ["@mode", "@min", "@max"],
@@ -319,7 +329,7 @@ CURATED_OPERATOR_ATTRIBUTES = {
     "ir": ["@file", "@channel", "@mono", "@start", "@end", "@normalize", "@name"],
     "make-tensor-history": ["@shape", "@data"],
     "noise": ["@size", "@hop", "@hopSize"],
-    "out": ["@name", "@amp", "@modulator"],
+    "out": ["@name", "@amp", "@modulator", "@role"],
     "param": [
         "@default",
         "@min",
@@ -341,7 +351,7 @@ CURATED_OPERATOR_ATTRIBUTES = {
         "@generated-for",
         "@modulator-slot",
     ],
-    "probe": ["@id", "@view", "@name"],
+    "probe": ["@id", "@view", "@name", "@hop"],
     "partition-ir": ["@N", "@n", "@hop", "@hopSize"],
     "partitioned-convolve": ["@N", "@n", "@hop", "@hopSize", "@gain"],
     "partitioned-spectral-mac": ["@N", "@n"],
@@ -967,13 +977,13 @@ def infer_outputs(name: str, category: str):
     return [{"name": "out", "kind": result_kind_for_operator(name, category), "summary": "Operator result.", "index": 0}]
 
 
-def attribute_docs(names):
+def attribute_docs(names, operator):
     docs = []
     for name in sorted(set(names)):
         spec = ATTRIBUTE_SPECS.get(name, {"type": "unknown", "summary": "Attribute observed in evaluator source."})
         doc = {"name": name, "type": spec.get("type", "unknown"), "summary": spec["summary"]}
         if "values" in spec:
-            doc["values"] = spec["values"]
+            doc["values"] = OPERATOR_ATTRIBUTE_VALUES.get((operator, name), spec["values"])
         if "aliases" in spec:
             doc["aliases"] = spec["aliases"]
         docs.append(doc)
@@ -1061,7 +1071,7 @@ def build_operators(operator_map, attrs_by_fn, preserved_preamble_operators=None
                 "inputs": inputs,
                 "outputs": outputs,
                 "attributes": attrs,
-                "attribute_docs": attribute_docs(attrs),
+                "attribute_docs": attribute_docs(attrs, name),
                 "implementation": {
                     "function": base["implementation"],
                     "source_file": "LispEvaluator.swift",
@@ -1102,7 +1112,7 @@ def build_operators(operator_map, attrs_by_fn, preserved_preamble_operators=None
                 "output_count": {"minimum": len(outputs), "maximum": len(outputs)},
                 "inputs": apply_required_flags(infer_inputs_from_signatures(operator["name"], signatures), operator["arity"]),
                 "outputs": outputs,
-                "attribute_docs": attribute_docs(attrs),
+                "attribute_docs": attribute_docs(attrs, operator["name"]),
                 "implementation": {"function": None, "source_file": "generated preamble"},
                 "documentation": {"source": "curated-preamble", "port_docs": "curated-from-signature"},
             }

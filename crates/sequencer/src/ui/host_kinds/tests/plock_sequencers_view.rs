@@ -51,6 +51,11 @@ fn layout_of(h: &mut Harness, buffer: &str) -> Arc<eseqlisp::layout::LayoutNode>
         .id;
     h.editor.set_active_buffer(id);
     render(h);
+    // The first render after a view change can put the browser back in the
+    // tile; this helper wants the named buffer alone.
+    if h.editor.active_buffer().name != buffer {
+        h.editor.set_active_buffer(id);
+    }
     h.editor.widget_layout().expect("layout")
 }
 
