@@ -1267,7 +1267,7 @@ pub struct App {
     /// Automated parameters set by hand while their automation played, with
     /// the value they hold until Back to Arrangement.
     pub(crate) automation_overrides:
-        std::collections::HashMap<(usize, crate::process::ParamTarget), f32>,
+        std::collections::HashMap<crate::macro_engine::ScopedParamTarget, f32>,
     pub(crate) scene_push_owner: scene_push_lane::ScenePushOwner,
     /// What `schedule_arrangement_params` last handed the scheduler.
     pub(crate) scheduled_arrangement_params: scene_push_lane::ScheduledParamsKey,

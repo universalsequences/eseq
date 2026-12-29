@@ -3,14 +3,16 @@
 //!
 //! While an arrangement take records, moving a parameter opens a *pass* in
 //! the capture take instead of writing the pattern. The pass follows the
-//! knob, then holds its last value to the end of the clip under it, both in
-//! what is heard and in what Stop commits. Outside a take, moving a knob its
+//! knob, then holds its last value from clip to clip, until one whose own
+//! value for the parameter differs ([`App::held_until`]), both in what is
+//! heard and in what Stop commits. Outside a take, moving a knob its
 //! automation is driving overrides that automation until Back to Arrangement.
 
 use std::time::{Duration, Instant};
 
 use super::song_capture::{CaptureLaunchEvent, CaptureLaunchKind};
 use super::App;
+use crate::macro_engine::ParamScope;
 use crate::process::ParamTarget;
 use crate::sequencer::{
     AutomationShape, LaneSpan, ProjectArrangement, ProjectScenes, RackMacroId,
@@ -28,7 +30,7 @@ const STEP_BEATS: f64 = 0.01;
 /// One knob gesture of a take.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutomationPass {
-    pub track: usize,
+    pub scope: ParamScope,
     /// As automation stores it (no live node id).
     pub target: ParamTarget,
     pub shape: AutomationShape,
@@ -42,7 +44,7 @@ pub struct AutomationPass {
     /// known (the clip under it is still being recorded).
     pub hold_end: Option<f64>,
     /// Let go while its track recorded audio, whose region is written after
-    /// the take: the value holds to Stop, where that region ends.
+    /// the take: that region ends at Stop.
     until_stop: bool,
     /// Still heard.
     holding: bool,
@@ -70,8 +72,16 @@ impl AutomationPass {
     }
 }
 
-/// Whether `event` changes what `track` plays.
-fn launches_on(event: &CaptureLaunchEvent, track: usize) -> bool {
+/// Whether `event` changes what `scope` plays. A group plays on through a
+/// launch on one of its tracks.
+fn launches_on(event: &CaptureLaunchEvent, scope: ParamScope) -> bool {
+    let ParamScope::Track(track) = scope else {
+        return match event.kind {
+            CaptureLaunchKind::Scene { .. } => true,
+            CaptureLaunchKind::Tracks { .. } => false,
+            CaptureLaunchKind::Release { scene, .. } => scene,
+        };
+    };
     match &event.kind {
         CaptureLaunchKind::Scene { except, .. } => !except.contains(&track),
         CaptureLaunchKind::Tracks { overrides } => overrides.iter().any(|(on, _)| *on == track),
@@ -79,7 +89,32 @@ fn launches_on(event: &CaptureLaunchEvent, track: usize) -> bool {
     }
 }
 
-/// What is arranged on `track` (in rack `rack`) at `beat`: the end of the
+/// The spans arranged on `track`: its own clips' and regions', and its
+/// rack's.
+fn arranged_lanes(
+    arrangement: &ProjectArrangement,
+    scenes: &ProjectScenes,
+    track: usize,
+) -> [Vec<(f64, f64)>; 2] {
+    let spans = |start: f64, end: f64| (start, end);
+    let own = (arrangement.track_lanes.get(track).into_iter().flatten())
+        .map(|clip| spans(clip.start_beat(), clip.end_beat()))
+        .chain(
+            (arrangement.audio_lanes.get(track).into_iter().flatten())
+                .map(|region| spans(region.start_beat(), region.end_beat())),
+        )
+        .collect::<Vec<_>>();
+    let rack = scenes.rack_member_slot(track).and_then(|(id, _)| arrangement.rack_lanes.get(&id));
+    let rack: Vec<_> =
+        rack.into_iter().flatten().map(|clip| spans(clip.start_beat(), clip.end_beat())).collect();
+    [own, rack]
+}
+
+fn arranged_spans(arrangement: &ProjectArrangement, scenes: &ProjectScenes, track: usize) -> Vec<(f64, f64)> {
+    arranged_lanes(arrangement, scenes, track).concat()
+}
+
+/// What is arranged on `track` at `beat`: the end of the
 /// clip playing there, else the span of the next one.
 enum Arranged {
     Until(f64),
@@ -93,17 +128,7 @@ fn arranged_at(
     track: usize,
     beat: f64,
 ) -> Arranged {
-    let spans = |start: f64, end: f64| (start, end);
-    let own = (arrangement.track_lanes.get(track).into_iter().flatten())
-        .map(|clip| spans(clip.start_beat(), clip.end_beat()))
-        .chain(
-            (arrangement.audio_lanes.get(track).into_iter().flatten())
-                .map(|region| spans(region.start_beat(), region.end_beat())),
-        )
-        .collect::<Vec<_>>();
-    let rack = scenes.rack_member_slot(track).and_then(|(id, _)| arrangement.rack_lanes.get(&id));
-    let rack: Vec<_> =
-        rack.into_iter().flatten().map(|clip| spans(clip.start_beat(), clip.end_beat())).collect();
+    let [own, rack] = arranged_lanes(arrangement, scenes, track);
     let playing = |lane: &[(f64, f64)]| {
         lane.iter().find(|(start, end)| *start <= beat && beat < *end).copied()
     };
@@ -122,17 +147,41 @@ fn arranged_at(
     next(&lanes).map_or(Arranged::Nothing, |(start, end)| Arranged::Next(start, end))
 }
 
+/// [`arranged_at`] for `tracks` heard together: until the last clip playing
+/// on any of them ends, else the first to start.
+fn arranged_on(
+    arrangement: &ProjectArrangement,
+    scenes: &ProjectScenes,
+    tracks: &[usize],
+    beat: f64,
+) -> Arranged {
+    let mut found = Arranged::Nothing;
+    for &track in tracks {
+        found = match (found, arranged_at(arrangement, scenes, track, beat)) {
+            (Arranged::Until(a), Arranged::Until(b)) => Arranged::Until(a.max(b)),
+            (Arranged::Until(end), _) | (_, Arranged::Until(end)) => Arranged::Until(end),
+            (Arranged::Next(a, end), Arranged::Next(b, _)) if a <= b => Arranged::Next(a, end),
+            (_, Arranged::Next(start, end)) | (Arranged::Next(start, end), _) => {
+                Arranged::Next(start, end)
+            }
+            _ => Arranged::Nothing,
+        };
+    }
+    found
+}
+
 impl App {
-    /// Record `target` of `track` moving to `value` (in its own units) as
+    /// Record `target` of `scope` moving to `value` (in its own units) as
     /// automation. `false`: no take is recording, or the parameter cannot be
     /// automated, and the caller handles the move.
     pub fn record_automation(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
         value: f32,
         time: Instant,
     ) -> bool {
+        let scope = scope.into();
         // The transport is asked for here rather than at Record: Take may be
         // switched on while the song already plays.
         if self.record_target_kind() == super::song_transport::RecordingKind::Capture {
@@ -143,29 +192,30 @@ impl App {
         }
         let raw = (self.state.record_beats_at_instant(time))
             .unwrap_or_else(|| self.state.record_beats_now());
-        self.record_automation_at(track, target, value, raw, time)
+        self.record_automation_at(scope, target, value, raw, time)
     }
 
     pub(super) fn record_automation_at(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
         value: f32,
         raw_beats: f64,
         time: Instant,
     ) -> bool {
-        let Some(param) = self.automatable_param(track, target) else {
+        let scope = scope.into();
+        let Some(param) = self.automatable_param(scope, target) else {
             return false;
         };
         let value = value.clamp(param.range.0, param.range.1);
-        let target = self.stored_automation_target(track, &param);
+        let target = self.stored_automation_target(scope, &param);
         let Some(take) = self.song_capture_take.as_mut() else {
             return false;
         };
         let beat = (take.timeline_start_beat() + raw_beats.max(0.0)).max(0.0);
         let passes = &mut take.automation;
         take.automation_revision += 1;
-        let same = |pass: &&mut AutomationPass| pass.track == track && pass.target == target;
+        let same = |pass: &&mut AutomationPass| pass.scope == scope && pass.target == target;
         if let Some(pass) = passes.iter_mut().filter(same).last() {
             if pass.released.is_none() {
                 pass.last_touch = time;
@@ -183,7 +233,7 @@ impl App {
             pass.holding = false;
         }
         passes.push(AutomationPass {
-            track,
+            scope,
             target,
             shape: param.shape,
             range: param.range,
@@ -215,16 +265,17 @@ impl App {
         let Some(take) = self.song_capture_take.as_ref() else {
             return;
         };
-        let ending: Vec<(usize, usize)> = (take.automation.iter().enumerate())
+        let ending: Vec<(usize, ParamScope, ParamTarget)> = (take.automation.iter().enumerate())
             .filter(|(_, pass)| {
                 pass.released.is_none()
                     && (pointer_released || pass.last_touch.elapsed() >= CONTROLLER_RELEASE)
             })
-            .map(|(index, pass)| (index, pass.track))
+            .map(|(index, pass)| (index, pass.scope, pass.target.clone()))
             .collect();
-        for (index, track) in ending {
-            let end = self.automation_hold_end(track, now);
-            let until_stop = self.audio_take_running(track);
+        for (index, scope, target) in ending {
+            let end = self.automation_hold_end(scope, &target, now);
+            let until_stop =
+                self.automation_tracks(scope).iter().any(|track| self.audio_take_running(*track));
             let take = self.song_capture_take.as_mut().expect("checked above");
             let pass = &mut take.automation[index];
             pass.released = Some(now.max(pass.points[pass.points.len() - 1].beat));
@@ -234,32 +285,74 @@ impl App {
         }
     }
 
-    /// Where a value let go on `track` at `beat` ends, as far as is known:
+    /// Where a value let go on `scope` at `beat` ends, as far as is known:
     /// what the performer launched or is recording there has no end yet.
-    fn automation_hold_end(&self, track: usize, beat: f64) -> Option<f64> {
-        if self.automation_suspended(track)
-            || self.take_recording.as_ref().is_some_and(|session| session.lane_open(track))
-            || self.audio_take_running(track)
-        {
+    fn automation_hold_end(&self, scope: ParamScope, target: &ParamTarget, beat: f64) -> Option<f64> {
+        let tracks = self.automation_tracks(scope);
+        let recording = |track: usize| {
+            self.take_recording.as_ref().is_some_and(|session| session.lane_open(track))
+                || self.audio_take_running(track)
+        };
+        if self.automation_suspended(scope) || tracks.iter().any(|track| recording(*track)) {
             return None;
         }
         let arrangement = self.state.committed_arrangement()?;
         let arranged =
-            self.state.with_scenes(|scenes| arranged_at(&arrangement, scenes, track, beat));
+            self.state.with_scenes(|scenes| arranged_on(&arrangement, scenes, &tracks, beat));
         match arranged {
-            Arranged::Until(end) => Some(end),
-            Arranged::Next(start, _) => Some(start),
+            Arranged::Until(end) | Arranged::Next(end, _) => {
+                Some(self.held_until(&arrangement, scope, target, beat, end))
+            }
             Arranged::Nothing => None,
         }
     }
 
-    /// The passes' values heard at song beat `beat`, ending those whose clip
-    /// is over: at its end, at the track's next launch, or where the song
-    /// looped back.
+    /// How far a value let go at `beat`, over what is arranged there until
+    /// `clip_end`, holds along `arrangement`. It carries on into the next
+    /// clips for as long as the parameter's own value, automation aside,
+    /// stays what it is at `beat`: copies of a clip play as one, and a
+    /// pattern that sets the parameter otherwise gets its value back. Past
+    /// `clip_end` it leaves automation alone, from its next point on.
+    fn held_until(
+        &self,
+        arrangement: &ProjectArrangement,
+        scope: ParamScope,
+        target: &ParamTarget,
+        beat: f64,
+        clip_end: f64,
+    ) -> f64 {
+        let Some(param) = self.automatable_param(scope, target) else {
+            return clip_end;
+        };
+        let own = self.own_values(arrangement, scope, &param);
+        let at = own.partition_point(|own| own.start_beat <= beat).saturating_sub(1);
+        let slack = (param.range.1 - param.range.0).abs() * 1.0e-5;
+        let steps = (own.iter().skip(at + 1))
+            .find(|next| (next.value - own[at].value).abs() > slack)
+            .map(|next| next.start_beat);
+        let automated = (arrangement.automation_lane(scope, target).into_iter())
+            .flat_map(|lane| &lane.spans)
+            .flat_map(|span| {
+                let points = span.points.iter().map(|point| span.start_beat + point.beat);
+                std::iter::once(span.start_beat).chain(points)
+            })
+            .filter(|point| *point >= clip_end - 1.0e-6)
+            .min_by(f64::total_cmp);
+        let last = self.state.with_scenes(|scenes| {
+            (self.automation_tracks(scope).iter())
+                .flat_map(|track| arranged_spans(arrangement, scenes, *track))
+                .fold(clip_end, |last, (_, end)| last.max(end))
+        });
+        steps.into_iter().chain(automated).fold(last, f64::min)
+    }
+
+    /// The passes' values heard at song beat `beat`, ending those that
+    /// are over: at their hold's end, at the track's next launch, or where
+    /// the song looped back.
     pub(super) fn sync_automation_passes(
         &mut self,
         beat: Option<f64>,
-    ) -> Vec<(usize, ParamTarget, f32)> {
+    ) -> Vec<(ParamScope, ParamTarget, f32)> {
         let (Some(take), Some(beat)) = (self.song_capture_take.as_mut(), beat) else {
             return Vec::new();
         };
@@ -269,7 +362,7 @@ impl App {
                 continue;
             };
             let launch = (take.events().iter())
-                .filter(|event| event.beat > released && launches_on(event, pass.track))
+                .filter(|event| event.beat > released && launches_on(event, pass.scope))
                 .map(|event| event.beat)
                 .min_by(f64::total_cmp);
             if let Some(launch) = launch {
@@ -281,7 +374,7 @@ impl App {
         take.automation = passes;
         (take.automation.iter())
             .filter(|pass| pass.holding)
-            .map(|pass| (pass.track, pass.target.clone(), pass.value()))
+            .map(|pass| (pass.scope, pass.target.clone(), pass.value()))
             .collect()
     }
 
@@ -291,14 +384,14 @@ impl App {
             .map_or((0, &[]), |take| (take.automation_revision, &take.automation))
     }
 
-    /// The passes heard now, for the scheduler: (track, target, start,
+    /// The passes heard now, for the scheduler: (scope, target, start,
     /// known end, value).
-    pub(super) fn held_automation(&self) -> Vec<(usize, ParamTarget, f64, Option<f64>, f32)> {
+    pub(super) fn held_automation(&self) -> Vec<(ParamScope, ParamTarget, f64, Option<f64>, f32)> {
         (self.song_capture_take.iter().flat_map(|take| &take.automation))
             .filter(|pass| pass.holding)
             .map(|pass| {
                 let end = pass.released.and(pass.hold_end);
-                (pass.track, pass.target.clone(), pass.start(), end, pass.value())
+                (pass.scope, pass.target.clone(), pass.start(), end, pass.value())
             })
             .collect()
     }
@@ -315,32 +408,36 @@ impl App {
         const SHORTEST: f64 = 1.0 / 64.0;
         for (index, pass) in passes.iter().enumerate() {
             let start = pass.start();
+            let tracks = self.automation_tracks(pass.scope);
             // Held at Stop: the clip it was let go under, if it stops there.
             let released = pass.released.unwrap_or(stop).min(stop - 1.0e-6).max(start);
             let end = pass.hold_end.unwrap_or_else(|| {
+                let held = |from, clip_end| {
+                    self.held_until(arrangement, pass.scope, &pass.target, from, clip_end)
+                };
                 if pass.until_stop {
-                    return stop;
+                    return held(released, stop);
                 }
                 let arranged = self
                     .state
-                    .with_scenes(|scenes| arranged_at(arrangement, scenes, pass.track, released));
+                    .with_scenes(|scenes| arranged_on(arrangement, scenes, &tracks, released));
                 match arranged {
-                    Arranged::Until(end) => end,
+                    Arranged::Until(end) => held(released, end),
                     // Set before the first note of the take it was meant for.
-                    Arranged::Next(start, end) if start < stop => end,
-                    Arranged::Next(start, _) => start,
+                    Arranged::Next(start, end) if start < stop => held(start, end),
+                    Arranged::Next(start, _) => held(released, start),
                     Arranged::Nothing => stop,
                 }
             });
             let end = end.max(released).max(start + SHORTEST);
             let again = (passes[index + 1..].iter())
-                .find(|next| next.track == pass.track && next.target == pass.target);
+                .find(|next| next.scope == pass.scope && next.target == pass.target);
             let end = again.map_or(end, |next| end.min(next.start()));
             if end <= start {
                 continue;
             }
             arrangement.write_automation(
-                pass.track,
+                pass.scope,
                 &pass.target,
                 (start, end),
                 pass.curve(end),
@@ -350,48 +447,51 @@ impl App {
         Ok(())
     }
 
-    /// Set `target` of `track` to `value` by hand over the automation that
+    /// Set `target` of `scope` to `value` by hand over the automation that
     /// is driving it. `false`: none is, and the caller edits the pattern's
     /// value. Back to Arrangement or the next Play lets go.
-    pub fn override_automation(&mut self, track: usize, target: &ParamTarget, value: f32) -> bool {
-        if self.take_recording_active() || self.automation_suspended(track) {
+    pub fn override_automation(&mut self, scope: impl Into<ParamScope>, target: &ParamTarget, value: f32) -> bool {
+        let scope = scope.into();
+        if self.take_recording_active() || self.automation_suspended(scope) {
             return false;
         }
-        let Some(param) = self.automatable_param(track, target) else {
+        let Some(param) = self.automatable_param(scope, target) else {
             return false;
         };
         if !self.macro_engine.automates(&param.key) {
             return false;
         }
         let value = value.clamp(param.range.0, param.range.1);
-        let target = self.stored_automation_target(track, &param);
-        self.automation_overrides.insert((track, target), value);
+        let target = self.stored_automation_target(scope, &param);
+        self.automation_overrides.insert((scope, target), value);
         true
     }
 
-    /// Whether automation of `track` is overridden by hand.
-    pub fn automation_overridden(&self, track: usize) -> bool {
-        self.automation_overrides.keys().any(|(on, _)| *on == track)
+    /// Whether automation of `scope` is overridden by hand.
+    pub fn automation_overridden(&self, scope: impl Into<ParamScope>) -> bool {
+        let scope = scope.into();
+        self.automation_overrides.keys().any(|(on, _)| *on == scope)
     }
 
     pub fn any_automation_overridden(&self) -> bool {
         !self.automation_overrides.is_empty()
     }
 
-    /// What automation plays `target` of `track` at now, or the value set by
+    /// What automation plays `target` of `scope` at now, or the value set by
     /// hand over it.
-    pub fn automated_value(&self, track: usize, target: &ParamTarget) -> Option<f32> {
-        let param = self.automatable_param(track, target)?;
+    pub fn automated_value(&self, scope: impl Into<ParamScope>, target: &ParamTarget) -> Option<f32> {
+        let scope = scope.into();
+        let param = self.automatable_param(scope, target)?;
         (self.macro_engine.automates(&param.key))
             .then(|| self.macro_engine.overrides().get(&param.key).copied())
             .flatten()
     }
 
-    /// Let the automation overridden by hand play again: `track`'s, or all.
+    /// Let the automation overridden by hand play again: `scope`'s, or all.
     /// Whether there was any.
-    pub(super) fn release_automation_overrides(&mut self, track: Option<usize>) -> bool {
+    pub fn release_automation_overrides(&mut self, scope: Option<ParamScope>) -> bool {
         let before = self.automation_overrides.len();
-        self.automation_overrides.retain(|(on, _), _| track.is_some_and(|track| track != *on));
+        self.automation_overrides.retain(|(on, _), _| scope.is_some_and(|scope| scope != *on));
         self.automation_overrides.len() != before
     }
 
@@ -406,15 +506,16 @@ impl App {
     /// [`Self::instrument_automation_target`] for an effect's parameter.
     pub fn effect_automation_target(
         &self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         slot: usize,
         index: usize,
     ) -> Option<ParamTarget> {
-        let effect = self.graph.effect_descriptors.get(track)?.get(slot)?;
+        let scope = scope.into();
+        let effect = self.effect_chain(scope)?.get(slot)?;
         let param = effect.params.get(index)?.name.clone();
         let target =
             ParamTarget::EffectParam { slot, effect: effect.name.clone(), param, param_id: None };
-        (self.automatable_param(track, &target)?.index == Some(index)).then_some(target)
+        (self.automatable_param(scope, &target)?.index == Some(index)).then_some(target)
     }
 
     pub fn rack_macro_automation_target(id: RackMacroId) -> ParamTarget {

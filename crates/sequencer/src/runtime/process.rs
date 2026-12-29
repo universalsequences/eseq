@@ -601,7 +601,7 @@ pub enum ParamTarget {
         bus: u64,
     },
     /// The track's own fader and pan, which only arrangement automation
-    /// drives.
+    /// drives. On a group's bus, `TrackVolume` is the bus's fader.
     TrackVolume,
     TrackPan,
 }

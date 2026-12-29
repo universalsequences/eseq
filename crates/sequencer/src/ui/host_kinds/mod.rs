@@ -1138,6 +1138,10 @@ pub(crate) mod f {
     pub(crate) const GROUP_RACKS: FieldKey = (GROUP, "racks");
     pub(crate) const GROUP_PARENT: FieldKey = (GROUP, "parent");
     pub(crate) const GROUP_ARMED: FieldKey = (GROUP, "armed");
+    pub(crate) const GROUP_AUTOMATION_OPEN: FieldKey = (GROUP, "automation-open");
+    pub(crate) const GROUP_AUTOMATION: FieldKey = (GROUP, "automation");
+    pub(crate) const GROUP_AUTOMATION_OPTIONS: FieldKey = (GROUP, "automation-options");
+    pub(crate) const GROUP_AUTOMATION_OVERRIDDEN: FieldKey = (GROUP, "automation-overridden");
     pub(crate) const GROUP_DELETE_TARGET: FieldKey = (GROUP, "delete-target");
     pub(crate) const GROUP_PADS: FieldKey = (GROUP, "pads");
     pub(crate) const GROUP_CLIPS: FieldKey = (GROUP, "clips");
@@ -2067,6 +2071,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::GROUP_RACKS, "(list-of group)", Model),
     (f::GROUP_PARENT, "group", Model),
     (f::GROUP_ARMED, ":bool", Live),
+    (f::GROUP_AUTOMATION_OPEN, ":bool", Model),
+    (f::GROUP_AUTOMATION, ":any", Model),
+    (f::GROUP_AUTOMATION_OPTIONS, "(list-of :any)", Model),
+    (f::GROUP_AUTOMATION_OVERRIDDEN, ":bool", Model),
     (f::GROUP_DELETE_TARGET, ":bool", Live),
     (f::GROUP_PADS, "(list-of pad)", Model),
     (f::GROUP_CLIPS, "(list-of rack-clip)", Model),

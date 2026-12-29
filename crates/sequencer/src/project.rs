@@ -162,7 +162,9 @@ pub use crate::groove::{
 //       `ProjectArrangement::automation` holds the automated parameters.
 //       Older files have none. Older builds would drop it on the next save,
 //       so they must refuse the file.
-const PROJECT_FILE_VERSION: u32 = 26;
+//  27 - automation of a group's bus: a lane names its `track` or its `bus`.
+//       Older files only have tracks. Older builds cannot read a bus lane.
+const PROJECT_FILE_VERSION: u32 = 27;
 
 /// The first file version whose `track_sounds` is the lane's loaded sound in
 /// either view (version history entry 22).

@@ -942,7 +942,7 @@ name) (label detail :color :dim)))"
                 slot += 1.0;
             }
             if automated {
-                push_dot(slot, Color::rgba(0.95, 0.33, 0.30, 1.0));
+                push_dot(slot, super::AUTOMATED_COLOR);
             }
         }
 

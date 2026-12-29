@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use super::App;
-use crate::effects::{ParamDescriptor, ParamKind, ParamScaling};
+use crate::effects::{EffectDescriptor, ParamDescriptor, ParamKind, ParamScaling};
 use crate::macro_engine::{AutomatedParam, MacroParamKey, ParamScope, ScopedParamTarget};
 use crate::process::ParamTarget;
 use crate::sequencer::{automation_target, AutomationShape, AutomationSpan, BusId, ClipId, ProjectArrangement, RackMacroId, ScenePushPoint};
@@ -50,18 +50,74 @@ fn automation_shape(param: &ParamDescriptor, (min, max): (f32, f32)) -> Automati
 }
 
 impl App {
-    /// `target` on `track`'s current devices; `None` when the device or its
+    /// The group whose bus `bus` is: only those have a row, so a lane, in the
+    /// arrangement.
+    fn bus_group(&self, bus: BusId) -> Option<&crate::project::ProjectTrackGroup> {
+        self.groups.iter().find(|group| group.bus_id == bus.0)
+    }
+
+    /// Group `gid`'s bus, as what its automation is of.
+    pub fn group_automation_scope(&self, gid: u64) -> Option<ParamScope> {
+        let group = self.groups.iter().find(|group| group.id == gid)?;
+        Some(ParamScope::Bus(BusId(group.bus_id)))
+    }
+
+    /// The tracks heard through `group`: its own, and its racks' pads.
+    pub(super) fn group_tracks(&self, group: &crate::project::ProjectTrackGroup) -> Vec<usize> {
+        let racks = self.groups.iter().filter(|other| group.rack_members.contains(&other.id));
+        group.members.iter().chain(racks.flat_map(|rack| &rack.members)).copied().collect()
+    }
+
+    /// The tracks whose clips the automation of `scope` is laid over.
+    pub(super) fn automation_tracks(&self, scope: ParamScope) -> Vec<usize> {
+        match scope {
+            ParamScope::Track(track) => vec![track],
+            ParamScope::Bus(bus) => {
+                self.bus_group(bus).map_or_else(Vec::new, |group| self.group_tracks(group))
+            }
+        }
+    }
+
+    pub(super) fn effect_chain(&self, scope: ParamScope) -> Option<&[EffectDescriptor]> {
+        match scope {
+            ParamScope::Track(track) => self.graph.effect_descriptors.get(track).map(Vec::as_slice),
+            ParamScope::Bus(bus) => (self.buses.iter())
+                .find(|entry| entry.id == bus)
+                .map(|entry| entry.effect_descriptors.as_slice()),
+        }
+    }
+
+    /// `target` on `scope`'s current devices; `None` when the device or its
     /// parameter is gone, or this kind of parameter is not automatable. An
     /// effect that moved to another slot is found by name if the track has
     /// only one of it. An instrument parameter is matched by name alone, so
     /// automation survives swapping in an instrument with the same one.
     pub(super) fn automatable_param(
         &self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
     ) -> Option<AutomatableParam> {
-        let scope = ParamScope::Track(track);
+        let scope = scope.into();
         let mut target = target.clone();
+        let track = match scope {
+            ParamScope::Track(track) => track,
+            ParamScope::Bus(bus) => {
+                self.bus_group(bus)?;
+                match target {
+                    ParamTarget::TrackVolume => {
+                        return Some(AutomatableParam {
+                            key: MacroParamKey::BusVolume { bus },
+                            target,
+                            range: (0.0, 1.0),
+                            shape: AutomationShape::Linear,
+                            index: None,
+                        });
+                    }
+                    ParamTarget::EffectParam { .. } => usize::MAX,
+                    _ => return None,
+                }
+            }
+        };
         if let ParamTarget::TrackVolume | ParamTarget::TrackPan | ParamTarget::BusSend { .. } = target {
             if track >= self.tracks.len() {
                 return None;
@@ -93,7 +149,7 @@ impl App {
             });
         }
         if let ParamTarget::EffectParam { slot, effect, .. } = &mut target {
-            let chain = self.graph.effect_descriptors.get(track)?;
+            let chain = self.effect_chain(scope)?;
             let named = |index: usize| {
                 chain.get(index).is_some_and(|desc| desc.name.eq_ignore_ascii_case(effect))
             };
@@ -107,13 +163,16 @@ impl App {
             }
         }
         let descriptor = match &target {
-            ParamTarget::EffectParam { slot, .. } => {
-                self.graph.effect_descriptors.get(track)?.get(*slot)?
-            }
+            ParamTarget::EffectParam { slot, .. } => self.effect_chain(scope)?.get(*slot)?,
             ParamTarget::InstrumentParam { .. } => self.graph.instrument_descriptors.get(track)?,
             _ => return None,
         };
         let (target, index, min, max) = self.resolve_macro_target(scope, target).ok()?;
+        // A bus plays no notes, so its modulators take no envelope source.
+        let source = crate::instruments::voice_modulator::is_source_param;
+        if matches!(scope, ParamScope::Bus(_)) && source(descriptor.params[index].node_param_idx) {
+            return None;
+        }
         Some(AutomatableParam {
             key: MacroParamKey::from_target(scope, &target, Some(index))?,
             target,
@@ -127,27 +186,31 @@ impl App {
     /// still say where the effect was when it was recorded.
     pub(super) fn stored_automation_target(
         &self,
-        track: usize,
+        scope: ParamScope,
         param: &AutomatableParam,
     ) -> ParamTarget {
         let stored: Vec<ParamTarget> = self.state.with_committed_arrangement(|arrangement| {
             (arrangement.into_iter().flat_map(|arrangement| &arrangement.automation))
-                .filter(|lane| lane.track == track)
+                .filter(|lane| lane.scope == scope)
                 .map(|lane| lane.target.clone())
                 .collect()
         });
         (stored.into_iter())
             .find(|target| {
-                self.automatable_param(track, target).is_some_and(|found| found.key == param.key)
+                self.automatable_param(scope, target).is_some_and(|found| found.key == param.key)
             })
             .unwrap_or_else(|| automation_target(&param.target))
     }
 
-    /// Whether `track` plays something other than the arrangement, which
-    /// takes its automation off with its clips.
-    pub(super) fn automation_suspended(&self, track: usize) -> bool {
+    /// Whether `scope` plays something other than the arrangement, which
+    /// takes its automation off with its clips. A group's bus follows the
+    /// arrangement until a scene is launched over all of it.
+    pub(super) fn automation_suspended(&self, scope: ParamScope) -> bool {
+        let overridden = |track: usize| {
+            track < 64 && self.state.arrangement_override_mask() >> track & 1 == 1
+        };
         self.state.song_scene_latch()
-            || (track < 64 && self.state.arrangement_override_mask() >> track & 1 == 1)
+            || matches!(scope, ParamScope::Track(track) if overridden(track))
     }
 
     /// Play the arrangement's automation at song beat `beat` (`None`: the
@@ -156,10 +219,10 @@ impl App {
     /// plays instead of what is stored.
     pub fn drive_arrangement_automation(&mut self, beat: Option<f64>) {
         let recording = self.sync_automation_passes(beat);
-        let stored: Vec<(usize, ParamTarget, f32)> = beat.map_or_else(Vec::new, |beat| {
+        let stored: Vec<(ParamScope, ParamTarget, f32)> = beat.map_or_else(Vec::new, |beat| {
             self.state.with_committed_arrangement(|arrangement| {
                 (arrangement.map_or(&[][..], |arrangement| &arrangement.automation).iter())
-                    .filter_map(|lane| Some((lane.track, lane.target.clone(), lane.value_at(beat)?)))
+                    .filter_map(|lane| Some((lane.scope, lane.target.clone(), lane.value_at(beat)?)))
                     .collect()
             })
         });
@@ -167,17 +230,17 @@ impl App {
             return;
         }
         let playing = (stored.into_iter())
-            .filter(|(track, ..)| !self.automation_suspended(*track))
-            .map(|(track, target, value)| {
-                let manual = self.automation_overrides.get(&(track, target.clone()));
-                (track, target, manual.copied().unwrap_or(value))
+            .filter(|(scope, ..)| !self.automation_suspended(*scope))
+            .map(|(scope, target, value)| {
+                let manual = self.automation_overrides.get(&(scope, target.clone()));
+                (scope, target, manual.copied().unwrap_or(value))
             })
             .chain(recording);
         let params: HashMap<_, _> = playing
-            .filter_map(|(track, target, value)| {
-                let param = self.automatable_param(track, &target)?;
+            .filter_map(|(scope, target, value)| {
+                let param = self.automatable_param(scope, &target)?;
                 let value = value.clamp(param.range.0, param.range.1);
-                let target = (ParamScope::Track(track), param.target);
+                let target = (scope, param.target);
                 Some((param.key, AutomatedParam { target, value }))
             })
             .collect();
@@ -196,21 +259,21 @@ impl App {
     /// their place while it lasts.
     pub(super) fn automation_heard(
         &self,
-        lanes: Vec<(usize, ParamTarget, Vec<AutomationSpan>)>,
-        held: Vec<(usize, ParamTarget, f64, Option<f64>, f32)>,
-    ) -> Vec<(usize, ParamTarget, Vec<AutomationSpan>)> {
+        lanes: Vec<(ParamScope, ParamTarget, Vec<AutomationSpan>)>,
+        held: Vec<(ParamScope, ParamTarget, f64, Option<f64>, f32)>,
+    ) -> Vec<(ParamScope, ParamTarget, Vec<AutomationSpan>)> {
         let flat = |value| vec![ScenePushPoint { beat: 0.0, value }];
         let mut heard: Vec<_> = lanes
             .into_iter()
-            .filter(|(track, ..)| !self.automation_suspended(*track))
-            .map(|(track, target, mut spans)| {
-                if let Some(value) = self.automation_overrides.get(&(track, target.clone())) {
+            .filter(|(scope, ..)| !self.automation_suspended(*scope))
+            .map(|(scope, target, mut spans)| {
+                if let Some(value) = self.automation_overrides.get(&(scope, target.clone())) {
                     spans.iter_mut().for_each(|span| span.points = flat(*value));
                 }
-                (track, target, spans)
+                (scope, target, spans)
             })
             .collect();
-        for (track, target, start_beat, end, value) in held {
+        for (scope, target, start_beat, end, value) in held {
             let end_beat = end.unwrap_or(f64::INFINITY);
             let span = AutomationSpan {
                 id: ClipId(0),
@@ -219,14 +282,14 @@ impl App {
                 points: flat(value),
                 shape: AutomationShape::Stepped,
             };
-            match heard.iter_mut().find(|(on, lane, _)| *on == track && *lane == target) {
+            match heard.iter_mut().find(|(on, lane, _)| *on == scope && *lane == target) {
                 Some((_, _, spans)) => {
                     // Past the hold the stored curve is back.
                     let after = spans.iter().filter_map(|span| span.tail_from(end_beat)).collect();
                     *spans = after;
                     spans.insert(0, span);
                 }
-                None => heard.push((track, target, vec![span])),
+                None => heard.push((scope, target, vec![span])),
             }
         }
         heard
@@ -273,30 +336,36 @@ impl App {
         held.is_some()
     }
 
-    /// Automate `target` of `track` over `[start, end)` with `points`
+    /// Automate `target` of `scope` over `[start, end)` with `points`
     /// (offsets from `start`, in the parameter's units), replacing that
     /// parameter's automation there. One undo step.
     pub fn automation_write(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
         (start, end): (f64, f64),
         mut points: Vec<ScenePushPoint>,
     ) -> Result<ClipId, String> {
+        let scope = scope.into();
         if !(start.is_finite() && end.is_finite()) || start < 0.0 || end <= start {
             return Err(format!("Automation span {start}..{end} is not a valid span"));
         }
         let param = self
-            .automatable_param(track, target)
-            .ok_or_else(|| format!("Track {} has no such automatable parameter", track + 1))?;
+            .automatable_param(scope, target)
+            .ok_or_else(|| match scope {
+                ParamScope::Track(track) => {
+                    format!("Track {} has no such automatable parameter", track + 1)
+                }
+                ParamScope::Bus(_) => "That group has no such automatable parameter".to_string(),
+            })?;
         for point in &mut points {
             point.value = point.value.clamp(param.range.0, param.range.1);
         }
-        let target = self.stored_automation_target(track, &param);
+        let target = self.stored_automation_target(scope, &param);
         let mut id = None;
         self.edit_arrangement("Edit automation", |arrangement: &mut ProjectArrangement, _| {
             id = Some(arrangement.write_automation(
-                track,
+                scope,
                 &target,
                 (start, end),
                 points,
@@ -307,20 +376,21 @@ impl App {
         id.ok_or_else(|| "automation was not written".to_string())
     }
 
-    /// Return `target` of `track` to its patterns' values over
+    /// Return `target` of `scope` to its patterns' values over
     /// `[start, end)`. One undo step.
     pub fn automation_clear(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
         start: f64,
         end: f64,
     ) -> Result<(), String> {
+        let scope = scope.into();
         let target = self
-            .automatable_param(track, target)
-            .map_or_else(|| target.clone(), |param| self.stored_automation_target(track, &param));
+            .automatable_param(scope, target)
+            .map_or_else(|| target.clone(), |param| self.stored_automation_target(scope, &param));
         self.edit_arrangement("Clear automation", move |arrangement, _| {
-            arrangement.occlude_automation_span(track, &target, start, end)
+            arrangement.occlude_automation_span(scope, &target, start, end)
         })
     }
 }

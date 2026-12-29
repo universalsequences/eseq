@@ -429,7 +429,7 @@ impl App {
     /// manual-override latch so it snaps back to whatever the song resolves
     /// at the current beat; other latched lanes stay the performer's.
     pub fn back_to_song_track(&mut self, track: usize) -> Result<String, String> {
-        let automation = self.release_automation_overrides(Some(track));
+        let automation = self.release_automation_overrides(Some(track.into()));
         // An audio track hands back by stopping its session clip, playing
         // or not.
         if self.audio_clip_current_launch(track).is_some_and(|launch| launch.clip != 0) {

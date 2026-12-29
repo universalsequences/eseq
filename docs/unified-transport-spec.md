@@ -388,14 +388,18 @@ merge into latched lanes while a song is installed.
 
 ## 10.3 Override dimming (2026-08-03, Ableton-style, user-requested)
 
-Per-lane, not global: a latched lane's committed timeline clips render at
-35% color (`arrangement-lane-clip-color`), and the scene lane dims the same
-way while the scene identity is latched — "the arrangement is not what you
+Per-lane, not global: a latched lane's committed timeline clips render
+faint and mostly grey (`:dimmed`, `item_tint` in `timeline.rs`), and the
+scene lane dims the same way while the scene identity is latched — "the arrangement is not what you
 hear here until Back to Arrangement". Driven by two new bindings published
 from the latch atomics: `track.latched` and `song.scene-latched` (the host
 kinds, kind-bindings spec §14.2d; formerly `SEQ.song-track-latched` and
 `SEQ.song-scene-latched` from `sync_song_state`). Provisional
 (pending-capture) items never dim — they ARE what is being recorded.
+
+Groups (2026-12): a rack clip drawn on a member's lane, and a track's strip
+in a group's overview, dim with that track. A rack's own row dims once all of
+its members are latched. The overview draws provisional items too.
 
 Audio tracks (2026-12): a launched session clip overrides its track's
 regions, so `track.latched` and `song.manual-latch` read

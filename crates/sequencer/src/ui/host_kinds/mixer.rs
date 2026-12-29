@@ -106,12 +106,15 @@ impl HostKinds {
         let buses = app.buses.iter().zip(&self.bus_ids).zip(&mut self.bus_mixer);
         for ((bus, id), last) in buses {
             let Some(id) = *id else { continue };
-            let now = (bus.volume, bus.mute, bus.solo);
+            // Where automation has it, as a fader follows it in the mixer.
+            let key = sequencer::macro_engine::MacroParamKey::BusVolume { bus: bus.id };
+            let volume = app.macro_engine.effective_value(&key, bus.volume);
+            let now = (volume, bus.mute, bus.solo);
             if *last == Some(now) {
                 continue;
             }
             *last = Some(now);
-            pusher.push(id, f::BUS_VOLUME, number(bus.volume));
+            pusher.push(id, f::BUS_VOLUME, number(volume));
             pusher.push(id, f::BUS_MUTED, Value::Bool(bus.mute));
             pusher.push(id, f::BUS_SOLOED, Value::Bool(bus.solo));
         }

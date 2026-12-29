@@ -1,8 +1,8 @@
 # Arrangement Automation
 
-Status: rev 3, 2026-12-24. All five phases are built except bus effects
-(phase 4), which wait on where a bus's lane should live: a bus has no row in
-the arrangement.
+Status: rev 4, 2026-12-26. All five phases are built. Groups and racks are
+automated through their bus; buses no group owns have no row in the
+arrangement and are not automatable.
 
 ## 1. Summary
 
@@ -58,7 +58,8 @@ pub struct AutomationSpan {
 }
 
 pub struct AutomationLane {
-    pub track: usize,
+    pub scope: ParamScope,          // Track(position) or Bus(id); saved as
+                                    // "track": n or "bus": id
     pub target: ParamTarget,
     pub spans: Vec<AutomationSpan>, // sorted, non-overlapping
 }
@@ -67,8 +68,9 @@ pub struct AutomationLane {
 pub automation: Vec<AutomationLane>,  // serde default, omitted when empty
 ```
 
-- `track` is a position, remapped when tracks are moved or deleted, like the
-  clip lanes. `target` is the existing serializable `ParamTarget`, saved
+- A track scope is a position, remapped when tracks are moved or deleted, like
+  the clip lanes. A bus scope is the id of a group's bus; `TrackVolume` there
+  is the group's fader. A lane of a bus that is gone is kept but inactive. `target` is the existing serializable `ParamTarget`, saved
   without its runtime parameter id. `TrackVolume` and `TrackPan` name the
   track's own mixer strip; a send is `BusSend`.
 - Values are in the parameter's own units, clamped to its range on load and
@@ -81,7 +83,8 @@ pub automation: Vec<AutomationLane>,  // serde default, omitted when empty
 - Instrument parameters match by parameter name only, so a lane survives
   swapping the instrument for one with a parameter of the same name.
 - Deleting or moving a track carries its lanes.
-- Project format goes from 25 to 26. Older projects load with no automation.
+- Project format goes from 25 to 26, and to 27 with bus scopes. Older projects
+  load with no automation.
 
 Span operations (trim, split, move, resize, clear a range) are the scene push
 ones, shared through one macro rather than copied.
@@ -95,19 +98,26 @@ Automation records when the transport is playing and recording with the
    written, and no p-lock is made. This covers any track, armed or not, and
    needs no note to be played.
 2. While the knob is held, its movement is recorded.
-3. **On release the value holds until the current clip ends, and then the
-   pattern takes over.** "Current clip" is resolved on that track:
-   - over an arrangement clip or audio region: that clip's end;
-   - while a take is being recorded on the track: the end of the take;
-   - while a pattern launched live is being recorded: the next launch or stop
-     on that track;
-   - over empty timeline: the start of the next clip, or where recording
-     stops if there is none. Set before a take's first note, it holds through
-     that take.
+3. **On release the value holds from clip to clip**, until one of:
+   - the same knob is moved again;
+   - a clip starts whose own value for the parameter (the gray line of §6,
+     automation aside) differs from that of the clip the knob was let go
+     under. Copies of a clip play as one performance, while a pattern that
+     sets the parameter otherwise gets its value back. For a group the own
+     value is the scene's;
+   - automation of that parameter that is already there, past the end of the
+     current clip: the hold ends at its next point;
+   - the next launch or stop on that track;
+   - the end of the track's last clip.
+
+   A take being recorded on the track counts as one of its clips, and so does
+   a clip of its rack. Let go over empty timeline, the value goes on into the
+   next clip by the same rule; set before a take's first note, it always holds
+   through that take.
 4. Touching the same knob again continues the span. Whatever the new pass
    covers replaces older automation of that parameter there; the rest stays.
-5. Stopping recording before the clip ends does not cut the hold short: the
-   span still runs to the clip's end.
+5. Stopping recording does not cut the hold short: the span still runs as far
+   as rule 3 takes it.
 6. The pass commits with the take and launches in one undo step. Cancel drops
    all of it.
 
@@ -136,13 +146,18 @@ Outside a span, or stopped, a knob edits the pattern's value as it does now.
 
 ## 6. Seeing and editing it
 
-- Each arrangement track header gets one automation toggle. Open, it shows
-  **one** lane beneath the track, with a picker for the parameter. The last
-  parameter touched on that track is preselected.
-- The picker lists parameters that have automation first, then the rest by
-  device.
-- The lane shows both layers:
-  - **automation spans** as a solid line in the track's colour, with points;
+- Each arrangement track header has two menus under the name, always there
+  while the row is tall enough: a device (None, rack macros, the instrument,
+  the effects in chain order, the mixer) and a parameter of it. A red dot, the
+  one knobs carry, marks what is automated in both.
+- Picking a device shows the parameter last shown there, else an automated
+  one, else a likely one. None hides the curve; the automation still plays.
+- The curve is drawn **over the track's own lane**, whose clips dim under it.
+  While it shows, the lane below the clips' title bars takes the pointer for
+  the curve; the title bars still select, move and resize clips. There is no
+  separate automation lane.
+- It shows both layers:
+  - **automation spans** as a solid red line with points;
   - **what the patterns set** everywhere else, as a thin gray stepped line.
     It is derived from the clips each time it is drawn and never stored, so
     editing pattern 1's cutoff moves the line at every pattern 1.
@@ -151,14 +166,25 @@ Outside a span, or stopped, a knob edits the pattern's value as it does now.
 - Edits: click a segment to add a point, drag to move, double-click to delete,
   drag across to select a range, Delete to clear it. Clearing returns that
   stretch to the pattern. Points follow the arrangement snap; Cmd bypasses it.
-- Knobs with automation anywhere on the timeline carry a small dot. During
+- Knobs with automation anywhere on the timeline carry a small dot, from the
+  first recorded move on. During
   playback inside a span, the knob moves with the curve.
 - Recording draws live in the lane as it happens.
+
+**Groups.** Every group has a row above its first track, with the mix of its
+bus, and automation menus as a track has: group volume and its bus's
+effects. The gray line is what the scenes set. The row of a rack with clips is
+its clip lane; any other group's is an overview of its tracks' clips, in which
+nothing can be edited but a region can be swept. Only racks have an arm button.
+A knob recorded on a group holds until a scene sets it otherwise, or the last
+clip on its tracks ends. Launching a pattern on one member does not take the group's bus off the
+arrangement; launching a scene does.
 
 **Automation moves with clips.** Moving, copying, splitting or deleting a clip
 takes the automation under it on that track along, and replaces what it lands
 on. Region cut, copy, paste and duplicate include it; a rack clip carries its
-members'. Trimming a clip leaves it in place, and so does dragging an audio
+members' and its bus's, and a region covering all of a group's tracks carries
+the group's. Trimming a clip leaves it in place, and so does dragging an audio
 region to another track, whose devices are its own.
 
 ## 7. Playback
@@ -205,11 +231,11 @@ Each phase is usable alone and leaves the app shippable.
 
 1. **Engine.** Data model, saving, undo, both playback paths, bounce.
    Instrument, effect and rack macro parameters.
-2. **Recording.** Take-toggle capture, the hold-to-clip-end rule, rack macros
+2. **Recording.** Take-toggle capture, the hold rule (§4), rack macros
    moved over, manual override and Back to Arrangement.
 3. **The lane.** Header toggle, picker, both lines, drawing and editing, live
    recording feedback, the knob dot.
-4. **Mixer.** Volume, pan and sends (built); bus effects (not built).
+4. **Mixer.** Volume, pan and sends; group volume and bus effects.
 5. **Clips carry automation.** Move, copy, split, delete and region edits.
 
 Release needs 1 to 5. Phases 1 to 3 are enough to try the feel.
@@ -219,8 +245,8 @@ Release needs 1 to 5. Phases 1 to 3 are enough to try the feel.
 - A p-lock wins over a span, on its step and for as long as it holds.
 - Clips 1, 2, 3, 1 with a span over the first 1 only: editing pattern 1's
   cutoff is heard at the last 1 and not under the span.
-- Release mid-clip holds to the clip's end, then the next pattern's value
-  plays on its first note, not one lookahead late.
+- Release mid-clip holds until a clip whose own value differs, then that
+  pattern's value plays on its first note, not one lookahead late.
 - The first note of a span has the span's value, including after a seek and
   after a loop wrap.
 - Recording a pass changes no pattern, take or shared sound.

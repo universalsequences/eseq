@@ -1193,9 +1193,9 @@
          (audio-input :any :doc "An audio track's input, or nil: a map with :device :label (device and channels) :monitor (\"off\" \"auto\" \"in\") :status (\"opening\" \"open\" \"failed: …\") :monitoring (heard now)")
          (input-peak :number :doc "The level arriving at an audio track's input, 0..1")
          (audio-recording :any :doc "The take an audio track is recording, or nil: a map with :start :end (beats) :sample (the waveform so far, a registry key) :span (seconds)")
-         (automation-open :bool :doc "Whether the arrangement shows the track's automation lane")
-         (automation :any :doc "What the shown automation lane draws, or nil: a map with :label :min :max :shape (:linear :log :stepped) :choices :unit :scale (stored to shown value) :spans (maps with :id :start :end :recording :points ((beat value) ...)) and :base (what the clips' patterns hold elsewhere: ((start end value) ...))")
-         (automation-options (list-of :any) :doc "The parameters the shown automation lane can show, automated ones first: maps with :label and :automated")
+         (automation-open :bool :doc "Whether the arrangement shows automation over the track's lane")
+         (automation :any :doc "The automation shown over the lane, or nil: a map with :device and :param (the parameter, as automation-options names it) :min :max :shape (:linear :log :cube :stepped) :offset :choices :unit :scale (stored to shown value) :spans (maps with :id :start :end :recording :points ((beat value) ...)) and :base (what the clips' patterns hold elsewhere: ((start end value) ...))")
+         (automation-options (list-of :any) :doc "What can be automated, by device: maps with :device, :params (names) and :automated (the indices of those that are)")
          (audio-session :any :doc "An audio track's session clips for the Clip View, or nil: a map with :clips (maps with :id :track :name :source :sample (waveform key) :loaded :loading :sample-rate :duration :start :loop-start :loop-end (seconds) :looping :warp :warp-mode (\"beats\" \"complex\" \"repitch\") :sample-bpm :warp-preserve :warp-fill :warp-decay :warp-anchor (seconds: the beat grid's first downbeat) :onsets (its source's onset times in seconds; empty until analysed) :transpose (semitones) :gain (dB) :scene (its scene row, or nil)) and :shown (the clip selected across the tracks when it is this track's, the one the Clip View shows, else nil)")
          (edited-region :any :doc "The region of an audio track the clip editor shows, or nil: a map with :cid and :onsets (its source's transients in seconds, empty until analysed)")
          (session-position :any :doc "The source second an audio track's playing session clip has reached, or nil")
@@ -1434,6 +1434,10 @@
          ;; Drum racks (empty, nil or false on a plain group).
          (armed     :bool   :set set-group-armed
                     :doc "The live keyboard plays this rack's pads (one rack at a time; arming disarms its member tracks)")
+         (automation-open :bool :doc "Whether the arrangement shows automation of the group's bus over its lane")
+         (automation :any :doc "The automation shown, or nil: as track.automation, its :base what the scenes set")
+         (automation-options (list-of :any) :doc "What can be automated: as track.automation-options")
+         (automation-overridden :bool :doc "Whether a knob set by hand has replaced automation of the group's bus until Back to Arrangement")
          (delete-target :bool :set set-group-delete-target
                     :doc "The mixer's delete target (Backspace deletes or ungroups it)")
          (pads      (list-of pad) :doc "The rack's pads, in pad order")

@@ -40,9 +40,11 @@ pub(super) const COMMANDS: &[&str] = &[
     "arrangement-push-move",
     "arrangement-push-resize",
     "arrangement-push-clear",
+    "arrangement-push-edit",
     // The automation lane (docs/arrangement-automation-spec.md §6).
     "automation-show",
     "automation-restore",
+    "automation-release",
     "automation-pick",
     "automation-edit",
     "song-set-end",
@@ -284,6 +286,45 @@ fn override_from_numbers(
     })
 }
 
+/// An edit of a drawn curve, `:type` and its fields as the timeline's
+/// `:curve` sends them.
+fn curve_edit(map: &HashMap<String, Rc<RefCell<Value>>>) -> Result<sequencer::app::automation_lane::CurveEdit, String> {
+    use sequencer::app::automation_lane::CurveEdit;
+    let number = |key| require_number(map, key);
+    let point = || Ok::<_, String>((
+        ClipId(require_whole(map, "span")?),
+        require_whole(map, "index")? as usize,
+    ));
+    Ok(match map_string(map, "type").as_deref() {
+        Some("add-point") => {
+            CurveEdit::AddPoint { beat: number("time")?, value: number("value")? as f32 }
+        }
+        Some("move-point") => {
+            let (span, index) = point()?;
+            let (beat, value) = (number("time")?, number("value")? as f32);
+            CurveEdit::MovePoint { span, index, beat, value }
+        }
+        Some("delete-point") => {
+            let (span, index) = point()?;
+            CurveEdit::DeletePoint { span, index }
+        }
+        Some("clear") => CurveEdit::Clear { start: number("start")?, end: number("end")? },
+        other => return Err(format!("unknown automation edit {other:?}")),
+    })
+}
+
+/// Whose automation `map` is about: a `:group` (its bus) or a `:track`.
+fn automation_scope(
+    app: &app::App,
+    map: &HashMap<String, Rc<RefCell<Value>>>,
+) -> Result<sequencer::macro_engine::ParamScope, String> {
+    if map.contains_key("group") {
+        let gid = require_whole(map, "group")?;
+        return app.group_automation_scope(gid).ok_or_else(|| format!("no group {gid}"));
+    }
+    Ok(require_track(map)?.into())
+}
+
 fn require_track(map: &HashMap<String, Rc<RefCell<Value>>>) -> Result<usize, String> {
     let track = require_number(map, "track")?;
     if !track.is_finite() || track < 0.0 || track.fract() != 0.0 {
@@ -331,15 +372,17 @@ pub(super) fn require_whole(map: &HashMap<String, Rc<RefCell<Value>>>, key: &str
 
 /// `:ids` as a list of arrangement clip ids (regions, pushes).
 pub(super) fn clip_ids(map: &HashMap<String, Rc<RefCell<Value>>>) -> Result<Vec<ClipId>, String> {
-    let Some(Value::List(ids)) = map.get("ids").map(|cell| cell.borrow().clone()) else {
-        return Err("missing :ids list".to_string());
+    Ok(whole_list(map, "ids")?.into_iter().map(ClipId).collect())
+}
+
+fn whole_list(map: &HashMap<String, Rc<RefCell<Value>>>, key: &str) -> Result<Vec<u64>, String> {
+    let Some(Value::List(ids)) = map.get(key).map(|cell| cell.borrow().clone()) else {
+        return Err(format!("missing :{key} list"));
     };
     ids.iter()
         .map(|id| match &*id.borrow() {
-            Value::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => {
-                Ok(ClipId(*n as u64))
-            }
-            other => Err(format!("clip id must be a non-negative integer, got {other:?}")),
+            Value::Number(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Ok(*n as u64),
+            other => Err(format!("id must be a non-negative integer, got {other:?}")),
         })
         .collect()
 }
@@ -579,56 +622,47 @@ fn run(name: &str, payload: &Value, app: &mut app::App) -> Result<String, String
             app.scene_pushes_clear_span(start, end)?;
             Ok(format!("Cleared scene pushes from beat {start} to {end}"))
         }
+        "arrangement-push-edit" => {
+            app.edit_scene_push_curve(curve_edit(payload_map(payload)?)?)?;
+            Ok("Edited scene push".to_string())
+        }
         "automation-show" => {
             let map = payload_map(payload)?;
             let open = map_bool(map, "open");
-            app.set_automation_lane_open(require_track(map)?, open);
+            app.set_automation_lane_open(automation_scope(app, map)?, open);
             Ok(if open { "Automation shown" } else { "Automation hidden" }.to_string())
         }
-        // A project's saved view: `:ids`, the tracks with a lane shown.
+        // A project's saved view: `:ids`, the tracks with a lane shown, and
+        // `:groups`, the groups.
         "automation-restore" => {
-            let tracks = clip_ids(payload_map(payload)?)?;
+            let map = payload_map(payload)?;
+            let tracks = whole_list(map, "ids")?;
+            let groups = if map.contains_key("groups") { whole_list(map, "groups")? } else { Vec::new() };
             app.restore_automation_lanes(
-                tracks.into_iter().map(|id| sequencer::sequencer::TrackId(id.0)),
+                tracks.into_iter().map(sequencer::sequencer::TrackId),
+                groups,
             );
+            Ok(String::new())
+        }
+        // Back to Arrangement for what is set by hand over one track's or
+        // group's automation.
+        "automation-release" => {
+            let scope = automation_scope(app, payload_map(payload)?)?;
+            app.release_automation_overrides(Some(scope));
             Ok(String::new())
         }
         "automation-pick" => {
             let map = payload_map(payload)?;
-            let track = require_track(map)?;
-            let label = map_string(map, "label").ok_or("missing :label")?;
-            let option = (app.automation_options(track).into_iter())
-                .find(|option| option.label == label)
-                .ok_or_else(|| format!("no parameter {label}"))?;
-            app.show_automation(track, &option.target);
-            Ok(format!("Automation of {label}"))
+            let scope = automation_scope(app, map)?;
+            let device = map_string(map, "device").ok_or("missing :device")?;
+            let param = map_string(map, "param");
+            app.pick_automation(scope, &device, param.as_deref())?;
+            Ok(format!("Automation of {}", param.unwrap_or(device)))
         }
         "automation-edit" => {
-            use sequencer::app::automation_lane::AutomationEdit;
             let map = payload_map(payload)?;
-            let track = require_track(map)?;
-            let number = |key| require_number(map, key);
-            let point = || Ok::<_, String>((
-                ClipId(require_whole(map, "span")?),
-                require_whole(map, "index")? as usize,
-            ));
-            let edit = match map_string(map, "type").as_deref() {
-                Some("add-point") => {
-                    AutomationEdit::AddPoint { beat: number("time")?, value: number("value")? as f32 }
-                }
-                Some("move-point") => {
-                    let (span, index) = point()?;
-                    let (beat, value) = (number("time")?, number("value")? as f32);
-                    AutomationEdit::MovePoint { span, index, beat, value }
-                }
-                Some("delete-point") => {
-                    let (span, index) = point()?;
-                    AutomationEdit::DeletePoint { span, index }
-                }
-                Some("clear") => AutomationEdit::Clear { start: number("start")?, end: number("end")? },
-                other => return Err(format!("unknown automation edit {other:?}")),
-            };
-            app.edit_shown_automation(track, edit)?;
+            let scope = automation_scope(app, map)?;
+            app.edit_shown_automation(scope, curve_edit(map)?)?;
             Ok("Edited automation".to_string())
         }
         "arrangement-clip-delete" => {
@@ -1193,7 +1227,7 @@ pub(super) fn handle(
     }
     let result = run(name, &payload, app).map(|status| (!status.is_empty()).then_some(status));
     // Showing a lane edits nothing: a rejected edit's banner stays.
-    if matches!(name, "automation-show" | "automation-restore" | "automation-pick") {
+    if matches!(name, "automation-show" | "automation-restore" | "automation-release" | "automation-pick") {
         match result {
             Ok(Some(status)) => editor.handle_host_event(HostEvent::Status(status)),
             Ok(None) => {}

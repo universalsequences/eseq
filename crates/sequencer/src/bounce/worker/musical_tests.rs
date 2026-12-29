@@ -42,7 +42,7 @@ fn write_pulse(path: &Path, frequency: f32) {
 
 fn set_clips(app: &App, end: f64, ranges: &[(f64, f64)]) {
     let pattern = app.state.capture_project_scenes().scenes[0].cells[0].unwrap();
-    let mut arrangement = ProjectArrangement::new(1, end);
+    let mut arrangement = ProjectArrangement::new(app.state.active_track_count(), end);
     for &(start, end) in ranges {
         let id = arrangement.allocate_clip_id().unwrap();
         arrangement.track_lanes[0].push(ArrClip::new(id, start, end, Some(pattern.0)));
@@ -189,6 +189,37 @@ fn saved_mixer_automation_is_heard_in_an_export() {
     let (left, right) = (side(&mixed, 1, 0) / side(&plain, 1, 0), side(&mixed, 1, 1) / side(&plain, 1, 1));
     assert!((0.05..0.25).contains(&left), "20 dB down: {left}");
     assert!(right < 0.02, "panned left: {right}");
+}
+
+/// So is a group's volume, in a project saved and opened again.
+#[test]
+fn saved_group_automation_is_heard_in_an_export() {
+    use crate::process::ParamTarget;
+    let folder = tempfile::tempdir().unwrap();
+    let song = |automated: bool| {
+        saved_song(folder.path(), |app| {
+            app.state.pattern.track_params[0].set_num_steps(4);
+            app.graph_controller().add_blank_sampler_track().unwrap();
+            let bus = app.group_tracks_recorded(vec![0, 1]).unwrap();
+            set_clips(app, 3.0, &[(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]);
+            if automated {
+                let points = vec![crate::sequencer::ScenePushPoint { beat: 0.0, value: 0.0 }];
+                app.automation_write(bus, &ParamTarget::TrackVolume, (0.5, 1.5), points).unwrap();
+            }
+        })
+    };
+    let plain = render(folder.path(), "plain", &song(false), None, 0.0);
+    let mixed = render(folder.path(), "mixed", &song(true), None, 0.0);
+    let hit = |audio: &[f32], beat: usize| {
+        let start = beat * FRAMES_PER_BEAT;
+        peak(&audio[start * 2..(start + 2_000) * 2])
+    };
+    for beat in [0, 2] {
+        let ratio = hit(&mixed, beat) / hit(&plain, beat);
+        assert!((ratio - 1.0).abs() < 0.05, "beat {beat} plays as written: {ratio}");
+    }
+    let ratio = hit(&mixed, 1) / hit(&plain, 1);
+    assert!(ratio < 0.02, "the group is down: {ratio}");
 }
 
 #[test]
