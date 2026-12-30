@@ -39,6 +39,10 @@ impl Rig {
         self.app.as_mut().unwrap()
     }
 
+    pub(crate) fn engine(&self) -> &crate::audio::engine::HeadlessEngine {
+        self.engine.as_ref().unwrap()
+    }
+
     /// Apply pending graph edits, as the audio callback would.
     pub(crate) fn render(&self) {
         let lg = self.engine.as_ref().unwrap().lg_ptr;

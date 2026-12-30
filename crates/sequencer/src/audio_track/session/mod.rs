@@ -392,7 +392,7 @@ pub struct AudioSessionPlayback {
 }
 
 impl AudioSessionPlayback {
-    fn source(&self, clip: u64) -> Option<&SessionSource> {
+    pub(super) fn source(&self, clip: u64) -> Option<&SessionSource> {
         self.sources.iter().find(|source| source.clip == clip)
     }
 }

@@ -128,6 +128,7 @@ pub fn simulate_instance(
             let skipped = |random_state| GeneratorTickResult {
                 emitted: Vec::new(),
                 controls: Vec::new(),
+                slices: Vec::new(),
                 locks: Vec::new(),
                 random_state,
                 state: HashMap::new(),

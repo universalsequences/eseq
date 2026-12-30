@@ -3359,6 +3359,40 @@ fn feed_track_output_reads(
     *cursor = events.len();
 }
 
+/// Resolve an emitted slice against its clip as the board holds it now: the
+/// clip's start is the slice's origin, its end bounds it, and its gain and
+/// transpose apply. Fails when `track` is not an audio track or has no such
+/// clip.
+fn resolve_slice(
+    state: &SequencerState,
+    emission: &crate::generator::SliceEmission,
+) -> Result<crate::audio_track::SliceStart, String> {
+    let slice = &emission.slice;
+    let slots = state.audio_player_slots();
+    if !slots.track_has_slot(slice.track) {
+        return Err(format!("seq-emit-slice: track {} is not an audio track", slice.track));
+    }
+    slots
+        .board
+        .with_clip(slice.track, slice.clip, |clip| {
+            let start_frame = clip.start_frame as f64 + slice.source_offset_frames;
+            let end = clip.loop_end as f64;
+            crate::audio_track::SliceStart {
+                sample_time: emission.sample_time,
+                clip: slice.clip,
+                start_frame,
+                frames: slice.source_frames.unwrap_or(0.0),
+                limit_frame: if end > start_frame { end } else { 0.0 },
+                max_host_frames: emission.max_host_frames,
+                rate: slice.rate * 2f32.powf(clip.transpose / 12.0),
+                gain: slice.gain * 10f32.powf(clip.gain_db / 20.0),
+                fade_in_seconds: slice.fade_in_seconds,
+                fade_out_seconds: slice.fade_out_seconds,
+            }
+        })
+        .ok_or_else(|| format!("seq-emit-slice: track {} has no clip {}", slice.track, slice.clip))
+}
+
 /// Re-enqueue the graph emissions a mid-play resync cleared with the queue
 /// (docs/rack-groove-spec.md §Early hits, eseq-groove.8). The resync rewinds
 /// the step clock to `rendered` but not the graph runtimes, which already
@@ -3544,6 +3578,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     let mut generator_emissions = Vec::new();
     let mut generator_control_emissions = Vec::new();
     let mut generator_lock_emissions = Vec::new();
+    let mut generator_slice_emissions = Vec::new();
     if let Some(scratch) = scratch_runtime.as_mut() {
         // Naming a generator means locking the definition registry
         // and cloning every name; failures are rare, so collect ids
@@ -3563,6 +3598,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 let empty = crate::generator::GeneratorTickResult {
                     emitted: Vec::new(),
                     controls: Vec::new(),
+                    slices: Vec::new(),
                     locks: Vec::new(),
                     random_state,
                     state: fallback_state,
@@ -3633,7 +3669,36 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
             &mut generator_emissions,
             &mut generator_control_emissions,
             &mut generator_lock_emissions,
+            &mut generator_slice_emissions,
         );
+        // Clip slices ride the event queue to their track's region player,
+        // which starts each on its own sample
+        // (docs/audio-slice-events-spec.md). One the track cannot play is
+        // the generator's error, like a failed tick.
+        let mut slice_queue_full = false;
+        for emission in generator_slice_emissions.drain(..) {
+            if parked_generators.contains(&emission.generator_id) {
+                continue;
+            }
+            match resolve_slice(state, &emission) {
+                Ok(slice) => {
+                    let event = ScheduledEvent {
+                        audition_generation: 0,
+                        pattern_epoch,
+                        sample_time: emission.sample_time,
+                        kind: ScheduledEventKind::AudioSlice { track: emission.slice.track, slice },
+                    };
+                    if queue.push(event).is_err() {
+                        slice_queue_full = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tick_failures.push((emission.generator_id, error));
+                    parked_generators.insert(emission.generator_id);
+                }
+            }
+        }
         if !tick_failures.is_empty() {
             let generator_names: std::collections::HashMap<u64, String> = scratch
                 .sequencer_defs()
@@ -3684,7 +3749,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 }
             }
         }
-        if !chunk_enqueued {
+        if !chunk_enqueued || slice_queue_full {
             return false;
         }
     } else if debug_routing_enabled() {

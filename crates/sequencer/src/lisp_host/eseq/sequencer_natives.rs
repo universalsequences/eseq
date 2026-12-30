@@ -44,6 +44,13 @@ pub const SEQ_EMIT_CONTROL_DOCS: &str =
      muted/soloed from :at for :dur beats. Targets are validated when the hold is applied; \
      an unknown track or group reports a host error and applies nothing.";
 pub const SEQ_EMIT_CONTROL_KEYWORDS: &[&str] = &[":op", ":track", ":group", ":at", ":dur"];
+pub const SEQ_EMIT_SLICE_SIGNATURE: &str =
+    "(seq-emit-slice :track t :clip id :at offset-beats :offset frames :len frames :dur beats :rate ratio :pitch semitones :gain g :fade ms | (in-ms out-ms))";
+pub const SEQ_EMIT_SLICE_DOCS: &str =
+    "Emit a slice of an audio clip from a generator :tick: :track's player starts it on the exact sample :at lands on, with no sampler.      :clip is one of the track's clips (audio-clip-create / audio-clip-ensure); its source must be loaded (audio-clip-preload).      :offset is where the slice starts, in source frames from the clip's start (default 0); :len is its length in source frames      (default: to the clip's end). :dur caps how long it sounds, in beats. :rate is the playback speed (1 = the source's own,      negative = backwards from the slice's end) and :pitch transposes in semitones; both repitch, neither time-stretches.      :gain is linear. :fade is the fade at each edge in milliseconds (default 2), or a list (in out); 0 is a hard cut.      Slices overlap freely, up to 16 per track.";
+pub const SEQ_EMIT_SLICE_KEYWORDS: &[&str] = &[
+    ":track", ":clip", ":at", ":offset", ":len", ":dur", ":rate", ":pitch", ":gain", ":fade",
+];
 
 /// Install the `defscene` lowering targets (`__defscene-register`,
 /// `__defscene-resolve`, `__defscene-set`) that `compiler.rs` emits for a
@@ -1153,6 +1160,25 @@ pub(in crate::lisp_host) fn register_sequencer_natives_with_accumulators(
             };
             let control = build_seq_emit_control(&args)?;
             ctx.controls.push(control);
+            Ok(EValue::Bool(true))
+        },
+    );
+
+    let generator_tick_for_slice = Arc::clone(&generator_tick);
+    runtime.register_native_with_docs_and_keywords(
+        "seq-emit-slice",
+        SEQ_EMIT_SLICE_SIGNATURE,
+        SEQ_EMIT_SLICE_DOCS,
+        SEQ_EMIT_SLICE_KEYWORDS.iter().copied(),
+        move |args, _ctx| {
+            let mut guard = generator_tick_for_slice
+                .lock()
+                .map_err(|_| "failed to lock generator tick context".to_string())?;
+            let Some(ctx) = guard.as_mut() else {
+                return Err("seq-emit-slice called outside a generator tick".to_string());
+            };
+            let slice = build_seq_emit_slice(&args)?;
+            ctx.slices.push(slice);
             Ok(EValue::Bool(true))
         },
     );
@@ -3646,6 +3672,118 @@ pub(in crate::lisp_host) fn build_seq_emit_control(
         target,
         offset_beats,
         duration_beats,
+    })
+}
+
+/// Parse `seq-emit-slice` args into an [`EmittedSlice`]
+/// (docs/audio-slice-events-spec.md). Shape-level validation only: whether
+/// `:track` is an audio track holding `:clip` is checked when the scheduler
+/// resolves the slice, where it parks the generator with one loud error.
+pub(in crate::lisp_host) fn build_seq_emit_slice(
+    args: &[EValue],
+) -> Result<crate::generator::EmittedSlice, String> {
+    use crate::audio_track::slices::DEFAULT_SLICE_FADE_SECONDS;
+    let mut track: Option<usize> = None;
+    let mut clip: Option<u64> = None;
+    let mut offset_beats = 0.0f32;
+    let mut source_offset_frames = 0.0f64;
+    let mut source_frames: Option<f64> = None;
+    let mut duration_beats: Option<f32> = None;
+    let mut rate = 1.0f64;
+    let mut pitch = 0.0f64;
+    let mut gain = 1.0f32;
+    let mut fades = (DEFAULT_SLICE_FADE_SECONDS, DEFAULT_SLICE_FADE_SECONDS);
+    let number = |value: &EValue, key: &str| match value {
+        EValue::Number(value) if value.is_finite() => Ok(*value),
+        _ => Err(format!("seq-emit-slice :{key} expects a number")),
+    };
+    let mut idx = 0;
+    while idx < args.len() {
+        let key = match &args[idx] {
+            EValue::Keyword(k) | EValue::String(k) | EValue::Symbol(k) => {
+                k.trim_start_matches(':').to_ascii_lowercase()
+            }
+            _ => return Err("seq-emit-slice expects keyword/value pairs".to_string()),
+        };
+        idx += 1;
+        let Some(value) = args.get(idx) else {
+            return Err(format!("seq-emit-slice missing value for :{key}"));
+        };
+        match key.as_str() {
+            "track" => {
+                let value = number(value, "track")?;
+                if value < 0.0 {
+                    return Err("seq-emit-slice :track must be >= 0".to_string());
+                }
+                track = Some(value as usize);
+            }
+            "clip" => {
+                let value = number(value, "clip")?;
+                if value < 1.0 {
+                    return Err("seq-emit-slice :clip expects a clip id".to_string());
+                }
+                clip = Some(value as u64);
+            }
+            "at" => offset_beats = number(value, "at")?.max(0.0) as f32,
+            "offset" => source_offset_frames = number(value, "offset")?.max(0.0),
+            "len" => {
+                let value = number(value, "len")?;
+                if value <= 0.0 {
+                    return Err("seq-emit-slice :len must be > 0".to_string());
+                }
+                source_frames = Some(value);
+            }
+            "dur" | "duration" => {
+                let value = number(value, "dur")?;
+                if value <= 0.0 {
+                    return Err("seq-emit-slice :dur must be > 0".to_string());
+                }
+                duration_beats = Some(value as f32);
+            }
+            "rate" => {
+                rate = number(value, "rate")?;
+                if rate == 0.0 {
+                    return Err("seq-emit-slice :rate must not be 0".to_string());
+                }
+            }
+            "pitch" => pitch = number(value, "pitch")?,
+            "gain" => gain = number(value, "gain")?.max(0.0) as f32,
+            "fade" => {
+                let seconds = |value: &EValue| number(value, "fade").map(|ms| (ms.max(0.0) / 1000.0) as f32);
+                fades = match value {
+                    EValue::List(items) if items.len() == 2 => {
+                        (seconds(&items[0].borrow())?, seconds(&items[1].borrow())?)
+                    }
+                    EValue::List(_) => {
+                        return Err("seq-emit-slice :fade expects milliseconds or a list (in out)".to_string())
+                    }
+                    value => {
+                        let fade = seconds(value)?;
+                        (fade, fade)
+                    }
+                };
+            }
+            other => return Err(format!("seq-emit-slice unknown key :{other}")),
+        }
+        idx += 1;
+    }
+    let Some(track) = track else {
+        return Err("seq-emit-slice requires :track".to_string());
+    };
+    let Some(clip) = clip else {
+        return Err("seq-emit-slice requires :clip".to_string());
+    };
+    Ok(crate::generator::EmittedSlice {
+        track,
+        clip,
+        offset_beats,
+        source_offset_frames,
+        source_frames,
+        duration_beats,
+        rate: (rate * 2f64.powf(pitch / 12.0)) as f32,
+        gain,
+        fade_in_seconds: fades.0,
+        fade_out_seconds: fades.1,
     })
 }
 

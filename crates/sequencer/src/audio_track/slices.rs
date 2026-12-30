@@ -1,0 +1,542 @@
+//! Slice voices in the region player (docs/audio-slice-events-spec.md).
+//!
+//! A slice is a short span of one of the track's clips, fired by a sequencer
+//! (`seq-emit-slice`) instead of launched from the session grid. The
+//! scheduler resolves each one to a [`SliceStart`] stamped with the sample
+//! it sounds on; the audio callback hands it to the track's slot in the
+//! block that sample falls in, and the node starts a voice on that exact
+//! frame. Voices mix on top of the track's regions and session clip, read
+//! the clip's resident source unwarped (rate is varispeed), and ramp in and
+//! out over their own edge fades, so a cut never clicks.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crossbeam_queue::ArrayQueue;
+
+use super::session::AudioSessionPlayback;
+use super::DECLICK_FRAMES;
+
+/// Slices one track sounds at once. One more releases the oldest.
+pub const MAX_SLICE_VOICES: usize = 16;
+/// Extra voice slots that only ever hold a released voice's fade-out.
+const RELEASE_TAILS: usize = 4;
+const VOICE_SLOTS: usize = MAX_SLICE_VOICES + RELEASE_TAILS;
+/// Slices the callback can hand one track in one block.
+pub const SLICE_QUEUE_CAPACITY: usize = 64;
+
+/// One slice as the audio thread plays it: everything resolved to numbers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SliceStart {
+    /// The audio-clock sample its first frame sounds on.
+    pub sample_time: u64,
+    pub clip: u64,
+    /// Source frame the span starts at.
+    pub start_frame: f64,
+    /// Source frames in the span; 0: up to `limit_frame`.
+    pub frames: f64,
+    /// Source frame the span may not pass (the clip's end); 0, or past the
+    /// source: the source's end.
+    pub limit_frame: f64,
+    /// The longest it may sound, in host frames (a `:dur`); 0: the span.
+    pub max_host_frames: u64,
+    /// Source frames per source-rate frame: 1 is the source's own speed and
+    /// pitch whatever the device rate. Negative plays the span backwards,
+    /// from its end.
+    pub rate: f32,
+    /// Linear gain.
+    pub gain: f32,
+    pub fade_in_seconds: f32,
+    pub fade_out_seconds: f32,
+}
+
+impl Default for SliceStart {
+    fn default() -> Self {
+        Self {
+            sample_time: 0,
+            clip: 0,
+            start_frame: 0.0,
+            frames: 0.0,
+            limit_frame: 0.0,
+            max_host_frames: 0,
+            rate: 1.0,
+            gain: 1.0,
+            fade_in_seconds: DEFAULT_SLICE_FADE_SECONDS,
+            fade_out_seconds: DEFAULT_SLICE_FADE_SECONDS,
+        }
+    }
+}
+
+/// The edge fade a slice gets when it names none (2 ms).
+pub const DEFAULT_SLICE_FADE_SECONDS: f32 = 0.002;
+
+#[derive(Clone, Copy, Default)]
+struct SliceVoice {
+    active: bool,
+    clip: u64,
+    /// Host frames until its first frame.
+    wait: u64,
+    /// Source frame the next host frame reads.
+    position: f64,
+    /// Source frames per host frame, signed.
+    step: f64,
+    /// Host frames sounded, and still to sound.
+    age: u64,
+    remaining: u64,
+    /// Edge fades in host frames.
+    fade_in: f32,
+    fade_out: f32,
+    gain: f32,
+    /// Cut short (stolen, or the transport stopped): `release` runs 1..0.
+    releasing: bool,
+    release: f32,
+    /// Start order, for stealing the oldest.
+    serial: u64,
+}
+
+/// The slice half of the region player's node state (inline, `Copy`).
+#[derive(Clone, Copy)]
+pub(super) struct SliceState {
+    voices: [SliceVoice; VOICE_SLOTS],
+    next_serial: u64,
+}
+
+impl SliceState {
+    pub(super) fn new() -> Self {
+        Self { voices: [SliceVoice::default(); VOICE_SLOTS], next_serial: 1 }
+    }
+
+    #[cfg(test)]
+    fn sounding(&self) -> usize {
+        self.voices.iter().filter(|voice| voice.active).count()
+    }
+}
+
+/// What the node tells the control thread about a track's slices.
+#[derive(Default)]
+pub struct SliceReport {
+    started: AtomicU64,
+    dropped: AtomicU64,
+    /// The clip of the last slice dropped because its source was not
+    /// resident (0: none since the last [`SliceReport::take_missing`]).
+    missing: AtomicU64,
+}
+
+impl SliceReport {
+    /// Slices that started a voice.
+    pub fn started(&self) -> u64 {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    /// Slices that never sounded: no resident source, an empty span, or
+    /// already over when they arrived.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The clip a slice last missed its source for, once.
+    pub fn take_missing(&self) -> Option<u64> {
+        Some(self.missing.swap(0, Ordering::Relaxed)).filter(|clip| *clip != 0)
+    }
+}
+
+/// A voice for `start` in a block starting at `block_start`, or `None` when
+/// nothing of it can sound.
+fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, block_start: u64) -> Option<SliceVoice> {
+    let step = f64::from(start.rate) * source_rate / host_rate.max(1.0);
+    if !step.is_finite() || step.abs() < 1e-6 || !(total >= 1.0) {
+        return None;
+    }
+    let lo = start.start_frame.clamp(0.0, total);
+    let limit = if start.limit_frame > lo && start.limit_frame <= total { start.limit_frame } else { total };
+    let hi = if start.frames > 0.0 { (lo + start.frames).min(limit) } else { limit };
+    if !(hi - lo >= 1.0) {
+        return None;
+    }
+    let span = ((hi - lo) / step.abs()).ceil() as u64;
+    let length = if start.max_host_frames > 0 { span.min(start.max_host_frames) } else { span };
+    // A slice handed over late keeps its place on the timeline: it joins
+    // where it would have been, under its fade-in.
+    let late = block_start.saturating_sub(start.sample_time);
+    if late >= length {
+        return None;
+    }
+    let origin = if step > 0.0 { lo } else { hi - 1.0 };
+    let half = (length - late) as f32 * 0.5;
+    let fade = |seconds: f32| (seconds.max(0.0) * host_rate as f32).min(half);
+    Some(SliceVoice {
+        active: true,
+        clip: start.clip,
+        wait: start.sample_time.saturating_sub(block_start),
+        position: origin + step * late as f64,
+        step,
+        age: 0,
+        remaining: length - late,
+        fade_in: fade(start.fade_in_seconds),
+        fade_out: fade(start.fade_out_seconds),
+        gain: if start.gain.is_finite() { start.gain } else { 0.0 },
+        releasing: false,
+        release: 1.0,
+        serial: 0,
+    })
+}
+
+/// Linear-interpolated stereo read; silence outside the source.
+fn read_stereo(samples: &[f32], position: f64) -> (f32, f32) {
+    let total = samples.len() / 2;
+    if total == 0 || position < 0.0 {
+        return (0.0, 0.0);
+    }
+    let index = position as usize;
+    if index >= total {
+        return (0.0, 0.0);
+    }
+    let next = (index + 1).min(total - 1);
+    let frac = (position - index as f64) as f32;
+    let (l0, r0) = (samples[index * 2], samples[index * 2 + 1]);
+    let (l1, r1) = (samples[next * 2], samples[next * 2 + 1]);
+    (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
+}
+
+/// Where a new voice goes: a free slot, releasing the oldest voice first
+/// when the track already sounds [`MAX_SLICE_VOICES`].
+fn claim_slot(state: &mut SliceState) -> usize {
+    let held = state.voices.iter().filter(|voice| voice.active && !voice.releasing).count();
+    if held >= MAX_SLICE_VOICES {
+        if let Some(oldest) =
+            state.voices.iter_mut().filter(|voice| voice.active && !voice.releasing).min_by_key(|voice| voice.serial)
+        {
+            oldest.releasing = true;
+        }
+    }
+    if let Some(free) = state.voices.iter().position(|voice| !voice.active) {
+        return free;
+    }
+    // Every tail slot is still fading: the quietest one gives way.
+    let mut quietest = 0;
+    for (index, voice) in state.voices.iter().enumerate() {
+        let candidate = &state.voices[quietest];
+        if voice.releasing && (!candidate.releasing || voice.release < candidate.release) {
+            quietest = index;
+        }
+    }
+    quietest
+}
+
+/// Start the slices handed over for this block and add every voice to it.
+/// `playing` false (the transport stopped) discards what was handed over
+/// and ramps out what sounds.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_slices(
+    state: &mut SliceState,
+    queue: &ArrayQueue<SliceStart>,
+    report: &SliceReport,
+    playback: Option<&AudioSessionPlayback>,
+    playing: bool,
+    block_start: u64,
+    host_rate: f32,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    while let Some(start) = queue.pop() {
+        if !playing {
+            continue;
+        }
+        let Some(source) = playback.and_then(|playback| playback.source(start.clip)) else {
+            report.missing.store(start.clip, Ordering::Relaxed);
+            report.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let pcm = &*source.pcm;
+        let voice = voice_for(
+            &start,
+            pcm.frames() as f64,
+            f64::from(pcm.sample_rate.max(1)),
+            f64::from(host_rate),
+            block_start,
+        );
+        let Some(mut voice) = voice else {
+            report.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        voice.serial = state.next_serial;
+        state.next_serial += 1;
+        let slot = claim_slot(state);
+        state.voices[slot] = voice;
+        report.started.fetch_add(1, Ordering::Relaxed);
+    }
+    let release_step = (1.0 / DECLICK_FRAMES) as f32;
+    for voice in &mut state.voices {
+        if !voice.active {
+            continue;
+        }
+        if !playing {
+            if voice.wait > 0 || voice.age == 0 {
+                voice.active = false;
+                continue;
+            }
+            voice.releasing = true;
+        }
+        let Some(source) = playback.and_then(|playback| playback.source(voice.clip)) else {
+            voice.active = false;
+            continue;
+        };
+        let samples = &source.pcm.samples[..];
+        for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+            if voice.wait > 0 {
+                voice.wait -= 1;
+                continue;
+            }
+            let mut gain = voice.gain;
+            if (voice.age as f32) < voice.fade_in {
+                gain *= (voice.age as f32 + 1.0) / (voice.fade_in + 1.0);
+            }
+            if (voice.remaining as f32) <= voice.fade_out {
+                gain *= voice.remaining as f32 / (voice.fade_out + 1.0);
+            }
+            if voice.releasing {
+                gain *= voice.release;
+                voice.release -= release_step;
+            }
+            let (l, r) = read_stereo(samples, voice.position);
+            *left += l * gain;
+            *right += r * gain;
+            voice.position += voice.step;
+            voice.age += 1;
+            voice.remaining -= 1;
+            if voice.remaining == 0 || (voice.releasing && voice.release <= 0.0) {
+                voice.active = false;
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::audio_track::{SessionSource, SourcePcm};
+
+    const RATE: u32 = 48_000;
+
+    /// A stereo source whose left channel is its frame index (plus 1, so
+    /// frame 0 is audible) and whose right channel is its negative.
+    fn ramp_playback(clip: u64, frames: usize, sample_rate: u32) -> AudioSessionPlayback {
+        let samples: Vec<f32> = (0..frames).flat_map(|frame| [frame as f32 + 1.0, -(frame as f32 + 1.0)]).collect();
+        AudioSessionPlayback {
+            launch: None,
+            sources: vec![SessionSource {
+                clip,
+                pcm: Arc::new(SourcePcm { samples: samples.into_boxed_slice(), sample_rate }),
+                onsets: Arc::from([]),
+                markers: Arc::from([]),
+                markers_key: 0,
+                edit_rev: 0,
+                live_overlay: None,
+            }],
+        }
+    }
+
+    struct Player {
+        state: SliceState,
+        queue: ArrayQueue<SliceStart>,
+        report: SliceReport,
+        playback: AudioSessionPlayback,
+        rendered: u64,
+        left: Vec<f32>,
+        right: Vec<f32>,
+    }
+
+    impl Player {
+        fn new(playback: AudioSessionPlayback) -> Self {
+            Self {
+                state: SliceState::new(),
+                queue: ArrayQueue::new(SLICE_QUEUE_CAPACITY),
+                report: SliceReport::default(),
+                playback,
+                rendered: 0,
+                left: Vec::new(),
+                right: Vec::new(),
+            }
+        }
+
+        /// Render `frames` in blocks of `block`, handing each slice over in
+        /// the block its sample falls in, as the callback does.
+        fn render(&mut self, slices: &[SliceStart], frames: usize, block: usize, playing: bool) {
+            let end = self.rendered + frames as u64;
+            while self.rendered < end {
+                let len = block.min((end - self.rendered) as usize);
+                let range = self.rendered..self.rendered + len as u64;
+                for slice in slices.iter().filter(|slice| range.contains(&slice.sample_time)) {
+                    self.queue.push(*slice).unwrap();
+                }
+                let (mut left, mut right) = (vec![0.0; len], vec![0.0; len]);
+                render_slices(
+                    &mut self.state,
+                    &self.queue,
+                    &self.report,
+                    Some(&self.playback),
+                    playing,
+                    self.rendered,
+                    RATE as f32,
+                    &mut left,
+                    &mut right,
+                );
+                self.left.extend(left);
+                self.right.extend(right);
+                self.rendered += len as u64;
+            }
+        }
+    }
+
+    fn hard(sample_time: u64, start_frame: f64, frames: f64) -> SliceStart {
+        SliceStart {
+            sample_time,
+            clip: 7,
+            start_frame,
+            frames,
+            fade_in_seconds: 0.0,
+            fade_out_seconds: 0.0,
+            ..SliceStart::default()
+        }
+    }
+
+    #[test]
+    fn a_slice_starts_on_its_sample_and_plays_exactly_its_span_at_any_block_size() {
+        // 0.3 s of source from frame 1000, fired mid-block at sample 777.
+        let slice = hard(777, 1000.0, 14_400.0);
+        let mut reference: Option<Vec<f32>> = None;
+        for block in [1, 64, 256, 480, 4096] {
+            let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+            player.render(&[slice], 20_000, block, true);
+            assert!(player.left[..777].iter().all(|sample| *sample == 0.0), "block {block}: silent before its sample");
+            assert_eq!(player.left[777], 1001.0, "block {block}: first frame");
+            assert_eq!(player.right[777], -1001.0, "block {block}: right channel");
+            assert_eq!(player.left[777 + 14_399], 15_400.0, "block {block}: last frame");
+            assert!(player.left[777 + 14_400..].iter().all(|sample| *sample == 0.0), "block {block}: silent after");
+            assert_eq!((player.report.started(), player.report.dropped()), (1, 0));
+            assert_eq!(player.state.sounding(), 0);
+            match &reference {
+                Some(reference) => assert_eq!(&player.left, reference, "block {block}: same audio"),
+                None => reference = Some(player.left.clone()),
+            }
+        }
+    }
+
+    #[test]
+    fn edge_fades_ramp_both_ends_and_shrink_to_fit_a_short_slice() {
+        let constant = |frames: usize| AudioSessionPlayback {
+            sources: vec![SessionSource {
+                pcm: Arc::new(SourcePcm { samples: vec![1.0; frames * 2].into_boxed_slice(), sample_rate: RATE }),
+                ..ramp_playback(7, 1, RATE).sources.remove(0)
+            }],
+            launch: None,
+        };
+        // 1 ms fades (48 frames) on a 480-frame slice.
+        let mut player = Player::new(constant(RATE as usize));
+        let slice = SliceStart { fade_in_seconds: 0.001, fade_out_seconds: 0.001, ..hard(0, 0.0, 480.0) };
+        player.render(&[slice], 600, 128, true);
+        let out = &player.left;
+        assert!(out[0] > 0.0 && out[0] < 0.05, "starts near silence: {}", out[0]);
+        assert!(out[..48].windows(2).all(|pair| pair[1] > pair[0]), "rises");
+        assert!(out[49..432].iter().all(|sample| *sample == 1.0), "full level between the fades");
+        assert!(out[432..480].windows(2).all(|pair| pair[1] < pair[0]), "falls");
+        assert!(out[479] > 0.0 && out[479] < 0.05, "ends near silence: {}", out[479]);
+        assert_eq!(out[480], 0.0);
+
+        // A fade longer than the slice takes half of it each side.
+        let mut player = Player::new(constant(RATE as usize));
+        let slice = SliceStart { fade_in_seconds: 1.0, fade_out_seconds: 1.0, ..hard(0, 0.0, 100.0) };
+        player.render(&[slice], 200, 64, true);
+        let peak = player.left.iter().copied().fold(0.0, f32::max);
+        assert!(peak > 0.9 && peak <= 1.0, "peak {peak}");
+        assert!(player.left[0] < 0.05 && player.left[99] < 0.05);
+    }
+
+    #[test]
+    fn rate_repitches_reverses_and_follows_the_source_rate() {
+        // Twice the speed: every other frame, half as long.
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.render(&[SliceStart { rate: 2.0, ..hard(0, 100.0, 1000.0) }], 1000, 256, true);
+        assert_eq!(player.left[..3], [101.0, 103.0, 105.0]);
+        assert_eq!(player.left[499], 1099.0);
+        assert_eq!(player.left[500], 0.0);
+
+        // Backwards: the same span from its end.
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.render(&[SliceStart { rate: -1.0, ..hard(0, 100.0, 1000.0) }], 1100, 256, true);
+        assert_eq!(player.left[..2], [1100.0, 1099.0]);
+        assert_eq!(player.left[999], 101.0);
+        assert_eq!(player.left[1000], 0.0);
+
+        // A 24 kHz source on a 48 kHz device plays at its own pitch: each
+        // source frame lasts two host frames.
+        let mut player = Player::new(ramp_playback(7, 24_000, 24_000));
+        player.render(&[hard(0, 0.0, 100.0)], 300, 256, true);
+        assert_eq!(player.left[..3], [1.0, 1.5, 2.0]);
+        assert!(player.left[199] > 0.0);
+        assert_eq!(player.left[200], 0.0);
+    }
+
+    #[test]
+    fn a_duration_caps_the_span_and_the_clip_limit_bounds_it() {
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        let capped = SliceStart { max_host_frames: 300, ..hard(0, 0.0, 1000.0) };
+        // No length: up to the clip's end at frame 2500.
+        let to_limit = SliceStart { limit_frame: 2500.0, ..hard(1000, 2000.0, 0.0) };
+        player.render(&[capped, to_limit], 2000, 256, true);
+        assert_eq!((player.left[299], player.left[300]), (300.0, 0.0));
+        assert_eq!((player.left[1000], player.left[1499], player.left[1500]), (2001.0, 2500.0, 0.0));
+    }
+
+    #[test]
+    fn overlapping_slices_mix_and_a_seventeenth_releases_the_oldest() {
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.render(&[hard(0, 0.0, 1000.0), hard(10, 5000.0, 1000.0)], 1100, 256, true);
+        assert_eq!(player.left[10], 11.0 + 5001.0, "two voices sum");
+
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        let slices: Vec<SliceStart> =
+            (0..=MAX_SLICE_VOICES as u64).map(|index| hard(index * 10, 0.0, 40_000.0)).collect();
+        player.render(&slices, 1000, 256, true);
+        assert_eq!(player.report.started(), MAX_SLICE_VOICES as u64 + 1);
+        assert_eq!(player.state.sounding(), MAX_SLICE_VOICES, "the oldest faded out");
+    }
+
+    #[test]
+    fn a_missing_source_is_reported_and_a_stop_ramps_voices_out() {
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.render(&[SliceStart { clip: 99, ..hard(0, 0.0, 100.0) }], 256, 256, true);
+        assert_eq!((player.report.started(), player.report.dropped()), (0, 1));
+        assert_eq!(player.report.take_missing(), Some(99));
+        assert_eq!(player.report.take_missing(), None);
+
+        let slice = hard(256, 0.0, 40_000.0);
+        player.render(&[slice], 512, 256, true);
+        assert_eq!(player.state.sounding(), 1);
+        // Stopped: it fades over the declick ramp, and a slice handed over
+        // now never starts.
+        player.render(&[hard(1000, 0.0, 100.0)], 512, 256, false);
+        assert_eq!(player.state.sounding(), 0);
+        let tail = &player.left[768..];
+        assert!(tail[0] > 0.0, "still sounding into the ramp");
+        assert!(tail[DECLICK_FRAMES as usize + 1..].iter().all(|sample| *sample == 0.0), "silent after the ramp");
+        assert_eq!(player.report.started(), 1);
+    }
+
+    #[test]
+    fn a_slice_handed_over_late_joins_where_it_would_have_been() {
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.rendered = 500;
+        player.queue.push(hard(400, 0.0, 1000.0)).unwrap();
+        player.render(&[], 1000, 256, true);
+        // 100 frames late: it reads frame 100 first and still ends at 1400.
+        assert_eq!(player.left[0], 101.0);
+        assert_eq!((player.left[899], player.left[900]), (1000.0, 0.0));
+        // Entirely in the past: dropped.
+        player.queue.push(hard(0, 0.0, 100.0)).unwrap();
+        player.render(&[], 256, 256, true);
+        assert_eq!(player.report.dropped(), 1);
+    }
+}

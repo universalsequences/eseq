@@ -6723,6 +6723,84 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
         assert_eq!(runtime.sequencer_tick_compile_count, 3);
     }
 
+    /// docs/audio-slice-events-spec.md §2: `seq-emit-slice` emits one slice
+    /// per call, with its defaults, and a malformed call emits nothing.
+    #[test]
+    fn seq_emit_slice_parses_a_slice_and_rejects_malformed_calls() {
+        let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
+        let mut runtime = ScratchControlRuntime::new(
+            Arc::clone(&state),
+            fallback_effect_descriptors(1),
+            fallback_instrument_descriptors(1),
+            0,
+            0,
+        );
+        runtime
+            .eval(
+                r#"(def-sequencer "chops"
+                     :resolution :4
+                     :tick (do
+                         (seq-emit-slice :track 2 :clip 7)
+                         (seq-emit-slice :track 2 :clip 7 :at 0.5 :offset 4800 :len 14400 :dur 0.25
+                                         :rate -2 :pitch 12 :gain 0.5 :fade (list 1 20))
+                         (seq-emit-slice :track 2 :clip 7 :fade 0)
+                         (seq-emit-slice :track 2)
+                         (seq-emit-slice :clip 7)
+                         (seq-emit-slice :track 2 :clip 7 :rate 0)
+                         (seq-emit-slice :track 2 :clip 7 :len 0)
+                         (seq-emit-slice :track 2 :clip 7 :speed 2)))"#,
+            )
+            .expect("def-sequencer");
+        let definition = runtime.sequencer_defs().remove(0);
+        let result = runtime
+            .invoke_sequencer_tick(
+                0,
+                crate::generator::GeneratorTickInput {
+                    id: definition.id,
+                    resolution_beats: 1.0,
+                    samples_per_quarter: 24_000.0,
+                    random_state: 1,
+                    ..Default::default()
+                },
+            )
+            .expect("tick");
+        assert!(result.emitted.is_empty());
+        let slices = result.slices;
+        assert_eq!(slices.len(), 3, "{slices:?}");
+        assert_eq!(
+            slices[0],
+            crate::generator::EmittedSlice {
+                track: 2,
+                clip: 7,
+                offset_beats: 0.0,
+                source_offset_frames: 0.0,
+                source_frames: None,
+                duration_beats: None,
+                rate: 1.0,
+                gain: 1.0,
+                fade_in_seconds: 0.002,
+                fade_out_seconds: 0.002,
+            }
+        );
+        assert_eq!(
+            slices[1],
+            crate::generator::EmittedSlice {
+                track: 2,
+                clip: 7,
+                offset_beats: 0.5,
+                source_offset_frames: 4800.0,
+                source_frames: Some(14_400.0),
+                duration_beats: Some(0.25),
+                // An octave up, backwards at double speed.
+                rate: -4.0,
+                gain: 0.5,
+                fade_in_seconds: 0.001,
+                fade_out_seconds: 0.02,
+            }
+        );
+        assert_eq!((slices[2].fade_in_seconds, slices[2].fade_out_seconds), (0.0, 0.0));
+    }
+
     #[test]
     fn def_sequencer_drives_generator_runtime_end_to_end() {
         let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));

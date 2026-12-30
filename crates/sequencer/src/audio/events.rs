@@ -99,7 +99,8 @@ impl From<Arc<ScheduledEvent>> for CallbackScheduledEvent {
             | ScheduledEventKind::InstrumentParams { track, .. }
             | ScheduledEventKind::EffectParams { track, .. }
             | ScheduledEventKind::RackParams { track, .. }
-            | ScheduledEventKind::RackParamValues { track, .. } => (*track, None),
+            | ScheduledEventKind::RackParamValues { track, .. }
+            | ScheduledEventKind::AudioSlice { track, .. } => (*track, None),
         };
         Self { event, track, seed }
     }
@@ -527,6 +528,13 @@ pub(super) fn dispatch_scheduled_event(
         } => {
             apply_rack_param_values(data, event.track, *rack_macro_values, rack_slot_params);
         }
+        ScheduledEventKind::AudioSlice { slice, .. } => {
+            // The player starts it on its own sample, wherever in the block
+            // this dispatch runs.
+            if !data.state.audio_player_slots().push_slice(event.track, *slice) {
+                data.dropped_scheduled_events = data.dropped_scheduled_events.saturating_add(1);
+            }
+        }
         ScheduledEventKind::NetworkTrigger {
             track,
             samples_per_step,
@@ -572,7 +580,8 @@ pub(super) fn scheduled_trigger_track(event: &CallbackScheduledEvent) -> Option<
         ScheduledEventKind::InstrumentParams { .. }
         | ScheduledEventKind::EffectParams { .. }
         | ScheduledEventKind::RackParams { .. }
-        | ScheduledEventKind::RackParamValues { .. } => None,
+        | ScheduledEventKind::RackParamValues { .. }
+        | ScheduledEventKind::AudioSlice { .. } => None,
     }
 }
 

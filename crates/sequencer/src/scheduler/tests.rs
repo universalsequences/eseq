@@ -2954,7 +2954,8 @@
                 ScheduledEventKind::EffectParams { .. }
                 | ScheduledEventKind::InstrumentParams { .. }
                 | ScheduledEventKind::RackParams { .. }
-                | ScheduledEventKind::RackParamValues { .. } => {}
+                | ScheduledEventKind::RackParamValues { .. }
+                | ScheduledEventKind::AudioSlice { .. } => {}
             }
         }
         out.sort_by_key(|event| {
@@ -4578,6 +4579,121 @@
             );
             assert_eq!(due[1].engage_sample, 3_000);
             assert_eq!(due[1].release_sample, 15_000);
+        });
+    }
+
+    /// docs/audio-slice-events-spec.md §3: slices emitted from a generator
+    /// tick are resolved against their clip and reach the event queue
+    /// stamped with the exact sample they start on. One the track cannot
+    /// play parks its generator with an error.
+    #[test]
+    fn sequenced_slices_reach_the_queue_resolved_and_sample_stamped() {
+        run_with_scheduler_stack(|| {
+            let state = Arc::new(SequencerState::new(2, vec![default_empty_effect_chain(), default_empty_effect_chain()]));
+            // Track 1 is an audio track holding clip 5: a section of its
+            // source from frame 10 000 to 58 000, 6 dB down, a fifth up.
+            let slots = state.audio_player_slots();
+            slots.set_track_slots([(1, 0)]);
+            slots.board.add_pending(1, 5, "samples/stem.wav", "Verse", None);
+            slots.board.edit(5, |clip| {
+                clip.start_frame = 10_000;
+                clip.loop_start = 10_000;
+                clip.loop_end = 58_000;
+                clip.gain_db = -6.0;
+                clip.transpose = 7.0;
+            });
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(); 2],
+                vec![EffectDescriptor::builtin_sampler(); 2],
+                0,
+                0,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "chops"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do
+                             (seq-emit-slice :track 1 :clip 5 :at 0 :offset 2400 :len 14400 :fade 0)
+                             (seq-emit-slice :track 1 :clip 5 :at 0.3 :dur 0.125 :gain 0.5))))
+                       (__register-sequencer "lost"
+                         :resolution :4
+                         :tick (lambda () (seq-emit-slice :track 0 :clip 5)))
+                       (__register-sequencer "stale"
+                         :resolution :4
+                         :tick (lambda () (seq-emit-slice :track 1 :clip 99)))"#,
+                )
+                .expect("register slice generators");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler
+                .generator_runtime
+                .sync_definitions(&scratch.sequencer_defs(), 0.0);
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<32>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            // 120 bpm at 48 kHz: a beat is 24 000 samples; the horizon holds
+            // the downbeat's tick only.
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                24_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let mut slices = Vec::new();
+            while let Some(event) = queue.pop_owned() {
+                if let ScheduledEventKind::AudioSlice { track, slice } = event.kind {
+                    assert_eq!(event.sample_time, slice.sample_time);
+                    slices.push((track, slice));
+                }
+            }
+            assert_eq!(slices.len(), 2, "{slices:?}");
+            let (track, first) = slices[0];
+            assert_eq!(track, 1);
+            assert_eq!(first.sample_time, 0);
+            assert_eq!(first.clip, 5);
+            // From the clip's start, bounded by its end.
+            assert_eq!((first.start_frame, first.frames, first.limit_frame), (12_400.0, 14_400.0, 58_000.0));
+            assert_eq!(first.max_host_frames, 0);
+            assert!((first.rate - 2f32.powf(7.0 / 12.0)).abs() < 1e-6, "{}", first.rate);
+            assert!((first.gain - 10f32.powf(-0.3)).abs() < 1e-6, "{}", first.gain);
+            assert_eq!((first.fade_in_seconds, first.fade_out_seconds), (0.0, 0.0));
+            let (_, second) = slices[1];
+            // 0.3 beats in, to the sample; capped at an eighth of a beat.
+            assert_eq!(second.sample_time, 7_200);
+            assert_eq!((second.start_frame, second.frames, second.max_host_frames), (10_000.0, 0.0, 3_000));
+            assert!((second.gain - 0.5 * 10f32.powf(-0.3)).abs() < 1e-6);
+
+            let mut errors: Vec<(String, String)> = state
+                .drain_generator_tick_errors()
+                .into_iter()
+                .map(|notice| (notice.name, notice.error))
+                .collect();
+            errors.sort();
+            assert_eq!(
+                errors,
+                vec![
+                    ("lost".to_string(), "seq-emit-slice: track 0 is not an audio track".to_string()),
+                    ("stale".to_string(), "seq-emit-slice: track 1 has no clip 99".to_string()),
+                ]
+            );
+            assert_eq!(scheduler.parked_generators.len(), 2);
         });
     }
 

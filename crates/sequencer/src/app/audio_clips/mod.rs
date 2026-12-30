@@ -986,6 +986,19 @@ impl App {
             })
             .collect();
         self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
+        // Where the audio callback sends each track's slices, and the
+        // sources slices asked for before they were resident
+        // (docs/audio-slice-events-spec.md).
+        self.state.audio_player_slots().set_track_slots(players.iter().map(|&(track, slot, _)| (track, slot)));
+        for &(_, slot, track_id) in &players {
+            let missing = self.audio_players.slice_report(slot).and_then(|report| report.take_missing());
+            let source = missing
+                .and_then(|clip| self.audio_clips.store.get(track_id, AudioClipId(clip)))
+                .map(|clip| clip.source.clone());
+            if let Some(source) = source.filter(|source| !self.audio_clips.failed_sources.contains(source)) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
         // The selected clip decodes (along with any slice snapshots its edits
         // reference), so the Clip View draws its post-edit waveform.
         let shown_sources: Vec<String> = self

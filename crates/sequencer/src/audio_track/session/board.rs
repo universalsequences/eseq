@@ -197,6 +197,17 @@ impl AudioClipBoard {
             .map(|entry| entry.id)
     }
 
+    /// Read clip `id` of `track` under the index lock, without cloning it
+    /// (the scheduler resolves every slice it schedules this way).
+    pub fn with_clip<R>(&self, track: usize, id: u64, read: impl FnOnce(&AudioClip) -> R) -> Option<R> {
+        self.index
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.track == track && entry.id == id)
+            .map(|entry| read(&entry.clip))
+    }
+
     /// A native made clip `id`: index it at once (pending).
     pub fn add_pending(&self, track: usize, id: u64, source: &str, name: &str, slot: Option<usize>) {
         let mut clip = AudioClip::new(AudioClipId(id), source);
