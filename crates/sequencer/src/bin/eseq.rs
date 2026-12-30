@@ -1040,7 +1040,7 @@ fn run_library(args: &[String]) -> Result<(), String> {
                 }
                 None => None,
             };
-            let report = export_archive(&layout, out, &ExportOptions { projects, missing_from })?;
+            let report = export_archive(&layout, out, &ExportOptions { projects, missing_from, ..ExportOptions::default() })?;
             println!(
                 "wrote {} ({} files, {} instruments and effects, {}){}",
                 report.path.display(),

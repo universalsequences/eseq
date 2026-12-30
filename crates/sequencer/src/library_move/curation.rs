@@ -79,13 +79,16 @@ struct Folded {
 }
 
 fn has_tag(tags: &[String], tag: &str) -> bool {
-    tags.iter().any(|existing| existing.eq_ignore_ascii_case(tag))
+    tags.iter()
+        .any(|existing| existing.eq_ignore_ascii_case(tag))
 }
 
 fn touch(folded: &mut Folded, hash: &str) {
     if !folded.states.contains_key(hash) {
         folded.order.push(hash.to_string());
-        folded.states.insert(hash.to_string(), SampleState::default());
+        folded
+            .states
+            .insert(hash.to_string(), SampleState::default());
     }
 }
 
@@ -101,22 +104,36 @@ fn fold(text: &str) -> Folded {
             continue;
         };
         let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
-        let hash = value.get("hash").and_then(Value::as_str).map(str::to_string);
+        let hash = value
+            .get("hash")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         match (kind, hash) {
             ("sample", Some(hash)) => {
                 touch(&mut folded, &hash);
                 folded.forgotten.remove(&hash);
                 let state = folded.states.get_mut(&hash).expect("state");
-                state.title = value.get("title").and_then(Value::as_str).map(str::to_string);
+                state.title = value
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 state.tags.clear();
-                for tag in value.get("tags").and_then(Value::as_array).into_iter().flatten() {
+                for tag in value
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(tag) = tag.as_str().map(str::trim).filter(|tag| !tag.is_empty()) {
                         if !has_tag(&state.tags, tag) {
                             state.tags.push(tag.to_string());
                         }
                     }
                 }
-                state.favorited = value.get("favorited").and_then(Value::as_bool).unwrap_or(false);
+                state.favorited = value
+                    .get("favorited")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 state.fact = Some(value);
             }
             ("add_tag", Some(hash)) => {
@@ -134,21 +151,32 @@ fn fold(text: &str) -> Folded {
                     continue;
                 };
                 if let Some(state) = folded.states.get_mut(&hash) {
-                    state.tags.retain(|existing| !existing.eq_ignore_ascii_case(tag));
+                    state
+                        .tags
+                        .retain(|existing| !existing.eq_ignore_ascii_case(tag));
                 }
             }
             ("set_favorite", Some(hash)) => {
                 touch(&mut folded, &hash);
-                folded.states.get_mut(&hash).expect("state").favorited =
-                    value.get("favorited").and_then(Value::as_bool).unwrap_or(false);
+                folded.states.get_mut(&hash).expect("state").favorited = value
+                    .get("favorited")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
             }
             ("set_title", Some(hash)) => {
                 touch(&mut folded, &hash);
-                folded.states.get_mut(&hash).expect("state").title =
-                    value.get("title").and_then(Value::as_str).map(str::to_string);
+                folded.states.get_mut(&hash).expect("state").title = value
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
             }
             ("forget", _) => {
-                for hash in value.get("hashes").and_then(Value::as_array).into_iter().flatten() {
+                for hash in value
+                    .get("hashes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if let Some(hash) = hash.as_str() {
                         folded.states.remove(hash);
                         folded.forgotten.insert(hash.to_string());
@@ -167,7 +195,11 @@ fn fold(text: &str) -> Folded {
 
 /// The facts that bring `local` up to the combination of `local` and
 /// `incoming`, as journal lines.
-pub(crate) fn merge_journal_text(local: &str, incoming: &str, report: &mut CurationReport) -> Vec<String> {
+pub(crate) fn merge_journal_text(
+    local: &str,
+    incoming: &str,
+    report: &mut CurationReport,
+) -> Vec<String> {
     let mine = fold(local);
     let theirs = fold(incoming);
     report.unreadable_lines += theirs.unreadable;
@@ -182,7 +214,9 @@ pub(crate) fn merge_journal_text(local: &str, incoming: &str, report: &mut Curat
             report.kept_removed += 1;
             continue;
         }
-        let Some(their) = theirs.states.get(hash) else { continue };
+        let Some(their) = theirs.states.get(hash) else {
+            continue;
+        };
         let ours = mine.states.get(hash);
         let needs_snapshot = their.fact.is_some() && ours.is_none_or(|ours| ours.fact.is_none());
         if needs_snapshot {
@@ -210,7 +244,8 @@ pub(crate) fn merge_journal_text(local: &str, incoming: &str, report: &mut Curat
             }
         }
         if their.favorited && !ours.favorited {
-            tweaks.push(json!({"kind": "set_favorite", "hash": hash, "favorited": true}).to_string());
+            tweaks
+                .push(json!({"kind": "set_favorite", "hash": hash, "favorited": true}).to_string());
             report.favorites_added += 1;
         }
         if ours.title.is_none() {
@@ -234,8 +269,13 @@ pub(crate) fn merge_journal_text(local: &str, incoming: &str, report: &mut Curat
 /// Merge the journal at `incoming` into the one at `local`, appending under
 /// the same lock the sample index uses, so the index replays the new lines
 /// the next time it opens.
-pub(crate) fn merge_journal(local: &Path, incoming: &Path, report: &mut CurationReport) -> Result<(), String> {
-    let theirs = fs::read_to_string(incoming).map_err(|error| format!("{}: {error}", incoming.display()))?;
+pub(crate) fn merge_journal(
+    local: &Path,
+    incoming: &Path,
+    report: &mut CurationReport,
+) -> Result<(), String> {
+    let theirs =
+        fs::read_to_string(incoming).map_err(|error| format!("{}: {error}", incoming.display()))?;
     if let Some(parent) = local.parent() {
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
@@ -273,10 +313,16 @@ pub(crate) fn merge_journal(local: &Path, incoming: &Path, report: &mut Curation
 
 /// Merge packs by name: a pack only the other library has is added, and a
 /// pack both have gains the other's samples it lacks, at the end.
-pub(crate) fn merge_packs(local: &Path, incoming: &Path, report: &mut CurationReport) -> Result<(), String> {
+pub(crate) fn merge_packs(
+    local: &Path,
+    incoming: &Path,
+    report: &mut CurationReport,
+) -> Result<(), String> {
     let read = |path: &Path| -> Result<Value, String> {
         match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display())),
+            Ok(text) => {
+                serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({"packs": []})),
             Err(error) => Err(format!("{}: {error}", path.display())),
         }
@@ -287,7 +333,12 @@ pub(crate) fn merge_packs(local: &Path, incoming: &Path, report: &mut CurationRe
         ours["packs"] = json!([]);
     }
     let mut changed = false;
-    for pack in theirs.get("packs").and_then(Value::as_array).into_iter().flatten() {
+    for pack in theirs
+        .get("packs")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
         let Some(name) = pack.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -308,7 +359,11 @@ pub(crate) fn merge_packs(local: &Path, incoming: &Path, report: &mut CurationRe
                     existing["samples"] = json!([]);
                 }
                 let samples = existing["samples"].as_array_mut().expect("array");
-                let have: HashSet<String> = samples.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                let have: HashSet<String> = samples
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
                 let mut grew = false;
                 for hash in their_samples {
                     if !have.contains(hash) {

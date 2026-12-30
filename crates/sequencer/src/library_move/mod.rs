@@ -36,10 +36,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use archive::{export_archive, read_archive_manifest, ExportOptions, ExportReport, ARCHIVE_EXTENSION};
+pub use archive::{
+    export_archive, read_archive_manifest, ExportOptions, ExportReport, ARCHIVE_EXTENSION,
+};
 pub use curation::CurationReport;
 pub use import::{import_archive, ImportOptions, ImportReport};
 pub use inventory::inventory;
+
+/// Called with (bytes done, bytes in all) after each file is read or
+/// written, so a window can show a move as it happens.
+#[derive(Clone)]
+pub struct Progress(pub std::sync::Arc<dyn Fn(u64, u64) + Send + Sync>);
+
+impl Progress {
+    pub fn new(f: impl Fn(u64, u64) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    pub(crate) fn report(progress: &Option<Progress>, done: u64, total: u64) {
+        if let Some(progress) = progress {
+            (progress.0)(done, total);
+        }
+    }
+}
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Progress")
+    }
+}
 
 /// The file format version this build writes and the newest it reads.
 pub const FORMAT_VERSION: u32 = 1;
@@ -165,7 +190,9 @@ impl Section {
     }
 
     pub fn of(name: &str) -> Option<Section> {
-        Section::ALL.into_iter().find(|section| section.name() == name)
+        Section::ALL
+            .into_iter()
+            .find(|section| section.name() == name)
     }
 
     fn in_sample_root(self) -> bool {
@@ -177,14 +204,17 @@ impl Section {
 
     /// Named by content: the same name is the same bytes.
     pub fn content_named(self) -> bool {
-        matches!(self, Section::Samples | Section::SampleAssets | Section::Audio)
+        matches!(
+            self,
+            Section::Samples | Section::SampleAssets | Section::Audio
+        )
     }
 
     fn is_file(self) -> bool {
         matches!(self, Section::Journal | Section::Packs)
     }
 
-    fn has_units(self) -> bool {
+    pub(crate) fn has_units(self) -> bool {
         matches!(self, Section::Instruments | Section::Effects)
     }
 }
@@ -239,7 +269,10 @@ impl Manifest {
     }
 
     pub fn count(&self, section: Section) -> usize {
-        self.entries.iter().filter(|entry| entry.section == section).count()
+        self.entries
+            .iter()
+            .filter(|entry| entry.section == section)
+            .count()
     }
 }
 
@@ -271,7 +304,8 @@ pub(crate) fn check_library_path(path: &str) -> Result<Section, String> {
         return Err(format!("bad library path {path:?}"));
     }
     let first = path.split('/').next().unwrap_or("");
-    let section = Section::of(first).ok_or_else(|| format!("library path {path:?} is not part of a library"))?;
+    let section = Section::of(first)
+        .ok_or_else(|| format!("library path {path:?} is not part of a library"))?;
     if section.is_file() != (path == first) {
         return Err(format!("bad library path {path:?}"));
     }
@@ -304,9 +338,11 @@ pub(crate) fn is_junk(name: &str, is_dir: bool) -> bool {
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher).map_err(|error| format!("{}: {error}", path.display()))?;
+    std::io::copy(&mut file, &mut hasher)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     Ok(hex(&hasher.finalize()))
 }
 
@@ -324,7 +360,10 @@ pub(crate) fn mtime_of(meta: &std::fs::Metadata) -> i64 {
 
 /// `2026-12-29-231655`, UTC, for folder names.
 pub(crate) fn utc_stamp(now: SystemTime) -> String {
-    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
     let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
     format!(

@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::archive::ArchiveReader;
 use super::curation::{merge_journal, merge_packs, CurationReport};
-use super::{content_identity, inventory, utc_stamp, Entry, LibraryLayout, Manifest, Section, Unit};
+use super::{
+    content_identity, inventory, utc_stamp, Entry, LibraryLayout, Manifest, Progress, Section, Unit,
+};
 
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
@@ -16,6 +18,7 @@ pub struct ImportOptions {
     pub dry_run: bool,
     /// The time used to name the previous-versions folder (tests).
     pub now: Option<SystemTime>,
+    pub progress: Option<Progress>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -66,7 +69,11 @@ fn plan(local: &Manifest, incoming: &Manifest) -> HashMap<String, Act> {
             files.insert(&entry.path, entry);
         }
     }
-    let local_units: HashMap<&str, &Unit> = local.units.iter().map(|unit| (unit.path.as_str(), unit)).collect();
+    let local_units: HashMap<&str, &Unit> = local
+        .units
+        .iter()
+        .map(|unit| (unit.path.as_str(), unit))
+        .collect();
     let mut acts = HashMap::new();
     for unit in &incoming.units {
         let act = match local_units.get(unit.path.as_str()) {
@@ -106,10 +113,17 @@ fn plan(local: &Manifest, incoming: &Manifest) -> HashMap<String, Act> {
 /// against its checksum in a staging folder first; if any is damaged,
 /// nothing changes. Then new items are moved into place, items changed on
 /// both sides keep both versions (newest in use), and the curation merges.
-pub fn import_archive(layout: &LibraryLayout, path: &Path, options: &ImportOptions) -> Result<ImportReport, String> {
+pub fn import_archive(
+    layout: &LibraryLayout,
+    path: &Path,
+    options: &ImportOptions,
+) -> Result<ImportReport, String> {
     let mut reader = ArchiveReader::open(path)?;
     let manifest = reader.manifest.clone();
-    let wants_projects = manifest.entries.iter().any(|entry| entry.section == Section::Projects);
+    let wants_projects = manifest
+        .entries
+        .iter()
+        .any(|entry| entry.section == Section::Projects);
     let local = inventory(layout, wants_projects)?;
     let acts = plan(&local, &manifest);
     let mut report = ImportReport {
@@ -128,7 +142,14 @@ pub fn import_archive(layout: &LibraryLayout, path: &Path, options: &ImportOptio
             Act::Add => {
                 report.bytes_added += entry.size;
                 if counted.insert(item.to_string()) {
-                    *report.added.entry(entry.section.name().to_string()).or_default() += 1;
+                    // A preset bank beside an instrument folder is a preset,
+                    // not another instrument.
+                    let section = if entry.unit.is_none() && entry.section.has_units() {
+                        Section::Presets
+                    } else {
+                        entry.section
+                    };
+                    *report.added.entry(section.name().to_string()).or_default() += 1;
                 }
             }
             Act::TakeTheirs => {
@@ -159,11 +180,21 @@ pub fn import_archive(layout: &LibraryLayout, path: &Path, options: &ImportOptio
         .data_root
         .join(format!(".library-move-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
-    let result = stream_and_commit(layout, &mut reader, &manifest, &acts, &staging, &previous, &mut report);
+    let result = stream_and_commit(
+        layout,
+        &mut reader,
+        &manifest,
+        &acts,
+        &staging,
+        &previous,
+        &options.progress,
+        &mut report,
+    );
     let _ = fs::remove_dir_all(&staging);
     result.map(|()| report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_and_commit(
     layout: &LibraryLayout,
     reader: &mut ArchiveReader,
@@ -171,26 +202,33 @@ fn stream_and_commit(
     acts: &HashMap<String, Act>,
     staging: &Path,
     previous: &Path,
+    progress: &Option<Progress>,
     report: &mut ImportReport,
 ) -> Result<(), String> {
+    let total = manifest.total_bytes();
+    let mut done = 0u64;
     // 1. Stream everything into staging and check it. Nothing in the
     //    library has changed yet.
     for entry in &manifest.entries {
         let act = acts.get(item_of(entry)).copied().unwrap_or(Act::Skip);
+        done += entry.size;
         if act == Act::Skip {
             reader.skip_entry(entry)?;
+            Progress::report(progress, done, total);
             continue;
         }
         let staged = staging.join(&entry.path);
         if let Some(parent) = staged.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
-        let file = File::create(&staged).map_err(|error| format!("{}: {error}", staged.display()))?;
+        let file =
+            File::create(&staged).map_err(|error| format!("{}: {error}", staged.display()))?;
         let mut writer = BufWriter::new(file);
         reader.copy_entry(entry, &mut writer)?;
         writer
             .flush()
             .map_err(|error| format!("{}: {error}", staged.display()))?;
+        Progress::report(progress, done, total);
     }
 
     // 2. Move each item into place, one item (file, instrument or effect

@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::{
-    check_library_path, content_identity, hex, inventory, Entry, LibraryLayout, Manifest, Section, FORMAT_VERSION,
+    check_library_path, content_identity, hex, inventory, Entry, LibraryLayout, Manifest, Progress,
+    Section, FORMAT_VERSION,
 };
 
 pub const ARCHIVE_EXTENSION: &str = "eseqlib";
@@ -32,6 +33,7 @@ pub struct ExportOptions {
     pub projects: bool,
     /// The other library's inventory: leave out what it already has.
     pub missing_from: Option<Manifest>,
+    pub progress: Option<Progress>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,7 +51,11 @@ pub struct ExportReport {
 
 /// Write `layout`'s library, or the part of it `options.missing_from`
 /// lacks, to `out`. The file appears only once it is complete.
-pub fn export_archive(layout: &LibraryLayout, out: &Path, options: &ExportOptions) -> Result<ExportReport, String> {
+pub fn export_archive(
+    layout: &LibraryLayout,
+    out: &Path,
+    options: &ExportOptions,
+) -> Result<ExportReport, String> {
     let full = inventory(layout, options.projects)?;
     let manifest = match &options.missing_from {
         Some(other) => missing_from(&full, other),
@@ -67,7 +73,7 @@ pub fn export_archive(layout: &LibraryLayout, out: &Path, options: &ExportOption
         fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     }
     let partial = out.with_extension(format!("{ARCHIVE_EXTENSION}.partial"));
-    let result = write_stream(layout, &manifest, &partial);
+    let result = write_stream(layout, &manifest, &partial, &options.progress);
     if let Err(error) = result {
         let _ = fs::remove_file(&partial);
         return Err(error);
@@ -77,7 +83,14 @@ pub fn export_archive(layout: &LibraryLayout, out: &Path, options: &ExportOption
     Ok(report)
 }
 
-fn write_stream(layout: &LibraryLayout, manifest: &Manifest, path: &Path) -> Result<(), String> {
+fn write_stream(
+    layout: &LibraryLayout,
+    manifest: &Manifest,
+    path: &Path,
+    progress: &Option<Progress>,
+) -> Result<(), String> {
+    let total = manifest.total_bytes();
+    let mut done = 0u64;
     let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut out = BufWriter::with_capacity(1 << 20, file);
     let io = |error: std::io::Error| format!("{}: {error}", path.display());
@@ -86,19 +99,32 @@ fn write_stream(layout: &LibraryLayout, manifest: &Manifest, path: &Path) -> Res
     out.write_all(b"\n").map_err(io)?;
     for entry in &manifest.entries {
         let source = layout.resolve(&entry.path);
-        let mut file = File::open(&source).map_err(|error| format!("{}: {error}", source.display()))?;
+        let mut file =
+            File::open(&source).map_err(|error| format!("{}: {error}", source.display()))?;
         let mut hasher = Sha256::new();
         let copied = copy_hashing(&mut (&mut file).take(entry.size), &mut out, &mut hasher)
             .map_err(|error| format!("{}: {error}", source.display()))?;
         let mut extra = [0u8; 1];
         if copied != entry.size || file.read(&mut extra).map_err(io)? != 0 {
-            return Err(format!("{} changed while it was being exported; try again", entry.path));
+            return Err(format!(
+                "{} changed while it was being exported; try again",
+                entry.path
+            ));
         }
         let digest = hasher.finalize();
-        if entry.sha256.as_deref().is_some_and(|sha| sha != hex(&digest)) {
-            return Err(format!("{} changed while it was being exported; try again", entry.path));
+        if entry
+            .sha256
+            .as_deref()
+            .is_some_and(|sha| sha != hex(&digest))
+        {
+            return Err(format!(
+                "{} changed while it was being exported; try again",
+                entry.path
+            ));
         }
         out.write_all(&digest).map_err(io)?;
+        done += entry.size;
+        Progress::report(progress, done, total);
     }
     out.flush().map_err(io)?;
     out.get_ref().sync_all().map_err(io)?;
@@ -159,7 +185,9 @@ pub(crate) fn missing_from(mine: &Manifest, theirs: &Manifest) -> Manifest {
             (None, section) if section.content_named() => !identities
                 .get(&section)
                 .is_some_and(|set| set.contains(content_identity(&entry.path))),
-            (None, _) => files.get(entry.path.as_str()).copied().flatten() != entry.sha256.as_deref(),
+            (None, _) => {
+                files.get(entry.path.as_str()).copied().flatten() != entry.sha256.as_deref()
+            }
         })
         .cloned()
         .collect();
@@ -189,7 +217,10 @@ fn absolute_path_warnings(layout: &LibraryLayout, manifest: &Manifest) -> Vec<St
                 let end = after.find('"').unwrap_or(after.len());
                 let literal = &after[..end];
                 if literal.len() > 1 && Path::new(literal).is_absolute() {
-                    warnings.push(format!("{} reads {literal}, which is outside the library", entry.path));
+                    warnings.push(format!(
+                        "{} reads {literal}, which is outside the library",
+                        entry.path
+                    ));
                 }
                 rest = &after[end.min(after.len())..];
                 if rest.starts_with('"') {
@@ -234,7 +265,11 @@ impl ArchiveReader {
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let manifest: Manifest = serde_json::from_str(line.trim_end())
             .map_err(|error| format!("{} is damaged or incomplete ({error})", path.display()))?;
-        let units: HashSet<&str> = manifest.units.iter().map(|unit| unit.path.as_str()).collect();
+        let units: HashSet<&str> = manifest
+            .units
+            .iter()
+            .map(|unit| unit.path.as_str())
+            .collect();
         let mut seen = HashSet::new();
         for entry in &manifest.entries {
             let section = check_library_path(&entry.path)?;
@@ -262,8 +297,12 @@ impl ArchiveReader {
     /// against the stream's and, when it has one, the manifest's.
     pub fn copy_entry(&mut self, entry: &Entry, writer: &mut impl Write) -> Result<String, String> {
         let mut hasher = Sha256::new();
-        let copied = copy_hashing(&mut (&mut self.reader).take(entry.size), writer, &mut hasher)
-            .map_err(|error| format!("{}: {error}", entry.path))?;
+        let copied = copy_hashing(
+            &mut (&mut self.reader).take(entry.size),
+            writer,
+            &mut hasher,
+        )
+        .map_err(|error| format!("{}: {error}", entry.path))?;
         if copied != entry.size {
             return Err(format!(
                 "the library file ends inside {}; it may be incomplete",
@@ -271,11 +310,19 @@ impl ArchiveReader {
             ));
         }
         let mut stated = [0u8; 32];
-        self.reader
-            .read_exact(&mut stated)
-            .map_err(|_| format!("the library file ends inside {}; it may be incomplete", entry.path))?;
+        self.reader.read_exact(&mut stated).map_err(|_| {
+            format!(
+                "the library file ends inside {}; it may be incomplete",
+                entry.path
+            )
+        })?;
         let digest = hasher.finalize();
-        if digest.as_slice() != stated || entry.sha256.as_deref().is_some_and(|sha| sha != hex(&digest)) {
+        if digest.as_slice() != stated
+            || entry
+                .sha256
+                .as_deref()
+                .is_some_and(|sha| sha != hex(&digest))
+        {
             return Err(format!(
                 "{} is damaged in the library file (checksum mismatch)",
                 entry.path

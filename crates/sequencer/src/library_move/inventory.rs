@@ -6,7 +6,10 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-use super::{hex, is_junk, mtime_of, sha256_file, Entry, LibraryLayout, Manifest, Section, Unit, FORMAT_VERSION};
+use super::{
+    hex, is_junk, mtime_of, sha256_file, Entry, LibraryLayout, Manifest, Section, Unit,
+    FORMAT_VERSION,
+};
 
 /// Every file of `layout` that a move would carry, sorted by path. Content
 /// named files (samples, audio, art) are listed by name and size only;
@@ -39,7 +42,12 @@ pub fn inventory(layout: &LibraryLayout, projects: bool) -> Result<Manifest, Str
     Ok(manifest)
 }
 
-fn file_entry(path: &Path, library_path: String, section: Section, hash: bool) -> Result<Option<Entry>, String> {
+fn file_entry(
+    path: &Path,
+    library_path: String,
+    section: Section,
+    hash: bool,
+) -> Result<Option<Entry>, String> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(None);
     };
@@ -114,7 +122,12 @@ fn list_units(dir: &Path, section: Section, manifest: &mut Manifest) -> Result<(
     walk_units(dir, section.name(), section, manifest)
 }
 
-fn walk_units(dir: &Path, prefix: &str, section: Section, manifest: &mut Manifest) -> Result<(), String> {
+fn walk_units(
+    dir: &Path,
+    prefix: &str,
+    section: Section,
+    manifest: &mut Manifest,
+) -> Result<(), String> {
     for item in read_dir_sorted(dir) {
         let Some(name) = item.file_name().to_str().map(str::to_string) else {
             continue;

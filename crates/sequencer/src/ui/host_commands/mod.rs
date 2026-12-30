@@ -38,6 +38,7 @@ pub(crate) mod script_solves;
 pub(crate) mod notes;
 pub(crate) mod packages;
 pub(crate) mod plugin_export;
+pub(crate) mod library_move;
 mod panel;
 mod process_edit;
 mod project;

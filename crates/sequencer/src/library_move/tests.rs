@@ -13,8 +13,12 @@ fn write(root: &Path, path: &str, bytes: &[u8]) {
 }
 
 fn set_mtime(root: &Path, path: &str, secs: u64) {
-    let file = fs::OpenOptions::new().write(true).open(root.join(path)).unwrap();
-    file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(path))
+        .unwrap();
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
 }
 
 /// A small library: two samples, a stem, an instrument folder, a flat
@@ -36,7 +40,11 @@ fn studio(root: &Path) {
         "sample-packs.json",
         br#"{"packs":[{"name":"Breaks","samples":["aaaa"]}]}"#,
     );
-    write(root, "instruments/Synths/Wobble/dsp.lisp", b"(param cutoff)");
+    write(
+        root,
+        "instruments/Synths/Wobble/dsp.lisp",
+        b"(param cutoff)",
+    );
     write(root, "instruments/Synths/Wobble/ui.lisp", b"(knob cutoff)");
     write(root, "instruments/Synths/Wobble/preview-1.wav", b"junk");
     write(root, "instruments/Synths/Wobble/build-cache/x.o", b"junk");
@@ -59,7 +67,11 @@ fn inventory_lists_the_library_and_nothing_derived() {
     let dir = tempfile::tempdir().unwrap();
     studio(dir.path());
     let manifest = inventory(&LibraryLayout::single(dir.path()), false).unwrap();
-    let paths: Vec<&str> = manifest.entries.iter().map(|entry| entry.path.as_str()).collect();
+    let paths: Vec<&str> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
     assert_eq!(
         paths,
         [
@@ -83,7 +95,10 @@ fn inventory_lists_the_library_and_nothing_derived() {
         .collect();
     assert_eq!(
         units,
-        [("effects/grit.lisp", true), ("instruments/Synths/Wobble", false)]
+        [
+            ("effects/grit.lisp", true),
+            ("instruments/Synths/Wobble", false)
+        ]
     );
     let sample = manifest
         .entries
@@ -111,7 +126,12 @@ fn a_library_moves_whole_into_an_empty_one() {
         scratch.path(),
         &ExportOptions::default(),
     );
-    let report = import_archive(&LibraryLayout::single(to.path()), &archive, &ImportOptions::default()).unwrap();
+    let report = import_archive(
+        &LibraryLayout::single(to.path()),
+        &archive,
+        &ImportOptions::default(),
+    )
+    .unwrap();
 
     for path in [
         "samples/aaaa.wav",
@@ -137,8 +157,13 @@ fn a_library_moves_whole_into_an_empty_one() {
     }
     assert_eq!(
         report.added.get("instruments"),
+        Some(&1),
+        "the folder counts once"
+    );
+    assert_eq!(
+        report.added.get("presets"),
         Some(&2),
-        "the folder counts once, beside its preset bank"
+        "its preset bank counts as a preset"
     );
     assert_eq!(report.curation.samples_added, 2);
     assert_eq!(report.curation.other_facts, 1, "the stem link travels");
@@ -147,7 +172,10 @@ fn a_library_moves_whole_into_an_empty_one() {
     assert!(fs::read_dir(to.path())
         .unwrap()
         .flatten()
-        .all(|entry| !entry.file_name().to_string_lossy().starts_with(".library-move")));
+        .all(|entry| !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".library-move")));
 }
 
 #[test]
@@ -169,7 +197,10 @@ fn moving_twice_changes_nothing_the_second_time() {
     let again = import_archive(&layout, &archive, &ImportOptions::default()).unwrap();
     assert!(again.added.is_empty());
     assert!(!again.curation.changed());
-    assert_eq!(fs::read_to_string(to.path().join("samples.jsonl")).unwrap(), journal);
+    assert_eq!(
+        fs::read_to_string(to.path().join("samples.jsonl")).unwrap(),
+        journal
+    );
 }
 
 #[test]
@@ -184,7 +215,11 @@ fn export_can_leave_out_what_the_other_library_has() {
     // and an older Wobble.
     write(to.path(), "samples/aaaa.flac", b"kick as flac");
     write(to.path(), "effects/grit.lisp", b"(def out (tanh in))");
-    write(to.path(), "instruments/Synths/Wobble/dsp.lisp", b"(param old)");
+    write(
+        to.path(),
+        "instruments/Synths/Wobble/dsp.lisp",
+        b"(param old)",
+    );
     let theirs = inventory(&LibraryLayout::single(to.path()), false).unwrap();
     let options = ExportOptions {
         missing_from: Some(theirs),
@@ -193,7 +228,11 @@ fn export_can_leave_out_what_the_other_library_has() {
     let out = scratch.path().join("diff.eseqlib");
     let report = export_archive(&LibraryLayout::single(from.path()), &out, &options).unwrap();
     let manifest = read_archive_manifest(&out).unwrap();
-    let paths: Vec<&str> = manifest.entries.iter().map(|entry| entry.path.as_str()).collect();
+    let paths: Vec<&str> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
     assert!(!paths.contains(&"samples/aaaa.wav"));
     assert!(!paths.contains(&"effects/grit.lisp"));
     assert!(
@@ -215,9 +254,17 @@ fn an_instrument_changed_on_both_keeps_both_versions() {
     studio(from.path());
     set_mtime(from.path(), "instruments/Synths/Wobble/dsp.lisp", 2_000);
     set_mtime(from.path(), "instruments/Synths/Wobble/ui.lisp", 2_000);
-    write(to.path(), "instruments/Synths/Wobble/dsp.lisp", b"(param old)");
+    write(
+        to.path(),
+        "instruments/Synths/Wobble/dsp.lisp",
+        b"(param old)",
+    );
     set_mtime(to.path(), "instruments/Synths/Wobble/dsp.lisp", 1_000);
-    write(to.path(), "effects/grit.lisp", b"(def out in) ; mine, newer");
+    write(
+        to.path(),
+        "effects/grit.lisp",
+        b"(def out in) ; mine, newer",
+    );
     set_mtime(to.path(), "effects/grit.lisp", 9_000);
     set_mtime(from.path(), "effects/grit.lisp", 3_000);
 
@@ -240,7 +287,10 @@ fn an_instrument_changed_on_both_keeps_both_versions() {
     assert_eq!(report.replaced, ["instruments/Synths/Wobble"]);
     assert_eq!(report.kept_here, ["effects/grit.lisp"]);
     let previous = to.path().join("previous-versions/2025-12-29-235655");
-    assert_eq!(report.previous_versions.as_deref(), Some(previous.as_path()));
+    assert_eq!(
+        report.previous_versions.as_deref(),
+        Some(previous.as_path())
+    );
     assert_eq!(
         fs::read(to.path().join("instruments/Synths/Wobble/dsp.lisp")).unwrap(),
         b"(param cutoff)"
@@ -276,13 +326,30 @@ fn a_damaged_file_changes_nothing() {
     let last = bytes.len() - 40;
     bytes[last] ^= 0xff;
     fs::write(&archive, &bytes).unwrap();
-    let error = import_archive(&LibraryLayout::single(to.path()), &archive, &ImportOptions::default()).unwrap_err();
+    let error = import_archive(
+        &LibraryLayout::single(to.path()),
+        &archive,
+        &ImportOptions::default(),
+    )
+    .unwrap_err();
     assert!(error.contains("damaged"), "{error}");
-    assert_eq!(fs::read_dir(to.path()).unwrap().count(), 0, "nothing was written");
+    assert_eq!(
+        fs::read_dir(to.path()).unwrap().count(),
+        0,
+        "nothing was written"
+    );
 
     fs::write(&archive, &bytes[..bytes.len() / 2]).unwrap();
-    let error = import_archive(&LibraryLayout::single(to.path()), &archive, &ImportOptions::default()).unwrap_err();
-    assert!(error.contains("incomplete") || error.contains("damaged"), "{error}");
+    let error = import_archive(
+        &LibraryLayout::single(to.path()),
+        &archive,
+        &ImportOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("incomplete") || error.contains("damaged"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -335,7 +402,8 @@ fn paths_that_leave_the_library_are_refused() {
     }
     let scratch = tempfile::tempdir().unwrap();
     let archive = scratch.path().join("evil.eseqlib");
-    let manifest = r#"{"format":1,"entries":[{"path":"../evil","section":"presets","size":1,"mtime":0}]}"#;
+    let manifest =
+        r#"{"format":1,"entries":[{"path":"../evil","section":"presets","size":1,"mtime":0}]}"#;
     fs::write(&archive, format!("eseqlib 1\n{manifest}\nx")).unwrap();
     assert!(import_archive(
         &LibraryLayout::single(scratch.path().join("lib")),
@@ -385,7 +453,10 @@ not json
     assert!(joined.contains("\"Drums\""), "b gains the tag");
     assert!(joined.contains("\"Snare\""), "b had no title here");
     assert!(!joined.contains("\"gone\""), "removed here stays removed");
-    assert!(joined.contains("\"region\""), "a new sample keeps its region");
+    assert!(
+        joined.contains("\"region\""),
+        "a new sample keeps its region"
+    );
     assert!(joined.contains("\"s1\""));
     assert_eq!(
         report,
@@ -432,10 +503,19 @@ fn packs_merge_by_name() {
         scratch.path(),
         &ExportOptions::default(),
     );
-    let report = import_archive(&LibraryLayout::single(to.path()), &archive, &ImportOptions::default()).unwrap();
-    assert_eq!((report.curation.packs_added, report.curation.packs_extended), (1, 1));
+    let report = import_archive(
+        &LibraryLayout::single(to.path()),
+        &archive,
+        &ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        (report.curation.packs_added, report.curation.packs_extended),
+        (1, 1)
+    );
     let packs: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(to.path().join("sample-packs.json")).unwrap()).unwrap();
+        serde_json::from_str(&fs::read_to_string(to.path().join("sample-packs.json")).unwrap())
+            .unwrap();
     assert_eq!(
         packs["packs"][0]["samples"],
         serde_json::json!(["zzzz", "aaaa", "bbbb"])
@@ -463,7 +543,10 @@ fn a_separate_sample_root_is_honored() {
     import_archive(&target, &archive, &ImportOptions::default()).unwrap();
     assert!(to.path().join("library/samples/aaaa.wav").is_file());
     assert!(to.path().join("library/samples.jsonl").is_file());
-    assert!(to.path().join("data/instruments/Synths/Wobble/dsp.lisp").is_file());
+    assert!(to
+        .path()
+        .join("data/instruments/Synths/Wobble/dsp.lisp")
+        .is_file());
     assert!(!to.path().join("data/samples").exists());
 }
 
@@ -497,4 +580,49 @@ fn stamps_and_sizes_read_well() {
     assert_eq!(human_bytes(640), "640 B");
     assert_eq!(human_bytes(3_512_000_000), "3.5 GB");
     let _ = SystemTime::now();
+}
+
+#[test]
+fn progress_reaches_the_total() {
+    use std::sync::{Arc, Mutex};
+    let (from, to, scratch) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    studio(from.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let progress = Progress::new(move |done, total| log.lock().unwrap().push((done, total)));
+    let out = scratch.path().join("p.eseqlib");
+    export_archive(
+        &LibraryLayout::single(from.path()),
+        &out,
+        &ExportOptions {
+            progress: Some(progress.clone()),
+            ..ExportOptions::default()
+        },
+    )
+    .unwrap();
+    let exported = seen.lock().unwrap().clone();
+    assert!(exported.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    assert_eq!(
+        exported.last().map(|(done, total)| done == total),
+        Some(true)
+    );
+    seen.lock().unwrap().clear();
+    import_archive(
+        &LibraryLayout::single(to.path()),
+        &out,
+        &ImportOptions {
+            progress: Some(progress),
+            ..ImportOptions::default()
+        },
+    )
+    .unwrap();
+    let imported = seen.lock().unwrap().clone();
+    assert_eq!(
+        imported.last().map(|(done, total)| done == total),
+        Some(true)
+    );
 }

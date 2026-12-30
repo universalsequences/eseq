@@ -4,6 +4,7 @@
 (import eseq.seq-core-state)
 (import eseq.scene-banks)
 (import eseq.kinds :refer (tracks buses selection browser project transport editor))
+(import eseq.library-move)
 (export application-menu-items install-default-menus)
 
 (def commands-enabled? () (not (get (native-menu-context) :blocked)))
@@ -261,6 +262,7 @@
       (application-menu-entry "file-menu-import" "Import Samples…" "" (lambda () (import-samples)))
       (application-menu-entry "file-menu-import-package" "Import Package…" "" (lambda () (import-package)))
       (application-menu-entry "file-menu-export-package" "Export Package…" "" (lambda () (export-package)))
+      (application-menu-entry "file-menu-move-library" "Move Library…" "" (lambda () (eseq.library-move/move-library)))
       (application-menu-entry "file-menu-export-plugin" "Export Instrument as Plugin…" "" (lambda () (export-instrument-plugin)))
       (application-menu-entry "file-menu-settings" "Settings…" "," (lambda () (show-settings)))
       (application-menu-entry "file-menu-customize" "Customize…" "" (lambda () (eseq.customize/customize)))
