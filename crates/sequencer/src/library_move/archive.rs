@@ -89,20 +89,36 @@ fn write_stream(
     path: &Path,
     progress: &Option<Progress>,
 ) -> Result<(), String> {
-    let total = manifest.total_bytes();
-    let mut done = 0u64;
     let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut out = BufWriter::with_capacity(1 << 20, file);
+    write_archive(layout, manifest, &mut out, progress)?;
     let io = |error: std::io::Error| format!("{}: {error}", path.display());
+    out.flush().map_err(io)?;
+    out.get_ref().sync_all().map_err(io)?;
+    Ok(())
+}
+
+/// Write the `.eseqlib` stream for `manifest` to `out`: the header, the
+/// manifest, then each entry's bytes and checksum. A file and a paired
+/// computer's connection are both just an `out`.
+pub fn write_archive(
+    layout: &LibraryLayout,
+    manifest: &Manifest,
+    out: &mut impl Write,
+    progress: &Option<Progress>,
+) -> Result<(), String> {
+    let total = manifest.total_bytes();
+    let mut done = 0u64;
+    let io = |error: std::io::Error| format!("writing the library: {error}");
     writeln!(out, "{MAGIC} {FORMAT_VERSION}").map_err(io)?;
-    serde_json::to_writer(&mut out, manifest).map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut *out, manifest).map_err(|error| error.to_string())?;
     out.write_all(b"\n").map_err(io)?;
     for entry in &manifest.entries {
         let source = layout.resolve(&entry.path);
         let mut file =
             File::open(&source).map_err(|error| format!("{}: {error}", source.display()))?;
         let mut hasher = Sha256::new();
-        let copied = copy_hashing(&mut (&mut file).take(entry.size), &mut out, &mut hasher)
+        let copied = copy_hashing(&mut (&mut file).take(entry.size), out, &mut hasher)
             .map_err(|error| format!("{}: {error}", source.display()))?;
         let mut extra = [0u8; 1];
         if copied != entry.size || file.read(&mut extra).map_err(io)? != 0 {
@@ -127,7 +143,6 @@ fn write_stream(
         Progress::report(progress, done, total);
     }
     out.flush().map_err(io)?;
-    out.get_ref().sync_all().map_err(io)?;
     Ok(())
 }
 
@@ -151,7 +166,7 @@ pub(crate) fn copy_hashing(
 
 /// The part of `mine` that `theirs` lacks. The journal and packs always go,
 /// since they are merged rather than compared.
-pub(crate) fn missing_from(mine: &Manifest, theirs: &Manifest) -> Manifest {
+pub fn missing_from(mine: &Manifest, theirs: &Manifest) -> Manifest {
     let mut identities: HashMap<Section, HashSet<&str>> = HashMap::new();
     let mut files: HashMap<&str, Option<&str>> = HashMap::new();
     for entry in &theirs.entries {
@@ -235,15 +250,24 @@ fn absolute_path_warnings(layout: &LibraryLayout, manifest: &Manifest) -> Vec<St
 }
 
 /// An open archive, its manifest read and checked.
-pub(crate) struct ArchiveReader {
+pub(crate) struct ArchiveReader<'a> {
     pub manifest: Manifest,
-    reader: BufReader<File>,
+    reader: Box<dyn BufRead + 'a>,
 }
 
-impl ArchiveReader {
+impl<'a> ArchiveReader<'a> {
     pub fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut reader = BufReader::with_capacity(1 << 20, file);
+        Self::from_reader(
+            Box::new(BufReader::with_capacity(1 << 20, file)),
+            &path.display().to_string(),
+        )
+    }
+
+    /// Read the header and manifest of a stream; `label` names it in
+    /// errors (a file's path, or the computer it comes from).
+    pub fn from_reader(mut reader: Box<dyn BufRead + 'a>, label: &str) -> Result<Self, String> {
+        let path = std::path::Path::new(label);
         let mut header = String::new();
         reader
             .read_line(&mut header)

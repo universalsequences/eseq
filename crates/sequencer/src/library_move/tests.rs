@@ -626,3 +626,88 @@ fn progress_reaches_the_total() {
         Some(true)
     );
 }
+
+#[test]
+fn two_paired_computers_see_one_code_and_move_only_what_is_missing() {
+    use super::pair::{Link, Tag};
+    let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    studio(from.path());
+    write(to.path(), "samples/aaaa.wav", b"RIFF-a");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let to_root = to.path().to_path_buf();
+    let receiver = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut link = Link::accept(stream, "ThinkPad").unwrap();
+        let layout = LibraryLayout::single(&to_root);
+        let (tag, more, data) = link.recv().unwrap();
+        assert_eq!(tag, Tag::Confirm);
+        assert!(!more && data.is_empty());
+        link.send(Tag::Confirm, false, &[]).unwrap();
+        link.send_json(Tag::Inventory, &inventory(&layout, false).unwrap())
+            .unwrap();
+        let report = link
+            .receive_library(&layout, &ImportOptions::default())
+            .unwrap();
+        (link.code, link.peer_name.clone(), report)
+    });
+    let mut link = Link::connect(address, "Studio Mac").unwrap();
+    let layout = LibraryLayout::single(from.path());
+    link.send(Tag::Confirm, false, &[]).unwrap();
+    assert_eq!(link.recv().unwrap().0, Tag::Confirm);
+    let (tag, more, data) = link.recv().unwrap();
+    assert_eq!(tag, Tag::Inventory);
+    let theirs: Manifest =
+        serde_json::from_slice(&link.finish_blob(tag, more, data).unwrap()).unwrap();
+    let mine = inventory(&layout, false).unwrap();
+    let outgoing = missing_from(&mine, &theirs);
+    let preview = preview_import(&LibraryLayout::single(to.path()), &outgoing).unwrap();
+    let sent = link.send_library(&layout, &outgoing, &None).unwrap();
+    let (code, peer, report) = receiver.join().unwrap();
+
+    assert_eq!(code, link.code, "both screens show the same code");
+    assert_eq!(peer, "Studio Mac");
+    assert_eq!(link.peer_name, "ThinkPad");
+    assert!(
+        !outgoing
+            .entries
+            .iter()
+            .any(|entry| entry.path == "samples/aaaa.wav"),
+        "a sample the other computer has stays home"
+    );
+    assert_eq!(
+        report.added, preview.added,
+        "the review matches what arrives"
+    );
+    assert_eq!(sent.bytes, report.bytes_added);
+    assert_eq!(
+        fs::read(to.path().join("samples/bbbb.flac")).unwrap(),
+        fs::read(from.path().join("samples/bbbb.flac")).unwrap()
+    );
+}
+
+#[test]
+fn kinds_leave_out_what_was_unticked() {
+    let dir = tempfile::tempdir().unwrap();
+    studio(dir.path());
+    let manifest = inventory(&LibraryLayout::single(dir.path()), false).unwrap();
+    let samples_only = only_kinds(&manifest, &[Kind::Samples]);
+    assert!(samples_only.units.is_empty());
+    assert!(samples_only
+        .entries
+        .iter()
+        .all(|entry| Kind::of(entry) == Kind::Samples));
+    assert!(samples_only
+        .entries
+        .iter()
+        .any(|entry| entry.path == "samples/aaaa.wav"));
+    let no_curation = only_kinds(
+        &manifest,
+        &[Kind::Samples, Kind::Instruments, Kind::Presets],
+    );
+    assert!(!no_curation
+        .entries
+        .iter()
+        .any(|entry| entry.section == Section::Journal));
+    assert_eq!(no_curation.units, manifest.units);
+}

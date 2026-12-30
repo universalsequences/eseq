@@ -118,19 +118,86 @@ pub fn import_archive(
     path: &Path,
     options: &ImportOptions,
 ) -> Result<ImportReport, String> {
-    let mut reader = ArchiveReader::open(path)?;
+    import_from(layout, ArchiveReader::open(path)?, options)
+}
+
+/// Import a `.eseqlib` stream arriving from anywhere, such as a paired
+/// computer's connection. `label` names the stream in errors.
+pub fn import_stream(
+    layout: &LibraryLayout,
+    reader: impl std::io::BufRead,
+    label: &str,
+    options: &ImportOptions,
+) -> Result<ImportReport, String> {
+    import_from(
+        layout,
+        ArchiveReader::from_reader(Box::new(reader), label)?,
+        options,
+    )
+}
+
+/// What importing a stream with this manifest would change, without any
+/// of its bytes: the review a paired computer shows before a move.
+pub fn preview_import(layout: &LibraryLayout, incoming: &Manifest) -> Result<ImportReport, String> {
+    let (_, report, _) = plan_report(layout, incoming, true, SystemTime::now())?;
+    Ok(report)
+}
+
+fn import_from(
+    layout: &LibraryLayout,
+    mut reader: ArchiveReader<'_>,
+    options: &ImportOptions,
+) -> Result<ImportReport, String> {
     let manifest = reader.manifest.clone();
+    let (acts, mut report, previous) = plan_report(
+        layout,
+        &manifest,
+        options.dry_run,
+        options.now.unwrap_or_else(SystemTime::now),
+    )?;
+    if options.dry_run {
+        return Ok(report);
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let staging = layout
+        .data_root
+        .join(format!(".library-move-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
+    let result = stream_and_commit(
+        layout,
+        &mut reader,
+        &manifest,
+        &acts,
+        &staging,
+        &previous,
+        &options.progress,
+        &mut report,
+    );
+    let _ = fs::remove_dir_all(&staging);
+    result.map(|()| report)
+}
+
+fn plan_report(
+    layout: &LibraryLayout,
+    manifest: &Manifest,
+    dry_run: bool,
+    now: SystemTime,
+) -> Result<(HashMap<String, Act>, ImportReport, PathBuf), String> {
     let wants_projects = manifest
         .entries
         .iter()
         .any(|entry| entry.section == Section::Projects);
     let local = inventory(layout, wants_projects)?;
-    let acts = plan(&local, &manifest);
+    let acts = plan(&local, manifest);
     let mut report = ImportReport {
-        dry_run: options.dry_run,
+        dry_run,
         ..ImportReport::default()
     };
-    let stamp = utc_stamp(options.now.unwrap_or_else(SystemTime::now));
+    let stamp = utc_stamp(now);
     let previous = layout.previous_versions_dir().join(&stamp);
 
     let mut counted = HashSet::new();
@@ -168,36 +235,13 @@ pub fn import_archive(
     if !report.replaced.is_empty() || !report.kept_here.is_empty() {
         report.previous_versions = Some(previous.clone());
     }
-    if options.dry_run {
-        return Ok(report);
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let staging = layout
-        .data_root
-        .join(format!(".library-move-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&staging).map_err(|error| format!("{}: {error}", staging.display()))?;
-    let result = stream_and_commit(
-        layout,
-        &mut reader,
-        &manifest,
-        &acts,
-        &staging,
-        &previous,
-        &options.progress,
-        &mut report,
-    );
-    let _ = fs::remove_dir_all(&staging);
-    result.map(|()| report)
+    Ok((acts, report, previous))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stream_and_commit(
     layout: &LibraryLayout,
-    reader: &mut ArchiveReader,
+    reader: &mut ArchiveReader<'_>,
     manifest: &Manifest,
     acts: &HashMap<String, Act>,
     staging: &Path,

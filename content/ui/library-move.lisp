@@ -6,9 +6,10 @@
 ;; hands this window what it found through `host-update`; the window keeps
 ;; everything it shows in the `library-move` kind.
 ;;
-;; Steps, as in the prototype: find (pairing with a computer nearby comes
-;; with slice L3; until then the window offers the file), choose (what the
-;; file would change here), move, arrive. Saving shows `saving`/`saved`.
+;; Steps, as in the prototype: find (computers nearby, or a file), match
+;; (both screens show the same three glyphs and notes from the encryption
+;; handshake), choose (what moves which way), move, arrive. Saving a file
+;; shows `saving`/`saved`.
 (module eseq.library-move)
 
 (export move-library panel open close host-update library-move)
@@ -36,7 +37,25 @@
           (arrived-size "")
           (previous "")
           (tags-added 0)
-          (bloom 0)))
+          (bloom 0)
+          (nearby (list))
+          (here "")
+          (here-name "")
+          (discovery "")
+          (address "")
+          (paired false)
+          (peer "")
+          (glyphs (list))
+          (notes (list))
+          (me-ok false)
+          (peer-ok false)
+          (direction "both")
+          (kinds (list "samples" "instruments" "presets" "curation"))
+          (leaving "")
+          (flow-heading "")
+          (receiving true)
+          (arrived-title "Your library is here")
+          (sent "")))
 
 (def move-library ()
   :doc "Move your samples, instruments, effects and presets to another computer."
@@ -48,6 +67,10 @@
 (def open () (set! library-move.open true))
 (def close ()
   (do
+    (host-command "library-move-cancel" (dict))
+    (set! library-move.paired false)
+    (set! library-move.sent "")
+    (set! library-move.arrived-title "Your library is here")
     (set! library-move.open false)
     (set! library-move.step "find")
     (set! library-move.message "")))
@@ -77,6 +100,22 @@
     (let ((v (take fields :previous))) (if (= v nil) nil (set! library-move.previous v)))
     (let ((v (take fields :tags-added))) (if (= v nil) nil (set! library-move.tags-added v)))
     (let ((v (take fields :bloom))) (if (= v nil) nil (set! library-move.bloom v)))
+    (let ((v (take fields :nearby))) (if (= v nil) nil (set! library-move.nearby v)))
+    (let ((v (take fields :here))) (if (= v nil) nil (set! library-move.here v)))
+    (let ((v (take fields :here-name))) (if (= v nil) nil (set! library-move.here-name v)))
+    (let ((v (take fields :discovery))) (if (= v nil) nil (set! library-move.discovery v)))
+    (let ((v (take fields :paired))) (if (= v nil) nil (set! library-move.paired v)))
+    (let ((v (take fields :peer))) (if (= v nil) nil (set! library-move.peer v)))
+    (let ((v (take fields :glyphs))) (if (= v nil) nil (set! library-move.glyphs v)))
+    (let ((v (take fields :notes))) (if (= v nil) nil (set! library-move.notes v)))
+    (let ((v (take fields :me-ok))) (if (= v nil) nil (set! library-move.me-ok v)))
+    (let ((v (take fields :peer-ok))) (if (= v nil) nil (set! library-move.peer-ok v)))
+    (let ((v (take fields :direction))) (if (= v nil) nil (set! library-move.direction v)))
+    (let ((v (take fields :leaving))) (if (= v nil) nil (set! library-move.leaving v)))
+    (let ((v (take fields :flow-heading))) (if (= v nil) nil (set! library-move.flow-heading v)))
+    (let ((v (take fields :receiving))) (if (= v nil) nil (set! library-move.receiving v)))
+    (let ((v (take fields :arrived-title))) (if (= v nil) nil (set! library-move.arrived-title v)))
+    (let ((v (take fields :sent))) (if (= v nil) nil (set! library-move.sent v)))
     true))
 
 ;; ── Pictures ──
@@ -172,7 +211,7 @@
         (v (- 0.5 (* 0.5 (/ y (max height 0.001)))))
         (sx (* 2.0 width))
         (sy (* 2.0 height))
-        (n (max (min count 14.0) 1.0))
+        (n (max (min count 14.0) 0.0))
         (wood (sdf/fold (i 14 14) (acc 0.0)
           (let ((on (if (< i n) 1.0 0.0))
                 (g (clamp (- (* bloom (+ n 1.0)) i) 0.0 1.0))
@@ -226,6 +265,59 @@
       (mix (+ stem 0.03) buds.z buds.w)
       (max wood buds.w))))
 
+;; One glyph of the match code: a small plant whose stem, branches and
+;; bud colours all come from `seed`, so both screens draw the same one only
+;; when they share a handshake. It sways a little.
+(defwidget lm-glyph
+  :width 6 :height 6 :animates true
+  :state (seed)
+  :shader
+  (let ((u (+ 0.5 (* 0.5 (/ x (max width 0.001)))))
+        (v (- 0.5 (* 0.5 (/ y (max height 0.001)))))
+        (s (min (* 2.0 width) (* 2.0 height)))
+        (p (vec2 (* (- u 0.5) (* 2.0 width)) (* (- v 0.14) (* 2.0 height))))
+        (k (+ seed 1.0))
+        (sway (* s 0.012 (sin (+ (* itime 1.4) seed))))
+        (top (vec2 (+ (* s 0.12 (- (fract (* (sin (* k 3.1)) 4375.85)) 0.5)) sway)
+                   (* s (+ 0.5 (* 0.18 (fract (* (sin (* k 5.7)) 4375.85)))))))
+        (branches (+ 2.0 (floor (* 3.0 (fract (* (sin (* k 9.3)) 4375.85))))))
+        (wood (sdf/fold (i 5 5) (acc 1000.0)
+          (let ((on (< i branches))
+                (h1 (fract (* (sin (* (+ k (* i 7.0)) 11.7)) 4375.85)))
+                (h2 (fract (* (sin (* (+ k (* i 7.0)) 13.3)) 4375.85)))
+                (side (if (< (fract (* i 0.5)) 0.25) -1.0 1.0))
+                (base (* top (+ 0.25 (* 0.55 h1))))
+                (tip (+ base (vec2 (+ (* side s (+ 0.12 (* 0.16 h2))) sway) (* s (+ 0.06 (* 0.16 h1))))))
+                (b (- tip base))
+                (tt (clamp (/ (dot (- p base) b) (dot b b)) 0.0 1.0))
+                (d (length (- (- p base) (* b tt)))))
+            (if on (min acc d) acc))))
+        (ts (clamp (/ (dot p top) (dot top top)) 0.0 1.0))
+        (stem (min wood (length (- p (* top ts)))))
+        (w (* 0.018 s))
+        (wood-a (smoothstep w (* 0.3 w) stem))
+        (buds (sdf/fold (i 6 6) (acc (vec4 0.0 0.0 0.0 0.0))
+          (let ((on (< i (+ branches 1.0)))
+                (j (- i 1.0))
+                (h1 (fract (* (sin (* (+ k (* j 7.0)) 11.7)) 4375.85)))
+                (h2 (fract (* (sin (* (+ k (* j 7.0)) 13.3)) 4375.85)))
+                (side (if (< (fract (* j 0.5)) 0.25) -1.0 1.0))
+                (base (* top (+ 0.25 (* 0.55 h1))))
+                (c (if (< i 1.0) top
+                     (+ base (vec2 (+ (* side s (+ 0.12 (* 0.16 h2))) sway) (* s (+ 0.06 (* 0.16 h1)))))))
+                (r (* s 0.05))
+                (a (if on (smoothstep r (* 0.4 r) (length (- p c))) 0.0))
+                (hue (floor (* 4.0 (fract (+ (* k 0.37) (* i 0.29))))))
+                (cr (if (< hue 1.0) 0.95 (if (< hue 2.0) 0.36 (if (< hue 3.0) 0.74 0.38))))
+                (cg (if (< hue 1.0) 0.52 (if (< hue 2.0) 0.62 (if (< hue 3.0) 0.5 0.8))))
+                (cb (if (< hue 1.0) 0.23 (if (< hue 2.0) 1.0 (if (< hue 3.0) 0.96 0.5)))))
+            (if (> a 0.01) (vec4 cr cg cb (max a acc.w)) acc)))))
+    (rgba
+      (mix 0.82 buds.x buds.w)
+      (mix 0.84 buds.y buds.w)
+      (mix 0.88 buds.z buds.w)
+      (max (* 0.9 wood-a) buds.w))))
+
 ;; ── Pieces ──
 
 (def title (text)
@@ -277,38 +369,148 @@
 
 ;; ── Steps ──
 
+(def has? (xs x) (> (len (filter |y| (= y x) xs)) 0))
+
+(def computer-row (computer i)
+  (h-stack :key (str "library-move-nearby-" i) :width :fill :gap 0.5 :align :center :padding 0.35
+    :corner-radius 8 :background-color card-bg
+    (v-stack :flex 1 :gap 0.05
+      (label (get computer :name) :font-size 14 :color :white :bg :transparent)
+      (if (= (get computer :summary) "")
+        (box :width 0 :height 0 :bg :transparent)
+        (label (get computer :summary) :font-size 11 :color :dim :bg :transparent)))
+    (go-button "Pair" (str "library-move-pair-" i)
+      |x y r| (host-command "library-move-pair" (dict :id (get computer :id))))))
+
+(def nearby-list ()
+  (v-stack :width :fill :flex 1 :gap 0.3
+    (box :width :fill :flex 1 :bg :transparent
+      (lm-sonar :key "library-move-sonar" :width :fill :height :fill))
+    (each library-move.nearby |computer i| (computer-row computer i))))
+
+(def address-line ()
+  (v-stack :width :fill :gap 0.2
+    (dim (str (if (= library-move.here-name "") "This computer" library-move.here-name)
+              (if (= library-move.here "") "" (str " is at " library-move.here))
+              ". Not listed? Type the other one's address."))
+    (h-stack :width :fill :gap 0.4 :align :center
+      (text-input :key "library-move-address" :flex 1 :height 1.2 :font-size 12 :value library-move.address
+        :placeholder "192.168.1.20" :on-change (lambda (v) (set! library-move.address v)))
+      (button "Pair" :key "library-move-pair-address"
+        :on-click |x y r| (host-command "library-move-pair" (dict :address library-move.address))))))
+
 (def find-step ()
   (v-stack :width :fill :height :fill :gap 0.5
     (v-stack :width :fill :gap 0.15
       (title "Looking nearby")
-      (dim "Open Move library on the other computer too."))
-    (box :width :fill :flex 1 :bg :transparent
-      (lm-sonar :key "library-move-sonar" :width :fill :height :fill))
-    (dim "Pairing with a computer nearby comes next. For now, carry your library as one file: save it here, then open it on the other computer.")
+      (dim (if (empty? library-move.nearby)
+             "Open Move library on the other computer too. It appears here when it's on the same network."
+             "Pair with the computer you want to share with. Nothing moves until you both say yes.")))
+    (nearby-list)
+    (address-line)
+    (if (= library-move.discovery "")
+      (box :width 0 :height 0 :bg :transparent)
+      (dim library-move.discovery))
     (library-summary)
     (path-field "library-move-save-path" "Save to" library-move.save-path (lambda (v) (set! library-move.save-path v)))
     (path-field "library-move-open-path" "Open from" library-move.open-path (lambda (v) (set! library-move.open-path v)))
     (status-line)
-    (h-stack :width :fill :gap 0.5
+    (h-stack :width :fill :gap 0.5 :align :center
+      (label "No network? Carry it as a file." :font-size 12 :color :dim :bg :transparent)
+      (box :flex 1 :bg :transparent)
       (button "Open a library file" :key "library-move-open-file"
         :on-click |x y r| (host-command "library-move-open-file"
                             (if library-move.native-dialogs (dict) (dict :path library-move.open-path))))
+      (button "Save as a file" :key "library-move-save"
+        :on-click |x y r| (host-command "library-move-save"
+                            (if library-move.native-dialogs (dict) (dict :path library-move.save-path)))))))
+
+(def glyph-card (i)
+  (v-stack :key (str "library-move-glyph-" i) :width 13 :gap 0.2 :align :center :padding 0.5
+    :corner-radius 12 :background-color card-bg :border-width 1 :border-color line-color
+    (box :width 11 :height 10 :bg :transparent
+      (lm-glyph :key (str "library-move-glyph-art-" i) :width :fill :height :fill
+        :seed (nth library-move.glyphs i)))
+    (label (nth library-move.notes i) :font-size 18 :color :white :bg :transparent)))
+
+(def match-step ()
+  (v-stack :width :fill :height :fill :gap 0.5
+    (v-stack :width :fill :gap 0.15
+      (title (str "Pair with " library-move.peer "?"))
+      (dim "Do these match the other screen? Same three glyphs, same three notes. They come from the encryption, so if they match, nobody is in between."))
+    (box :flex 1 :bg :transparent)
+    (h-stack :width :fill :gap 0.8 :align :center
       (box :flex 1 :bg :transparent)
-      (go-button "Save as a file" "library-move-save"
-        |x y r| (host-command "library-move-save"
-                  (if library-move.native-dialogs (dict) (dict :path library-move.save-path)))))))
+      (glyph-card 0)
+      (glyph-card 1)
+      (glyph-card 2)
+      (box :flex 1 :bg :transparent))
+    (box :flex 1 :bg :transparent)
+    (dim (cond
+           ((and library-move.me-ok library-move.peer-ok) "Both said yes. Comparing libraries…")
+           (library-move.me-ok (str "Waiting for " library-move.peer " to say they match…"))
+           (library-move.peer-ok (str library-move.peer " says they match."))
+           (else "Press They match on both computers.")))
+    (status-line)
+    (h-stack :width :fill :gap 0.5
+      (button "They don't match" :key "library-move-no-match"
+        :on-click |x y r| (host-command "library-move-no-match" (dict)))
+      (box :flex 1 :bg :transparent)
+      (if library-move.me-ok
+        (box :width 0 :height 0 :bg :transparent)
+        (go-button "They match" "library-move-match"
+          |x y r| (host-command "library-move-match" (dict)))))))
+
+(def toggle-kind (kind)
+  (set! library-move.kinds
+    (if (has? library-move.kinds kind)
+      (filter |k| (not (= k kind)) library-move.kinds)
+      (cons kind library-move.kinds))))
+
+;; What a paired row says moves: arriving here, going there, or both,
+;; following the direction switch.
+(def pair-count (row)
+  (let ((in (number-text (get row :count)))
+        (out (number-text (get row :out)))
+        (dir library-move.direction))
+    (cond
+      ((= dir "here") (str in " new here"))
+      ((= dir "there") (str out " going there"))
+      (else (str in " new here · " out " going there")))))
 
 (def review-row (row i)
-  (h-stack :key (str "library-move-row-" i) :width :fill :gap 0.5 :align :center :padding 0.25
-    (v-stack :flex 1 :gap 0.05
-      (label (get row :label) :font-size 14 :color :white :bg :transparent)
-      (if (= (get row :detail) "")
-        (box :width 0 :height 0 :bg :transparent)
-        (label (get row :detail) :font-size 11 :color :dim :bg :transparent)))
-    (label (if (= (get row :label) "Tags, titles, favorites, packs")
-             "combined"
-             (str (number-text (get row :count)) " new"))
-      :font-size 12 :color :dim :bg :transparent)))
+  (let ((kind (get row :kind))
+        (on (has? library-move.kinds (get row :kind))))
+    (h-stack :key (str "library-move-row-" i) :width :fill :gap 0.5 :align :center :padding 0.25
+      (if library-move.paired
+        (button (if on "✓" " ") :key (str "library-move-kind-" i) :width 1.6
+          :background-color (if on orange line-color) :color '(0.086 0.043 0.012 1.0)
+          :on-click |x y r| (toggle-kind kind))
+        (box :width 0 :height 0 :bg :transparent))
+      (v-stack :flex 1 :gap 0.05
+        (label (get row :label) :font-size 14 :color (if on :white :dim) :bg :transparent)
+        (if (= (get row :detail) "")
+          (box :width 0 :height 0 :bg :transparent)
+          (label (get row :detail) :font-size 11 :color :dim :bg :transparent)))
+      (label (cond
+               ((= kind "curation") "combined")
+               (library-move.paired (pair-count row))
+               (else (str (number-text (get row :count)) " new")))
+        :font-size 12 :color :dim :bg :transparent))))
+
+(def direction-button (value text)
+  (button text :key (str "library-move-direction-" value) :flex 1
+    :background-color (if (= library-move.direction value) '(0.24 0.16 0.09 1.0) card-bg)
+    :color (if (= library-move.direction value) orange :dim)
+    :on-click |x y r| (set! library-move.direction value)))
+
+(def direction-switch ()
+  (if library-move.paired
+    (h-stack :width :fill :gap 0.3
+      (direction-button "both" "Both ways")
+      (direction-button "here" (str "Bring from " library-move.peer))
+      (direction-button "there" (str "Send to " library-move.peer)))
+    (box :width 0 :height 0 :bg :transparent)))
 
 (def names (items) (reduce |acc s| (if (= acc "") s (str acc ", " s)) "" items))
 
@@ -327,11 +529,25 @@
         (label (str (names library-move.kept) " changed on both computers. This one's is newer, so it stays; the other's is kept in previous versions.")
           :width :fill :wrap true :font-size 12 :color :white :bg :transparent)))))
 
+(def move-sizes ()
+  (let ((dir library-move.direction))
+    (cond
+      ((not library-move.paired) (str library-move.arriving " arriving. Nothing is deleted."))
+      ((= dir "here") (str library-move.arriving " arriving. Nothing is deleted."))
+      ((= dir "there") (str library-move.leaving " going to " library-move.peer ". Nothing is deleted."))
+      (else (str library-move.arriving " arriving, " library-move.leaving " going. Nothing is deleted.")))))
+
 (def choose-step ()
   (v-stack :width :fill :height :fill :gap 0.4
     (v-stack :width :fill :gap 0.15
-      (title (if library-move.nothing-new "Already up to date" "What comes in"))
-      (dim (str "From " library-move.file-name ". Only what's different is listed.")))
+      (title (cond
+               (library-move.nothing-new "Already up to date")
+               (library-move.paired "What moves")
+               (else "What comes in")))
+      (dim (if library-move.paired
+             (str "Between " library-move.here-name " and " library-move.peer ". Only what's different is listed.")
+             (str "From " library-move.file-name ". Only what's different is listed."))))
+    (direction-switch)
     (scroll :key "library-move-rows" :width :fill :flex 1
       (v-stack :width :fill :gap 0.1
         (each library-move.rows |row i| (review-row row i))
@@ -339,14 +555,21 @@
     (status-line)
     (h-stack :width :fill :gap 0.5 :align :center
       (label (if library-move.nothing-new
-               "Everything in this file is already here."
-               (str library-move.arriving " arriving. Nothing is deleted."))
+               (if library-move.paired "Both libraries already have everything." "Everything in this file is already here.")
+               (move-sizes))
         :font-size 12 :color :dim :bg :transparent)
       (box :flex 1 :bg :transparent)
-      (button "Back" :key "library-move-back" :on-click |x y r| (set! library-move.step "find"))
+      (button "Back" :key "library-move-back"
+        :on-click |x y r| (do
+                            (if library-move.paired (host-command "library-move-no-match" (dict)) nil)
+                            (set! library-move.step "find")))
       (if library-move.nothing-new
         (box :width 0 :height 0 :bg :transparent)
-        (go-button "Move" "library-move-go" |x y r| (host-command "library-move-import" (dict)))))))
+        (go-button "Move" "library-move-go"
+          |x y r| (if library-move.paired
+                    (host-command "library-move-pair-go"
+                      (dict :direction library-move.direction :kinds library-move.kinds))
+                    (host-command "library-move-import" (dict))))))))
 
 (def flow-step (heading sub)
   (v-stack :width :fill :height :fill :gap 0.45
@@ -377,17 +600,26 @@
 (def arrive-step ()
   (v-stack :width :fill :height :fill :gap 0.45
     (v-stack :width :fill :gap 0.15
-      (title "Your library is here")
-      (dim (str (counted library-move.arrived-samples "sample" "samples") " and "
-                (counted library-move.arrived-units "instrument or effect" "instruments and effects") " came in · "
-                library-move.arrived-size)))
+      (title library-move.arrived-title)
+      (dim (if (and (= library-move.arrived-samples 0) (= library-move.arrived-units 0))
+             "Nothing was missing here."
+             (str (counted library-move.arrived-samples "sample" "samples") " and "
+                  (counted library-move.arrived-units "instrument or effect" "instruments and effects") " came in · "
+                  library-move.arrived-size))))
     (box :width :fill :flex 1 :corner-radius 10 :background-color card-bg
       (lm-flow :key "library-move-flow" :width :fill :height :fill :progress 1 :moving 0 :merged library-move.bloom))
-    (label "Instruments and effects" :font-size 11 :color :dim :bg :transparent)
-    (box :width :fill :height 4 :corner-radius 10 :background-color card-bg
-      (lm-garden :key "library-move-garden" :width :fill :height :fill
-        :bloom library-move.bloom :count library-move.arrived-units))
-    (dim "Each instrument compiles for this computer the first time it plays.")
+    (if (= library-move.arrived-units 0)
+      (box :width 0 :height 0 :bg :transparent)
+      (v-stack :width :fill :gap 0.45
+        (label "Instruments and effects" :font-size 11 :color :dim :bg :transparent)
+        (box :width :fill :height 4 :corner-radius 10 :background-color card-bg
+          (lm-garden :key "library-move-garden" :width :fill :height :fill
+            :bloom library-move.bloom :count library-move.arrived-units))
+        (dim "Each instrument compiles for this computer the first time it plays.")))
+    (if (= library-move.sent "")
+      (box :width 0 :height 0 :bg :transparent)
+      (dim library-move.sent))
+    (status-line)
     (if (= library-move.previous "")
       (box :width 0 :height 0 :bg :transparent)
       (label (str "Versions set aside: " library-move.previous) :width :fill :wrap true
@@ -406,7 +638,13 @@
       (box :width :fill :flex 1 :bg :transparent
         (cond
           ((= step "choose") (choose-step))
-          ((= step "move") (flow-step "Arriving from the library file" "Copies come in; nothing here is removed."))
+          ((= step "match") (match-step))
+          ((= step "move") (if library-move.paired
+                             (flow-step library-move.flow-heading
+                               (if library-move.receiving
+                                 "Copies come in; nothing here is removed."
+                                 "Copies leave; nothing here is removed."))
+                             (flow-step "Arriving from the library file" "Copies come in; nothing here is removed.")))
           ((= step "saving") (flow-step "Saving your library" "Writing every sample, instrument and effect into one file."))
           ((= step "saved") (saved-step))
           ((= step "arrive") (arrive-step))

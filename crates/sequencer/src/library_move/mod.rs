@@ -26,6 +26,7 @@ mod archive;
 mod curation;
 mod import;
 mod inventory;
+pub mod pair;
 
 #[cfg(test)]
 mod tests;
@@ -37,10 +38,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use archive::{
-    export_archive, read_archive_manifest, ExportOptions, ExportReport, ARCHIVE_EXTENSION,
+    export_archive, missing_from, read_archive_manifest, write_archive, ExportOptions,
+    ExportReport, ARCHIVE_EXTENSION,
 };
 pub use curation::CurationReport;
-pub use import::{import_archive, ImportOptions, ImportReport};
+pub use import::{import_archive, import_stream, preview_import, ImportOptions, ImportReport};
 pub use inventory::inventory;
 
 /// Called with (bytes done, bytes in all) after each file is read or
@@ -400,5 +402,75 @@ pub fn human_bytes(bytes: u64) -> String {
         format!("{value:.0} {}", UNITS[unit])
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// The groups a move can include or leave out, as the window shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Samples, audio-track sources and their source art.
+    Samples,
+    /// Instrument and effect folders.
+    Instruments,
+    /// Presets, kits, grooves, sounds, filter tables and other assets.
+    Presets,
+    /// Tags, titles, favorites and packs.
+    Curation,
+    Projects,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [
+        Kind::Samples,
+        Kind::Instruments,
+        Kind::Presets,
+        Kind::Curation,
+        Kind::Projects,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Samples => "samples",
+            Kind::Instruments => "instruments",
+            Kind::Presets => "presets",
+            Kind::Curation => "curation",
+            Kind::Projects => "projects",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// The group an entry belongs to. A preset bank beside an instrument
+    /// folder is a preset.
+    pub fn of(entry: &Entry) -> Kind {
+        match entry.section {
+            Section::Samples | Section::SampleAssets | Section::Audio => Kind::Samples,
+            Section::Journal | Section::Packs => Kind::Curation,
+            Section::Instruments | Section::Effects if entry.unit.is_some() => Kind::Instruments,
+            Section::Projects => Kind::Projects,
+            _ => Kind::Presets,
+        }
+    }
+}
+
+/// `manifest` with only the entries (and instruments and effects) in
+/// `kinds`.
+pub fn only_kinds(manifest: &Manifest, kinds: &[Kind]) -> Manifest {
+    Manifest {
+        format: manifest.format,
+        entries: manifest
+            .entries
+            .iter()
+            .filter(|entry| kinds.contains(&Kind::of(entry)))
+            .cloned()
+            .collect(),
+        units: if kinds.contains(&Kind::Instruments) {
+            manifest.units.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
