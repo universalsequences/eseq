@@ -21,8 +21,10 @@ use std::rc::Rc;
 
 use eseqlisp::vm::Value;
 use eseqlisp::Runtime;
+use sequencer::import_plan::albums::{self, AlbumFile};
 use sequencer::import_plan::{apply_plan, plan_import, ImportPlan, PlanSummary};
 use sequencer::sample_db::SampleDb;
+use sequencer::stem_jobs::SPLITTERS;
 use sequencer::sample_import::{
     import_staged_samples, normalize_tags, stage_paths, ImportSummary, StagedSample,
     StagedSampleStatus,
@@ -57,12 +59,16 @@ pub(crate) struct SampleImportDraft {
     /// Where the recognized files came from (a crate-digger session's
     /// videos); written with the import. Empty for a plain drop.
     plan: ImportPlan,
+    /// The album each other file's own tags name (and its embedded cover),
+    /// linked as a record with the import.
+    albums: Vec<AlbumFile>,
     /// Gather each recognized session's samples in a pack. On by default: a
     /// digging session is already a list.
     packs: bool,
     /// "Split stems & analyse (local)": queue a stem job per imported
-    /// sample after the commit. Starts from the remembered preference.
-    stems: bool,
+    /// sample after the commit, with the chosen splitter. Starts from the
+    /// remembered preference.
+    stems: stems::StemPreference,
 }
 
 thread_local! {
@@ -76,10 +82,22 @@ impl SampleImportDraft {
         let mut staged = stage_paths(&paths, &db);
         // A recognized source names its recordings better than their files do.
         let plan = plan_import(&paths, &db);
+        let mut album_files = Vec::new();
         for sample in &mut staged {
             if let Some(title) = plan.files.get(&sample.source_path).and_then(|file| file.title.clone()) {
                 sample.title = title;
+                continue;
             }
+            if matches!(sample.status, StagedSampleStatus::Error(_)) {
+                continue;
+            }
+            // A file's own tags name it better than its file name does
+            // ("Triste Bahia", not "03 Triste Bahia"), and say its album.
+            let tags = albums::file_tags(&sample.source_path);
+            if let Some(title) = &tags.title {
+                sample.title = title.clone();
+            }
+            album_files.extend(AlbumFile::from_tags(&sample.source_path, tags));
         }
         let node_paths = staged
             .iter()
@@ -100,6 +118,7 @@ impl SampleImportDraft {
         );
         let mut draft = Self::new(staged, node_paths, tag_candidates, suggested_tags);
         draft.plan = plan;
+        draft.albums = album_files;
         Ok(draft)
     }
 
@@ -120,8 +139,9 @@ impl SampleImportDraft {
             tag_candidates: Vec::new(),
             suggested_tags,
             plan: ImportPlan::default(),
+            albums: Vec::new(),
             packs: true,
-            stems: stems::split_stems_preference(),
+            stems: stems::StemPreference::load(),
         };
         draft.add_tag_candidates(&tag_candidates);
         draft
@@ -153,7 +173,18 @@ impl SampleImportDraft {
             .filter_map(|sample| Some((sample.source_path.clone(), sample.hash.clone()?)))
             .filter(|(_, hash)| db.contains_sample(hash).unwrap_or(false))
             .collect();
-        let linked = apply_plan(&self.plan, &in_library, self.packs, sample_dir, &mut db)?;
+        let mut linked = apply_plan(&self.plan, &in_library, self.packs, sample_dir, &mut db)?;
+        if !self.albums.is_empty() {
+            // Every staged file now in the library, the ones skipped as
+            // duplicates too: dropping an album again gives it its cover.
+            let in_library: Vec<(PathBuf, String)> = self
+                .staged
+                .iter()
+                .filter_map(|sample| Some((sample.source_path.clone(), sample.hash.clone()?)))
+                .filter(|(_, hash)| db.contains_sample(hash).unwrap_or(false))
+                .collect();
+            (linked.albums, linked.covers) = albums::link_albums(&mut db, sample_dir, self.albums.clone(), &in_library)?;
+        }
         Ok((summary, linked))
     }
 
@@ -169,7 +200,18 @@ impl SampleImportDraft {
 
     /// Whether the commit should queue stem jobs.
     pub(crate) fn split_stems(&self) -> bool {
-        self.stems
+        self.stems.split_stems
+    }
+
+    /// Turn stem splitting on or off without touching the saved preference.
+    #[cfg(test)]
+    pub(crate) fn set_split_stems_for_tests(&mut self, on: bool) {
+        self.stems.split_stems = on;
+    }
+
+    /// The recipe those stem jobs use.
+    pub(crate) fn splitter(&self) -> &str {
+        &self.stems.splitter
     }
 
     /// `(hash, title)` of every staged sample the commit leaves in the
@@ -183,10 +225,20 @@ impl SampleImportDraft {
     }
 
     fn set_stems(&mut self, stems: bool) -> bool {
-        let changed = self.stems != stems;
-        self.stems = stems;
-        stems::save_split_stems_preference(stems);
+        let changed = self.stems.split_stems != stems;
+        self.stems.split_stems = stems;
+        self.stems.save();
         changed
+    }
+
+    /// Choose the splitter by its label; false for one that is not offered.
+    fn set_splitter(&mut self, label: &str) -> bool {
+        let Some((recipe, _)) = SPLITTERS.iter().find(|(_, known)| *known == label) else {
+            return false;
+        };
+        self.stems.splitter = recipe.to_string();
+        self.stems.save();
+        true
     }
 
     fn set_packs(&mut self, packs: bool) -> bool {
@@ -433,7 +485,18 @@ impl SampleImportDraft {
                 ),
             ),
             ("packs-on", Value::Bool(self.packs)),
-            ("stems-on", Value::Bool(self.stems)),
+            ("stems-on", Value::Bool(self.stems.split_stems)),
+            (
+                "splitter",
+                SPLITTERS
+                    .iter()
+                    .find(|(recipe, _)| *recipe == self.stems.splitter)
+                    .map_or(Value::Nil, |(_, label)| Value::String(label.to_string())),
+            ),
+            (
+                "splitters",
+                build_string_list(&SPLITTERS.iter().map(|(_, label)| label.to_string()).collect::<Vec<_>>()),
+            ),
             ("batch-tags", build_string_list(&self.batch_tags)),
             (
                 "suggested-tags",
@@ -817,6 +880,10 @@ pub(crate) fn register_sample_import_natives(runtime: &mut Runtime) {
         let on = matches!(args.first(), Some(Value::Bool(true)));
         Ok(Value::Bool(with_draft_mut(|draft| draft.set_stems(on)).unwrap_or(false)))
     });
+    runtime.register_native("seq-sample-import-set-splitter", |args, _ctx| {
+        let label = arg_string(&args, 0);
+        Ok(Value::Bool(with_draft_mut(|draft| draft.set_splitter(&label)).unwrap_or(false)))
+    });
     stems::register_stem_natives(runtime);
     runtime.register_native("seq-sample-import-remove-batch-tag", |args, _ctx| {
         let tag = arg_string(&args, 0);
@@ -1033,6 +1100,91 @@ mod tests {
             "digs": digs,
         });
         std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+/// A WAV tagged through a RIFF INFO chunk (`INAM` title, `IART` artist,
+    /// `IPRD` album), set before the audio.
+    fn write_tagged_wav(path: &Path, seed: i16, info: &[(&[u8; 4], &str)]) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..256 {
+            writer.write_sample(seed.wrapping_mul(53).wrapping_add(i)).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut list = b"INFO".to_vec();
+        for (id, text) in info {
+            let mut value = text.as_bytes().to_vec();
+            value.push(0);
+            list.extend_from_slice(*id);
+            list.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            list.extend_from_slice(&value);
+            if value.len() % 2 == 1 {
+                list.push(0);
+            }
+        }
+        let mut bytes = std::fs::read(path).unwrap();
+        let data = bytes.windows(4).position(|window| window == b"data").unwrap();
+        let mut chunk = b"LIST".to_vec();
+        chunk.extend_from_slice(&(list.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(&list);
+        bytes.splice(data..data, chunk);
+        let riff = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    /// A dropped album folder: its songs take their tagged titles, share one
+    /// record with the folder's cover, and dropping it again (all
+    /// duplicates) still links them, so an album imported before albums
+    /// were read gains its cover.
+    #[test]
+    fn a_dropped_album_imports_as_one_record_with_its_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("1972-caetano-veloso-transa");
+        std::fs::create_dir_all(&album).unwrap();
+        for (seed, (file, title)) in [("01 You Don't Know Me", "You Don't Know Me"), ("03 Triste Bahia", "Triste Bahia")]
+            .into_iter()
+            .enumerate()
+        {
+            write_tagged_wav(
+                &album.join(format!("{file}.wav")),
+                seed as i16 + 1,
+                &[(b"INAM", title), (b"IART", "Caetano Veloso"), (b"IPRD", "Transa")],
+            );
+        }
+        std::fs::write(album.join("cover.jpg"), b"a jpeg").unwrap();
+        let db_path = dir.path().join("library/samples.db");
+        let sample_dir = dir.path().join("library/samples");
+        std::fs::create_dir_all(&sample_dir).unwrap();
+
+        let draft = SampleImportDraft::from_drop(vec![album.clone()], &db_path).unwrap();
+        let mut titles: Vec<&str> = draft.staged.iter().map(|sample| sample.title.as_str()).collect();
+        titles.sort();
+        assert_eq!(titles, vec!["Triste Bahia", "You Don't Know Me"], "titles from the tags");
+
+        let (imported, linked) = draft.commit(&db_path, &sample_dir).unwrap();
+        assert_eq!((imported.imported, linked.albums, linked.covers), (2, 1, 1));
+        let db = SampleDb::open(&db_path).unwrap();
+        let records: Vec<_> = draft
+            .staged
+            .iter()
+            .map(|sample| db.provenance_for(sample.hash.as_deref().unwrap()).unwrap().sources)
+            .collect();
+        let record = &records[0][0];
+        assert_eq!((record.kind.as_str(), record.title.as_deref()), ("record", Some("Transa")));
+        assert_eq!(record.creator.as_deref(), Some("Caetano Veloso"));
+        assert!(record.image_hash.is_some(), "the folder's cover");
+        assert_eq!(records[1][0].uid, record.uid, "one record for both songs");
+        drop(db);
+
+        let again = SampleImportDraft::from_drop(vec![album], &db_path).unwrap();
+        let (imported, linked) = again.commit(&db_path, &sample_dir).unwrap();
+        assert_eq!((imported.imported, imported.duplicates, linked.albums), (0, 2, 1));
     }
 
     #[test]

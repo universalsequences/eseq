@@ -19,7 +19,7 @@
 //! stem role (`vocals.flac`, …), `analysis.json` and `notes.json`. On `done`
 //! the stems go into the store as FLAC with `stem` derivations, the analysis
 //! document is written beside the store, and its scalars are projected into
-//! the song's attributes.
+//! the song's attributes. The stem files are then removed from `out/`.
 
 pub mod memory;
 pub mod server;
@@ -44,7 +44,12 @@ use crate::sample_db::SampleDb;
 pub const JOBS_DIR: &str = "stem-jobs";
 
 /// The recipe asked for when none is named: the tool's default pipeline.
-pub const DEFAULT_RECIPE: &str = "hq";
+pub const DEFAULT_RECIPE: &str = "fission-small";
+
+/// The splitters offered in the UI: the tool's recipe name and its label.
+/// The names match `RECIPES` in `tools/stem-tools/src/eseq_stems/pipeline.py`.
+pub const SPLITTERS: &[(&str, &str)] =
+    &[(DEFAULT_RECIPE, "Stem Fission Small"), ("hq", "BS-RoFormer")];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,12 +238,10 @@ impl StemJobHost {
     /// Read the jobs from disk again (another process may have queued,
     /// run or finished some); bumps the generation when anything moved.
     pub fn reload(&self) {
-        let (root, known) = {
-            let state = self.inner.lock().unwrap();
-            (state.library_root.clone(), state.jobs.clone())
-        };
-        let jobs = scan_jobs(&root, &known);
+        // Scanned under the lock: a job updated during the scan would
+        // otherwise be put back to the state read before the update.
         let mut state = self.inner.lock().unwrap();
+        let jobs = scan_jobs(&state.library_root, &state.jobs);
         state.scanned = Some(Instant::now());
         if state.jobs != jobs {
             state.jobs = jobs;
@@ -399,29 +402,33 @@ impl StemJobHost {
     pub fn run_pending(&self) {
         loop {
             self.reload();
+            // Taken and marked running under one lock, so two workers never
+            // run the same job.
             let next = {
-                let state = self.inner.lock().unwrap();
-                let next = state
-                    .jobs
-                    .iter()
-                    .find(|(_, job)| job.state.status == JobStatus::Queued)
-                    .map(|(dir, job)| (dir.clone(), job.request.clone()));
-                next.map(|next| (next, state.library_root.clone(), state.tool.clone()))
+                let mut state = self.inner.lock().unwrap();
+                let (library_root, tool) = (state.library_root.clone(), state.tool.clone());
+                if server::is_paused(&library_root) {
+                    return;
+                }
+                let next = state.jobs.iter_mut().find(|(_, job)| job.state.status == JobStatus::Queued).map(|(dir, job)| {
+                    job.state = JobState {
+                        status: JobStatus::Running,
+                        stage: "starting".into(),
+                        interrupted: job.state.interrupted,
+                        ..JobState::queued()
+                    };
+                    let _ = write_json(&dir.join("state.json"), &job.state);
+                    (dir.clone(), job.request.clone(), library_root, tool)
+                });
+                state.generation += u64::from(next.is_some());
+                next
             };
-            let Some(((dir, request), library_root, configured)) = next else {
+            let Some((dir, request, library_root, configured)) = next else {
                 return;
             };
-            if server::is_paused(&library_root) {
-                return;
-            }
             let title = request.title.clone().unwrap_or_else(|| request.song.clone());
             eprintln!("stem job {title}: started ({})", request.recipe);
             let started = Instant::now();
-            self.update(&dir, |state| {
-                *state = JobState { interrupted: state.interrupted, ..JobState::queued() };
-                state.status = JobStatus::Running;
-                state.stage = "starting".into();
-            });
             let outcome = configured
                 .map(Ok)
                 .unwrap_or_else(tool::resolve_tool)
@@ -544,7 +551,29 @@ impl StemJobHost {
         self.update(dir, |state| state.stage = "importing".into());
         let mut db = SampleDb::open(&library_root.join("samples.db"))
             .map_err(|error| format!("failed to open the sample library: {error}"))?;
-        finalize_job(&mut db, library_root, &request.song, &request.recipe, &out_dir, &done)
+        let report = finalize_job(&mut db, library_root, &request.song, &request.recipe, &out_dir, &done)?;
+        remove_imported_stems(&out_dir, &store, &report);
+        Ok(report)
+    }
+}
+
+/// Delete a finished job's stem audio, which the store now holds; the
+/// analysis and transcription stay for inspection. Keeps everything when any
+/// stem is missing from the store.
+fn remove_imported_stems(out_dir: &Path, store: &Path, report: &FinalizeReport) {
+    let stored = |hash: &String| crate::sample_db::store::stored_sample_path(store, hash).is_some();
+    if !report.stems.values().all(stored) {
+        return;
+    }
+    for role in report.stems.keys() {
+        for ext in ["flac", "wav"] {
+            let path = out_dir.join(format!("{role}.{ext}"));
+            if path.is_file() {
+                if let Err(error) = fs::remove_file(&path) {
+                    eprintln!("stem job: failed to remove {}: {error}", path.display());
+                }
+            }
+        }
     }
 }
 
@@ -797,8 +826,10 @@ pub fn try_host() -> Option<&'static StemJobHost> {
     HOST.get()
 }
 
-/// The jobs under `<library_root>/stem-jobs`, oldest first. Requests never
-/// change, so those already in `known` are not read again.
+/// The jobs under `<library_root>/stem-jobs`, oldest first. A waiting job's
+/// request is read every time (StemMenu reorders the queue by rewriting
+/// `created_unix_ms`); the others no longer change, so those already in
+/// `known` are not read again.
 fn scan_jobs(library_root: &Path, known: &[(PathBuf, JobView)]) -> Vec<(PathBuf, JobView)> {
     let mut jobs = Vec::new();
     let Ok(entries) = fs::read_dir(library_root.join(JOBS_DIR)) else {
@@ -809,11 +840,13 @@ fn scan_jobs(library_root: &Path, known: &[(PathBuf, JobView)]) -> Vec<(PathBuf,
         if !dir.is_dir() {
             continue;
         }
-        let request = match known.iter().find(|(known_dir, _)| *known_dir == dir) {
-            Some((_, job)) => job.request.clone(),
-            None => match read_json::<JobRequest>(&dir.join("request.json")) {
-                Ok(request) => request,
-                Err(_) => continue,
+        let known = known.iter().find(|(known_dir, _)| *known_dir == dir).map(|(_, job)| job);
+        let request = match known {
+            Some(job) if job.state.status != JobStatus::Queued => job.request.clone(),
+            _ => match (read_json::<JobRequest>(&dir.join("request.json")), known) {
+                (Ok(request), _) => request,
+                (Err(_), Some(job)) => job.request.clone(),
+                (Err(_), None) => continue,
             },
         };
         let state = read_json::<JobState>(&dir.join("state.json")).unwrap_or_else(|_| JobState::queued());

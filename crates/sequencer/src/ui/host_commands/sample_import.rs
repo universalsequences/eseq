@@ -33,12 +33,18 @@ pub(super) fn handle(
                     if linked.linked > 0 {
                         message.push_str(&format!("; {} linked to their source", linked.linked));
                     }
+                    if linked.albums > 0 {
+                        message.push_str(&format!(
+                            "; {} album(s), {} with cover art",
+                            linked.albums, linked.covers
+                        ));
+                    }
                     // "Split stems & analyse": one job per sample now in the
                     // library; idempotent, so re-importing costs nothing.
                     if draft.split_stems() {
                         let mut queued = 0;
                         for (hash, title) in draft.stem_candidates() {
-                            match crate::sample_import_ui::stems::enqueue_stem_job(&hash, Some(&title), false) {
+                            match crate::sample_import_ui::stems::enqueue_stem_job(&hash, Some(&title), draft.splitter(), false) {
                                 Ok(true) => queued += 1,
                                 Ok(false) => {}
                                 Err(error) => eprintln!("stem job for {hash}: {error}"),

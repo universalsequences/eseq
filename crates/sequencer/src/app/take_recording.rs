@@ -39,11 +39,11 @@ pub(crate) struct PendingTakeLane {
     /// until commit.
     pub(crate) chunks: Vec<TrackPatternData>,
     /// Cleared template used to mint rollover chunks.
-    template: TrackPatternData,
+    pub(super) template: TrackPatternData,
     /// The bound cell's sound at punch-in (§17.3 "take record → share"):
     /// recording performs the current sound rather than minting a new one,
     /// so the committed take references this pair instead of cloning it.
-    sound: Option<SoundRefs>,
+    pub(super) sound: Option<SoundRefs>,
     /// Furthest written step end (note-on + duration), in take steps:
     /// finalizes `total_len_steps` (spec 8.5, release tail included).
     pub(crate) max_end_steps: f64,
@@ -1047,6 +1047,139 @@ mod tests {
         let lane = session.lanes[0].as_ref().expect("lane");
         assert_eq!(lane.chunks.len(), 2);
         assert!(lane.chunks[1].track_bits[0] & (1 << 2) != 0, "chunk 1 step 2");
+    }
+
+    /// Record `notes` (beat, note, steps) on track 0 as one capture pass.
+    fn record_pass(app: &mut App, anchor: Instant, notes: &[(f64, f32, f32)]) {
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = SongTransportMode::ArrangementCapture;
+        for &(beat, note, steps) in notes {
+            assert!(app.take_record_note(0, press_at_beats(anchor, beat), note, steps));
+        }
+        app.song_transport_mode = SongTransportMode::Stopped;
+        app.finish_song_capture_take(40.0).expect("commit succeeds");
+    }
+
+    /// Track 0's take clips as (start, end, [(step, transposes)]).
+    fn take_clips(app: &App) -> Vec<(f64, f64, Vec<(usize, Vec<f32>)>)> {
+        let arrangement = app.state.committed_arrangement().expect("arrangement");
+        let scenes = app.state.capture_project_scenes();
+        arrangement.track_lanes[0]
+            .iter()
+            .filter_map(|clip| {
+                let take = scenes.take_pools[0].get(TakeId(clip.take_id?)).expect("take");
+                let mut steps = Vec::new();
+                for (index, chunk) in take.chunks.iter().enumerate() {
+                    let data = scenes.track_pools[0].get(*chunk).expect("chunk");
+                    for step in 0..MAX_STEPS {
+                        if crate::groove::step_active(&data, step) {
+                            let mut notes = data.chord_snapshot.steps[step].clone();
+                            notes.sort_by(f32::total_cmp);
+                            steps.push((index * MAX_STEPS + step, notes));
+                        }
+                    }
+                }
+                Some((clip.start_beat, clip.end_beat, steps))
+            })
+            .collect()
+    }
+
+    fn set_overdub(app: &App, on: bool) {
+        app.state.transport.take_overdub.store(on, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn overdub_mixes_a_take_into_the_take_under_it() {
+        let (mut app, anchor) = capture_app();
+        record_pass(&mut app, anchor, &[(8.0, 60.0, 2.0), (10.0, 64.0, 1.0), (11.0, 65.0, 4.0)]);
+        let before = take_clips(&app);
+        assert_eq!(before.len(), 1);
+        let (start, end, notes) = before[0].clone();
+        assert_eq!((start, end), (8.0, 12.0));
+
+        set_overdub(&app, true);
+        let depth = app.history.undo_len();
+        record_pass(&mut app, anchor, &[(9.0, 67.0, 1.0), (10.0, 71.0, 1.0)]);
+        assert_eq!(app.history.undo_len(), depth + 1, "one undo entry");
+
+        let after = take_clips(&app);
+        assert_eq!(after.len(), 1, "one clip, not three: {after:?}");
+        assert_eq!((after[0].0, after[0].1), (8.0, 12.0));
+        let pitch = |step: usize| {
+            notes.iter().find(|(at, _)| *at == step).expect("recorded step").1[0]
+        };
+        let (c, e, f) = (pitch(0), pitch(8), pitch(12));
+        assert_eq!(
+            after[0].2,
+            vec![(0, vec![c]), (4, vec![c + 7.0]), (8, vec![e, e + 7.0]), (12, vec![f])]
+        );
+
+        undo(&mut app);
+        assert_eq!(take_clips(&app), before);
+    }
+
+    #[test]
+    fn overdub_keeps_the_new_note_on_a_full_step() {
+        use crate::audio::MAX_VOICES;
+        let (mut app, anchor) = capture_app();
+        let full: Vec<_> = (0..MAX_VOICES).map(|n| (8.0, 40.0 + n as f32, 1.0)).collect();
+        record_pass(&mut app, anchor, &full);
+        let lowest = take_clips(&app)[0].2[0].1[0];
+
+        set_overdub(&app, true);
+        record_pass(&mut app, anchor, &[(8.0, 100.0, 1.0)]);
+        let clips = take_clips(&app);
+        let (_, notes) = &clips[0].2[0];
+        assert_eq!(notes.len(), MAX_VOICES);
+        assert!(notes.contains(&(lowest + 60.0)), "{notes:?}");
+    }
+
+    #[test]
+    fn without_overdub_a_take_replaces_what_it_covers() {
+        let (mut app, anchor) = capture_app();
+        record_pass(&mut app, anchor, &[(8.0, 60.0, 2.0), (10.0, 64.0, 1.0), (11.0, 65.0, 4.0)]);
+        record_pass(&mut app, anchor, &[(9.0, 67.0, 1.0), (10.0, 71.0, 1.0)]);
+        let clips = take_clips(&app);
+        assert_eq!(clips.len(), 3, "{clips:?}");
+        let (start, end, notes) = &clips[1];
+        assert_eq!((*start, *end), (9.0, 10.25));
+        assert!(notes.iter().all(|(_, chord)| chord.len() == 1), "{notes:?}");
+    }
+
+    #[test]
+    fn overdub_unrolls_a_looping_pattern_only_under_the_take() {
+        let (mut app, anchor) = capture_app();
+        // Scene 1's pattern plays 8..16: notes on its first two steps, the
+        // second late, in a bar transposed up an octave.
+        app.state.with_scenes_mut(|scenes| {
+            let id = scenes.scenes[1].cells[0].expect("scene 1 cell");
+            assert!(scenes.track_pools[0].edit(id, |data| {
+                data.track_params.num_steps = 16;
+                data.track_bits = Default::default();
+                for (step, transpose) in [(0, 1.0), (1, 2.0)] {
+                    data.track_bits[0] |= 1 << step;
+                    data.chord_snapshot.steps[step].clear();
+                    data.step_data[step][StepParam::Transpose.index()] = transpose;
+                }
+                data.step_data[1][StepParam::Delay.index()] = 0.5;
+                data.bar_transpose_snapshot[0] = 12.0;
+            }));
+        });
+        set_overdub(&app, true);
+        record_pass(&mut app, anchor, &[(12.0, 60.0, 1.0), (12.5, 64.0, 2.0)]);
+        let clips = take_clips(&app);
+        assert_eq!(clips.len(), 1);
+        let (start, end, notes) = &clips[0];
+        assert_eq!((*start, *end), (12.0, 13.0), "only the recorded span");
+        let steps: Vec<usize> = notes.iter().map(|(step, _)| *step).collect();
+        assert_eq!(steps, vec![0, 1, 2]);
+        assert_eq!(notes[0].1.len(), 2, "the pattern's downbeat and the new note");
+        assert!(notes[0].1.contains(&13.0), "{notes:?}");
+        assert_eq!(notes[1].1, vec![14.0]);
+        let scenes = app.state.capture_project_scenes();
+        let chunk = app.state.track_takes(0)[0].chunks[0];
+        let data = scenes.track_pools[0].get(chunk).expect("chunk");
+        assert_eq!(data.chord_snapshot.delays[1], vec![0.5], "the late step stays late");
     }
 
     #[test]

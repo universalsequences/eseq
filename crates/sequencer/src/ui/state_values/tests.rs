@@ -84,6 +84,13 @@ use panel_kinds_seed::*;
         )
     }
 
+    /// A custom effect's source from the test fixtures.
+    fn read_fixture_source(relative: &str) -> std::io::Result<String> {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(relative),
+        )
+    }
+
 
     /// Drop the always-installed default lane entries from a published
     /// process lane/slot list so a test sees only what it authored.
@@ -2088,6 +2095,20 @@ use panel_kinds_seed::*;
             .expect("builtin-audio-fx-ui should be defined");
     }
 
+    /// The browser as the classic sidebar: its own search header beside a
+    /// rail of tabs, which the views rail draws as a row instead.
+    fn use_classic_browser(editor: &mut Editor) {
+        // The option relayouts the main tiles; the mixer is outside this
+        // harness, so it asks for no starting height.
+        editor
+            .runtime_mut()
+            .register_native("eseq.mixer/tile-start-height", |_args, _ctx| Ok(Value::Nil));
+        editor
+            .runtime_mut()
+            .eval_str("(setopt eseq.seq-layout/views-rail false)")
+            .expect("switch the browser to its classic layout");
+    }
+
     fn browser_editor_on_instrument_tab() -> eseqlisp::Editor {
         let src = read_ui_source("browser.lisp").expect("read browser lisp");
         let mut editor = eseqlisp::Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
@@ -3759,6 +3780,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_inspector_shows_a_param_boxs_text_and_attributes() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_inspector_tree(&mut editor, &[]);
         assert!(value_contains_string(&tree, "No nodes selected"));
 
@@ -3785,6 +3807,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_inspector_shows_a_selected_cables_shape_and_ends() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let strings = |values: &[&str]| {
             Value::List(
                 values
@@ -3810,6 +3833,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_inspector_shows_a_nodes_compiled_output_shape() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let strings = |values: &[&str]| {
             Value::List(
                 values
@@ -3829,6 +3853,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_inspector_marks_attributes_that_differ_across_boxes() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_inspector_tree(
             &mut editor,
             &[
@@ -3871,6 +3896,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_draft_instrument_offers_run_mode_save_and_done() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_toolbar_tree(
             &mut editor,
             &[
@@ -3893,6 +3919,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_existing_instrument_shows_title_release_and_save_as() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_toolbar_tree(
             &mut editor,
             &[
@@ -3972,6 +3999,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_release_menu_lists_releases_and_offers_restore() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let ints = |values: &[f64]| {
             Value::List(
                 values
@@ -4012,6 +4040,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_shows_a_back_arrow_inside_a_macro() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_toolbar_tree(
             &mut editor,
             &[("mode", Value::String("edit-instrument".into())), ("open-macro", Value::String(String::new()))],
@@ -4089,6 +4118,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_save_as_on_a_saved_draft_asks_its_name_in_the_palette() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let draft_buffer = "*instrument-patcher:new-instrument*";
         patch_toolbar_tree(
             &mut editor,
@@ -4184,6 +4214,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_draft_effect_has_no_run_mode() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_toolbar_tree(
             &mut editor,
             &[
@@ -4198,6 +4229,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_patch_toolbar_macro_action_replaces_save() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let tree = patch_toolbar_tree(
             &mut editor,
             &[
@@ -4458,7 +4490,7 @@ use panel_kinds_seed::*;
             editor.set_active_buffer(browser_id(editor));
             editor.set_layout_viewport(72, 60);
             let layout = editor.widget_layout().expect("browser layout");
-            let header = find_layout_node_by_stable_key_suffix(&layout, "/header")
+            let header = find_layout_node_by_stable_key_suffix(&layout, "browser-search-header")
                 .expect("browser header node");
             let panel = find_layout_node_by_stable_key_suffix(&layout, "/samples-browser-panel")
                 .expect("samples browser panel node");
@@ -4466,6 +4498,7 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = browser_editor_on_instrument_tab();
+        use_classic_browser(&mut editor);
         let sampler_gap = sample_content_gap(&mut editor, "sampler", 0.0);
         let instrument_gap = sample_content_gap(&mut editor, "instrument", 1.0);
 
@@ -4629,54 +4662,6 @@ use panel_kinds_seed::*;
     }
 
     #[test]
-    fn metal_seq_browser_projects_tab_renders_visible_new_project_button() {
-        fn node_text(node: &eseqlisp::layout::LayoutNode) -> Option<&str> {
-            match node.props.get("text") {
-                Some(Value::String(text)) => Some(text.as_str()),
-                _ => None,
-            }
-        }
-
-        fn find_button_by_text<'a>(
-            node: &'a eseqlisp::layout::LayoutNode,
-            text: &str,
-        ) -> Option<&'a eseqlisp::layout::LayoutNode> {
-            if node.widget_type == "button" && node_text(node) == Some(text) {
-                return Some(node);
-            }
-            node.children
-                .iter()
-                .find_map(|child| find_button_by_text(child, text))
-        }
-
-        let mut editor = browser_editor_on_instrument_tab();
-        set_browser_view_field(&mut editor, "browser-view", "tab", r#""projects""#);
-        editor.refresh_runtime_side_effects();
-        editor.set_active_buffer(browser_id(&editor));
-        editor.set_layout_viewport(72, 60);
-
-        let layout = editor.widget_layout().expect("browser layout");
-        let rendered = render_layout_cells(&layout, 72, 60);
-        let button = find_button_by_text(&layout, "New Project")
-            .unwrap_or_else(|| panic!("new project button layout node; rendered:\n{rendered}"));
-
-        assert!(
-            button.rect.width > 1.0
-                && button.rect.height > 0.4
-                && button.rect.col >= 0.0
-                && button.rect.row >= 0.0
-                && button.rect.col + button.rect.width <= 72.0
-                && button.rect.row + button.rect.height <= 60.0,
-            "new project button should have a finite visible rect, got {:?}; rendered:\n{rendered}",
-            button.rect
-        );
-        assert!(
-            rendered.contains("New Project"),
-            "projects tab should visibly render the New button; rendered:\n{rendered}"
-        );
-    }
-
-    #[test]
     fn metal_seq_browser_render_does_not_mutate_sample_search_without_track_change() {
         let mut editor = browser_editor_on_instrument_tab();
         set_browser_view_field(&mut editor, "browser-view", "tab", r#""samples""#);
@@ -4734,6 +4719,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_browser_default_layout_has_one_relocated_search_input() {
         let mut editor = browser_editor_on_instrument_tab();
+        use_classic_browser(&mut editor);
         editor.refresh_runtime_side_effects();
         editor.set_active_buffer(browser_id(&editor));
         editor.set_layout_viewport(72, 60);
@@ -4743,7 +4729,7 @@ use panel_kinds_seed::*;
         let rail = find_layout_node_by_stable_key_suffix(&layout, "/tabs")
             .unwrap_or_else(|| panic!("browser tab rail should render; rendered:\n{rendered}"));
         let header =
-            find_layout_node_by_stable_key_suffix(&layout, "/header").unwrap_or_else(|| {
+            find_layout_node_by_stable_key_suffix(&layout, "browser-search-header").unwrap_or_else(|| {
                 panic!("browser search header should render; rendered:\n{rendered}")
             });
         let mut search_inputs = Vec::new();
@@ -4949,6 +4935,7 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = browser_editor_on_instrument_tab();
+        use_classic_browser(&mut editor);
         set_browser_view_field(&mut editor, "browser-view", "tab", r#""samples""#);
         set_browser_view_field(&mut editor, "sample-pick", "tags", r#"(list "kick" "808")"#);
         editor.refresh_runtime_side_effects();
@@ -4957,7 +4944,7 @@ use panel_kinds_seed::*;
 
         let layout = editor.widget_layout().expect("browser layout");
         let rendered = render_layout_cells(&layout, 72, 60);
-        let header = find_layout_node_by_stable_key_suffix(&layout, "/header")
+        let header = find_layout_node_by_stable_key_suffix(&layout, "browser-search-header")
             .unwrap_or_else(|| panic!("browser header should render; rendered:\n{rendered}"));
         let input = find_widget_type(header, "text-input").unwrap_or_else(|| {
             panic!("browser header text input should render; rendered:\n{rendered}")
@@ -7752,7 +7739,6 @@ use panel_kinds_seed::*;
     ) -> Option<&'a eseqlisp::layout::LayoutNode> {
         if node.widget_type == "button"
             && matches!(node.props.get("text"), Some(Value::String(value)) if value == text)
-            && matches!(node.props.get("shape"), Some(Value::Keyword(shape)) if shape == "tab")
             && matches!(node.props.get("active"), Some(Value::Number(active)) if *active != 0.0)
         {
             return Some(node);
@@ -12066,8 +12052,8 @@ use panel_kinds_seed::*;
         let gate_label = find_layout_node_by_text(selected_sampler_panel, "gate")
             .unwrap_or_else(|| panic!("rack sampler gate label; layout={layout_summaries:#?}"));
         let reverse_control =
-            find_layout_node_by_stable_key(selected_sampler_panel, "sampler-param-5-base")
-                .and_then(|node| find_layout_node_by_widget_type(node, "knob-number"))
+            find_layout_node_by_stable_key(selected_sampler_panel, "sampler-param-5")
+                .and_then(|node| find_layout_node_by_text(node, "reverse"))
                 .unwrap_or_else(|| {
                     panic!("rack sampler reverse control; layout={layout_summaries:#?}")
                 });
@@ -12079,7 +12065,7 @@ use panel_kinds_seed::*;
         let attack_control = find_layout_node_by_widget_type(attack_wrapper, "number-picker")
             .expect("macro-owned rack sampler attack control");
         assert_eq!(
-            reverse_control.props.get("label"),
+            reverse_control.props.get("text"),
             Some(&Value::String("reverse".to_string())),
             "sampler param 5 should remain the reverse control"
         );
@@ -13115,6 +13101,11 @@ use panel_kinds_seed::*;
             other => panic!("expected add-rack-sample-slot host command, got {other:?}"),
         }
 
+        // browser.lisp is not loaded in this fx harness; nothing dropped here is
+        // an audio clip.
+        editor
+            .runtime_mut()
+            .register_native("eseq.browser/audio-clip-drag?", |_args, _ctx| Ok(Value::Bool(false)));
         editor
             .runtime_mut()
             .eval_str(
@@ -15039,6 +15030,29 @@ use panel_kinds_seed::*;
         editor.refresh_runtime_side_effects();
     }
 
+    /// The classic layout, which the defaults left for the views rail: the
+    /// *transport* row on top and the *samples* sidebar beside the main tiles.
+    fn use_classic_layout(editor: &mut Editor) {
+        editor
+            .runtime_mut()
+            .eval_str(
+                "(do (setopt eseq.seq-layout/views-rail false)
+                     (setopt eseq.seq-layout/transport-row true)
+                     (eseq.seq-layout/refresh-current-layout))",
+            )
+            .expect("switch to the classic layout");
+        editor.refresh_runtime_side_effects();
+    }
+
+    /// The global modals' layout: the window-level `*modals*` overlay, never
+    /// the active tile, laid out by the frame.
+    fn modals_layout(editor: &mut Editor) -> Arc<eseqlisp::layout::LayoutNode> {
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let _ = eseqlisp::ui::frame::build_tiled_render_frame_borderless(editor, 160, 60);
+        editor.layout_for_buffer_named("*modals*").expect("modals overlay layout")
+    }
+
     fn full_grid_editor_for_scroll_tests() -> eseqlisp::Editor {
         let src = read_ui_source("main.lisp").expect("read grid lisp");
         full_grid_editor_with_main_source(&src)
@@ -15215,6 +15229,7 @@ use panel_kinds_seed::*;
     #[test]
     fn full_grid_default_roll_bindings_survive_transport_focus() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         assert!(editor.switch_active_tile_to_buffer_named("*transport*"));
         let key = crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('`'),
@@ -16169,9 +16184,7 @@ use panel_kinds_seed::*;
             .runtime_mut()
             .eval_str("(eseq.file-dialogs/open-package-import)")
             .expect("open package import modal");
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
-        let layout = editor.widget_layout().expect("sequencer layout with package modal");
+        let layout = modals_layout(&mut editor);
         assert_finite_layout_tree(&layout);
         for key in ["/package-import-title", "/package-import-install", "/package-import-cancel"] {
             let node = find_layout_node_by_stable_key_suffix(&layout, key)
@@ -16195,9 +16208,7 @@ use panel_kinds_seed::*;
             .runtime_mut()
             .eval_str("(eseq.file-dialogs/open-package-import)")
             .unwrap();
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
-        let layout = editor.widget_layout().expect("sequencer layout after discard");
+        let layout = modals_layout(&mut editor);
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/package-import-close").is_some());
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/package-import-title").is_none());
         std::fs::remove_dir_all(root).unwrap();
@@ -16222,9 +16233,7 @@ use panel_kinds_seed::*;
             .runtime_mut()
             .eval_str("(eseq.file-dialogs/open-package-export)")
             .expect("open export modal");
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
-        let layout = editor.widget_layout().expect("sequencer layout with export modal");
+        let layout = modals_layout(&mut editor);
         assert_finite_layout_tree(&layout);
         for key in [
             "/package-export-title",
@@ -16316,10 +16325,8 @@ use panel_kinds_seed::*;
             .runtime_mut()
             .eval_str("(eseq.sample-import/open)")
             .expect("open import modal");
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
 
-        let layout = editor.widget_layout().expect("sequencer layout with import modal");
+        let layout = modals_layout(&mut editor);
         assert_finite_layout_tree(&layout);
         for key in [
             "/import-title",
@@ -16348,9 +16355,7 @@ use panel_kinds_seed::*;
                      (eseq.sample-import/add-batch-tag \"808s\"))",
             )
             .expect("edit the draft");
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
-        let layout = editor.widget_layout().expect("sequencer layout after edits");
+        let layout = modals_layout(&mut editor);
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/selection-chip-clap").is_some());
         let draft = crate::sample_import_ui::take_draft().expect("draft installed");
         assert!(draft.sample_tags(0).is_empty(), "the kick is outside the selected folder");
@@ -16362,14 +16367,26 @@ use panel_kinds_seed::*;
             "a folder suggestion already in the batch is not offered again"
         );
 
+        // The splitter picker shows only while stem splitting is on.
+        let mut draft = crate::sample_import_ui::take_draft().expect("draft installed");
+        for (on, shown) in [(false, false), (true, true)] {
+            draft.set_split_stems_for_tests(on);
+            crate::sample_import_ui::install_draft(draft);
+            editor.runtime_mut().eval_str("(eseq.sample-import/select-node \"\")").unwrap();
+            let layout = modals_layout(&mut editor);
+            assert_finite_layout_tree(&layout);
+            let picker = find_layout_node_by_stable_key_suffix(&layout, "/stems-splitter");
+            assert_eq!(picker.is_some_and(|node| node.rect.width > 0.0 && node.rect.height > 0.0), shown);
+            draft = crate::sample_import_ui::take_draft().expect("draft installed");
+        }
+        crate::sample_import_ui::install_draft(draft);
+
         // Selecting a file switches the pane to title + own tags.
         editor
             .runtime_mut()
             .eval_str("(eseq.sample-import/select-node \"808s/kicks/kick.wav\")")
             .expect("select a file");
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
-        let layout = editor.widget_layout().expect("sequencer layout with a file selected");
+        let layout = modals_layout(&mut editor);
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/title-input").is_some());
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/file-input").is_some());
         assert_eq!(
@@ -16384,9 +16401,7 @@ use panel_kinds_seed::*;
             .runtime_mut()
             .eval_str("(eseq.sample-import/close)")
             .expect("close import modal");
-        editor.refresh_runtime_side_effects();
-        editor.set_layout_viewport(160, 48);
-        let layout = editor.widget_layout().expect("sequencer layout after close");
+        let layout = modals_layout(&mut editor);
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/import-title").is_none());
         let draft = crate::sample_import_ui::take_draft().expect("draft survives close until commit/cancel");
         assert_eq!(draft.len(), 3);
@@ -18891,6 +18906,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_macro_player_script_renders_visible_controls_in_its_own_tab() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor.drain_host_commands();
         let path = sequencer::app_paths::app_paths()
             .scripts_dir()
@@ -19226,6 +19242,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_selecting_different_track_preserves_hidden_panels() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         set_full_grid_track_count(&mut editor, 2, 16);
         editor.runtime_mut().run_reactive_cycle();
         editor
@@ -21109,6 +21126,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_samples_sidebar_toggle_hides_and_restores_samples_tile() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
 
         assert!(
             collect_tile_buffer_names(&editor).contains(&"*samples*".to_string()),
@@ -21197,6 +21215,7 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         let visible = sequencer_expand_layout_state(&mut editor);
 
         editor
@@ -21313,6 +21332,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_mixer_panel_toggle_hides_and_restores_mixer_layout_spec() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor
             .runtime_mut()
             .eval_str(
@@ -21390,6 +21410,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_fx_panel_toggle_hides_and_restores_fx_layout_spec() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor
             .runtime_mut()
             .eval_str("(set! eseq.seq-core-state/lower-panel-visible true)")
@@ -21476,6 +21497,7 @@ use panel_kinds_seed::*;
         }
 
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor
             .runtime_mut()
             .eval_str(
@@ -21596,6 +21618,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_instrument_patcher_layout_uses_toolbar_canvas_and_bottom_bar() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor.create_scratch_buffer(
             "*instrument-patcher:test*",
             "",
@@ -21670,6 +21693,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_panel_toggles_drive_patcher_panels_in_patcher_layout() {
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor.create_scratch_buffer(
             "*instrument-patcher:test*",
             "",
@@ -22177,6 +22201,7 @@ use panel_kinds_seed::*;
         };
 
         let mut editor = full_grid_editor_for_scroll_tests();
+        use_classic_layout(&mut editor);
         editor
             .runtime_mut()
             .eval_str(
@@ -24057,7 +24082,7 @@ use panel_kinds_seed::*;
         let clock = find_layout_node_by_widget_type(&layout, "transport-clock")
             .expect("stopped song transport clock");
         assert_eq!(
-            layout_prop_number(clock, "song-position-beats"),
+            layout_prop_number(clock, "cursor-beats"),
             Some(512.0)
         );
         assert_eq!(
@@ -27771,12 +27796,12 @@ use panel_kinds_seed::*;
             truthy(editor, "(eseq.arrangement/lane-collapsed? (eseq.kinds/track 0))")
         };
 
-        // 3.25 + 2.6 = 5.85 snaps onto the 0.75-cell ladder from 1.75: 5.5.
+        // 4 + 2.6 = 6.6 snaps onto the 0.75-cell ladder from 1.75: 6.25.
         drag_bottom_edge(&mut editor, 2.6);
-        assert!((height0(&mut editor) - 5.5).abs() < 1e-6, "snapped to {}", height0(&mut editor));
+        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "snapped to {}", height0(&mut editor));
         assert!(!collapsed0(&mut editor));
         let layout = editor.widget_layout().unwrap();
-        assert!((lane_of(&layout, 0).rect.height - 5.5).abs() < 0.01, "lane follows the drag");
+        assert!((lane_of(&layout, 0).rect.height - 6.25).abs() < 0.01, "lane follows the drag");
         assert!((lane_of(&layout, 1).rect.height as f64 - default_height).abs() < 0.01,
             "other tracks keep their height");
 
@@ -27797,7 +27822,7 @@ use panel_kinds_seed::*;
         editor.runtime_mut().invoke(callback, vec![Value::Nil]).unwrap();
         editor.refresh_runtime_side_effects();
         assert!(!collapsed0(&mut editor));
-        assert!((height0(&mut editor) - 5.5).abs() < 1e-6, "restored {}", height0(&mut editor));
+        assert!((height0(&mut editor) - 6.25).abs() < 1e-6, "restored {}", height0(&mut editor));
     }
 
     /// Every kind of track draws one header: the same controls in the same
@@ -27902,7 +27927,7 @@ use panel_kinds_seed::*;
             )
             .expect("resize track 2");
         assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6);
-        assert!((height(&mut editor, 2) - 6.25).abs() < 1e-6, "got {}", height(&mut editor, 2));
+        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "got {}", height(&mut editor, 2));
 
         // Save as the host does: printed into ProjectFile::views.
         let saved = editor.runtime_mut().eval_str("(eseq.views/saved-state)").unwrap().unwrap();
@@ -27925,14 +27950,14 @@ use panel_kinds_seed::*;
         editor.refresh_runtime_side_effects();
         assert!((height(&mut editor, 0) - collapsed_height).abs() < 1e-6, "collapse restored");
         assert!((height(&mut editor, 1) - default_height).abs() < 1e-6);
-        assert!((height(&mut editor, 2) - 6.25).abs() < 1e-6, "height restored");
+        assert!((height(&mut editor, 2) - 7.0).abs() < 1e-6, "height restored");
         let layout = editor.widget_layout().unwrap();
         let lane = find_layout_node_by_widget_type(
             find_layout_node_by_stable_key_suffix(&layout, "/track-lane-2").unwrap(),
             "timeline",
         )
         .unwrap();
-        assert!((lane.rect.height as f64 - 6.25).abs() < 0.01, "the restored height lays out");
+        assert!((lane.rect.height as f64 - 7.0).abs() < 0.01, "the restored height lays out");
 
         // Uncollapsing restores the height the lane had before (the default).
         let toggle = find_layout_node_by_stable_key_suffix(&layout, "/arr-lane-collapse-0").unwrap();
@@ -29091,8 +29116,8 @@ use panel_kinds_seed::*;
             });
         assert_eq!(
             track_name.props.get("text"),
-            Some(&Value::String("BOOOOOO..".to_string())),
-            "compact sequencer track name should be truncated before the meter"
+            Some(&Value::String("BOOOOOOOO.WAV".to_string())),
+            "the badge takes the whole name; a long one fades out at its width"
         );
         assert_finite_nonzero_rect(track_name, "sequencer row track name badge");
         assert_eq!(track_name.widget_type, "badge");
@@ -30144,16 +30169,19 @@ use panel_kinds_seed::*;
 
         assert_eq!(
             track_menu_action_ids(&mut editor, 0, &[0, 1]),
-            vec!["rename", "duplicate", "collect", "color-menu", "group"],
+            vec!["rename", "duplicate", "bounce-to-audio", "bounce-to-audio-mute",
+                "bounce-to-audio-prefx", "collect", "color-menu", "group"],
         );
         assert_eq!(
             track_menu_action_ids(&mut editor, 2, &[0, 1]),
-            vec!["rename", "duplicate", "collect", "color-menu"],
+            vec!["rename", "duplicate", "bounce-to-audio", "bounce-to-audio-mute",
+                "bounce-to-audio-prefx", "collect", "color-menu"],
             "right-clicking outside the multi-selection keeps the single-track menu",
         );
         assert_eq!(
             track_menu_action_ids(&mut editor, 0, &[0]),
-            vec!["rename", "duplicate", "collect", "color-menu"],
+            vec!["rename", "duplicate", "bounce-to-audio", "bounce-to-audio-mute",
+                "bounce-to-audio-prefx", "collect", "color-menu"],
         );
 
         track_menu_action_ids(&mut editor, 0, &[0, 1]);
@@ -30340,6 +30368,9 @@ use panel_kinds_seed::*;
                 // Kits on/off per bank (docs/rig-spec.md §6).
                 "kit-off",
                 "ungroup",
+                "resample-into-clip",
+                "bounce-to-audio",
+                "bounce-to-audio-mute",
                 "collect",
                 "color-menu",
             ],
@@ -30461,13 +30492,15 @@ use panel_kinds_seed::*;
 
         assert_eq!(
             menu_action_ids(&mut editor, 7.0),
-            vec!["rename", "convert-drum-rack", "ungroup", "color-menu"],
+            vec!["rename", "convert-drum-rack", "ungroup",
+                "resample-into-clip", "bounce-to-audio", "bounce-to-audio-mute", "color-menu"],
         );
         assert_eq!(
             // A rack with no clip bank is a LEGACY rack, so it is offered the
             // one-shot conversion (rack-clips spec §6.3).
             menu_action_ids(&mut editor, 8.0),
-            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "collect", "color-menu"],
+            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup",
+                "resample-into-clip", "bounce-to-audio", "bounce-to-audio-mute", "collect", "color-menu"],
         );
 
         // The menu makes no new modules: a kind the project could add is
@@ -30482,14 +30515,15 @@ use panel_kinds_seed::*;
         });
         assert_eq!(
             menu_action_ids(&mut editor, 8.0),
-            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup", "collect", "color-menu"],
+            vec!["rename", "convert-to-clips", "export-kit", "kit-off", "ungroup",
+                "resample-into-clip", "bounce-to-audio", "bounce-to-audio-mute", "collect", "color-menu"],
         );
 
-        // A rule between the sections (clips, kit, grouping, colour).
+        // A rule between the sections (clips, kit, grouping, resample, bounce, colour).
         let rows = editor.runtime_mut().eval_str(
             "(len (eseq.mixer/track-menu-rows (eseq.mixer/track-context-menu-actions) nil))",
         ).expect("menu rows");
-        assert_eq!(rows, Some(Value::Number(10.0)));
+        assert_eq!(rows, Some(Value::Number(15.0)));
 
         editor.drain_host_commands();
         editor.runtime_mut().eval_str(
@@ -33639,11 +33673,18 @@ use panel_kinds_seed::*;
             for cell in 0..cell_count {
                 let pattern_id = track * 100 + cell + 1;
                 let key = format!("eseq.mixer/track-pattern-cell-{track}-{pattern_id}");
-                pattern_widget_ids.insert(
-                    find_layout_node_by_stable_key(&initial_layout, &key)
-                        .unwrap_or_else(|| panic!("missing mixer pattern cell {key}"))
-                        .widget_id,
-                );
+                find_layout_node_by_stable_key(&initial_layout, &key)
+                    .unwrap_or_else(|| panic!("missing mixer pattern cell {key}"));
+                // The slot's frame, launch square and note preview all bind
+                // the cell's state.
+                let slot = format!("/pattern-clip-slot-{track}-{cell}");
+                let slot = find_layout_node_by_stable_key_suffix(&initial_layout, &slot)
+                    .unwrap_or_else(|| panic!("missing mixer clip slot {slot}"));
+                let mut stack = vec![slot];
+                while let Some(node) = stack.pop() {
+                    pattern_widget_ids.insert(node.widget_id);
+                    stack.extend(node.children.iter());
+                }
             }
         }
         let initial_cell =
@@ -33959,11 +34000,14 @@ use panel_kinds_seed::*;
 
         let shown_mixer = cached_layout_state(&editor, "*mixer*");
         assert_reused_or_relaid_out_for_viewport_change("*mixer*", initial_mixer, shown_mixer);
+        // The active buffer's tree goes through the runtime as its tile is
+        // rebuilt, so it may be laid out again; it must still fit its tile.
+        assert_eq!(editor.active_buffer().name, "*sequencer*");
         let shown_sequencer = cached_layout_state(&editor, "*sequencer*");
-        assert_reused_or_relaid_out_for_viewport_change(
-            "*sequencer*",
-            initial_sequencer,
-            shown_sequencer,
+        assert!(
+            same_viewport(initial_sequencer, shown_sequencer)
+                && (initial_sequencer.root_width - shown_sequencer.root_width).abs() <= 0.05,
+            "*sequencer* should come back at its size"
         );
         assert_reused_or_relaid_out_for_viewport_change(
             "*step*",
@@ -35498,7 +35542,7 @@ use panel_kinds_seed::*;
         let wrapped_label = tight_drop
             .children
             .first()
-            .and_then(|vstack| vstack.children.get(1))
+            .and_then(|vstack| vstack.children.first())
             .expect("wrapped drop prompt label");
         assert!(
             wrapped_label.rect.height > 1.5,
@@ -40569,7 +40613,7 @@ use panel_kinds_seed::*;
     fn metal_seq_fx_custom_audio_effect_ui_lays_out_body_content() {
         let src = read_ui_source("effects.lisp").expect("read fx lisp");
         let modum_ui =
-            read_factory_source("effects/MODUM_DELAY/ui.lisp").expect("read MODUM_DELAY ui");
+            read_fixture_source("effects/MODUM_DELAY/ui.lisp").expect("read MODUM_DELAY ui");
         let custom_audio_ui_source = build_custom_audio_fx_ui_source_with_overlay(Some((
             "MODUM_DELAY".to_string(),
             "effects/MODUM_DELAY/ui.lisp".to_string(),
@@ -40769,7 +40813,7 @@ use panel_kinds_seed::*;
     #[test]
     fn metal_seq_fx_dimension_d_custom_ui_fits_below_header() {
         let src = read_ui_source("effects.lisp").expect("read fx lisp");
-        let dimension_ui = read_factory_source("effects/dimension-d-chorus/ui.lisp")
+        let dimension_ui = read_fixture_source("effects/dimension-d-chorus/ui.lisp")
             .expect("read dimension-d-chorus ui");
         let custom_audio_ui_source = build_custom_audio_fx_ui_source_with_overlay(Some((
             "dimension-d-chorus".to_string(),
@@ -47978,7 +48022,7 @@ use panel_kinds_seed::*;
         let bus_strip = find_bus_effect_drop_target(&layout, 1.0).expect("Bus A mixer strip");
         assert_eq!(
             bus_strip.props.get("drop-types"),
-            Some(&test_list(vec![Value::String("audio-effect".to_string())])),
+            Some(&test_string_list(&["audio-effect", "effect-instance"])),
             "ordinary bus strips should accept audio-effect drops"
         );
         assert!(
@@ -47996,9 +48040,12 @@ use panel_kinds_seed::*;
             group_bus_strip.props.get("drop-types"),
             Some(&test_list(vec![
                 Value::String("sample".to_string()),
+                Value::String("audio-clip".to_string()),
+                Value::String("audio-region".to_string()),
                 Value::String("instrument".to_string()),
                 Value::String("instrument-preset".to_string()),
                 Value::String("audio-effect".to_string()),
+                Value::String("effect-instance".to_string()),
             ])),
             "group bus strips should accept new tracks and audio-effect drops"
         );
@@ -48396,8 +48443,8 @@ use panel_kinds_seed::*;
                 );
                 assert_eq!(
                     payload.get("quantize").map(|value| value.borrow().clone()),
-                    Some(Value::String("off".to_string())),
-                    "clip clicks must carry the transport launch quantize (off default)"
+                    Some(Value::String("1 bar".to_string())),
+                    "clip clicks must carry the transport launch quantize (1 bar default)"
                 );
             }
             other => panic!("expected set-scene-cell host command, got {other:?}"),
@@ -48617,15 +48664,18 @@ use panel_kinds_seed::*;
             "active mixer delete-target badge should have a finite visible rect: {:?}",
             selected_track_label.rect
         );
+        let selected_badge =
+            find_node_by_stable_key_suffix(&selected_layout, "/track-label-content-0")
+                .expect("selected track label badge");
         assert_eq!(
-            layout_prop_bool(selected_track_label, "selected"),
+            layout_prop_bool(selected_badge, "active"),
             Some(true),
-            "active mixer delete-target badge should use the bound selected state"
+            "active mixer delete-target badge should use the bound active state"
         );
         assert_eq!(
-            selected_track_label.props.get("selected-background-color"),
-            Some(&Value::Keyword("fx-panel-header-selected-bg".to_string())),
-            "active mixer delete-target badge should use the selected FX header color path"
+            selected_badge.props.get("active-color"),
+            Some(&Value::Keyword("black".to_string())),
+            "active mixer delete-target badge should darken its text"
         );
 
         let bus_a_strip =
@@ -48763,8 +48813,8 @@ use panel_kinds_seed::*;
                 })
                 .count();
             assert_eq!(
-                full_bus_button_backgrounds, 3,
-                "full mixer Metal primitive stream should dispatch styled button backgrounds for Bus A mute, solo, and label"
+                full_bus_button_backgrounds, 2,
+                "full mixer Metal primitive stream should dispatch styled button backgrounds for Bus A mute and solo"
             );
 
             let bus_primitives =
@@ -48783,8 +48833,8 @@ use panel_kinds_seed::*;
                 })
                 .count();
             assert_eq!(
-                subtree_bus_button_backgrounds, 3,
-                "Bus A strip should render styled button backgrounds for mute, solo, and label"
+                subtree_bus_button_backgrounds, 2,
+                "Bus A strip should render styled button backgrounds for mute and solo"
             );
         }
     }
@@ -50940,10 +50990,7 @@ use panel_kinds_seed::*;
             super::super::midi_dispatch::sync_midi_devices(&mut editor, Snapshot::default());
             push_presented_settings(&mut editor);
             editor.runtime_mut().eval_str("(eseq.settings/open-settings)").unwrap();
-            editor.runtime_mut().run_reactive_cycle();
-            editor.refresh_runtime_side_effects();
-            let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-            let layout = editor.widget_layout().unwrap();
+            let layout = modals_layout(&mut editor);
             assert_finite_nonzero_rect(
                 find_layout_node_by_stable_key_suffix(&layout, "/midi-empty").unwrap(), "empty inputs");
             super::super::midi_dispatch::sync_midi_devices(&mut editor, Snapshot {
@@ -50959,16 +51006,19 @@ use panel_kinds_seed::*;
             let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
             // Layout rects are tile-local; the pointer is in window cells,
             // below the titlebar.
-            let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == buffer).unwrap();
+            let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == "*modals*").unwrap();
             let offset = (tile.rect.col, tile.rect.row + tile.header_rows);
-            let layout = editor.widget_layout().unwrap();
+            let layout = editor.layout_for_buffer_named("*modals*").unwrap();
             for key in ["/midi-name-a", "/midi-status-a", "/midi-toggle-a", "/midi-toggle-b",
                 "/midi-device-list", "/midi-refresh", "/midi-error", "/settings-done"]
             {
                 let node = find_layout_node_by_stable_key_suffix(&layout, key)
                     .unwrap_or_else(|| panic!("missing {key} in {buffer}"));
                 assert_finite_nonzero_rect(node, key);
-                assert_layout_inside(node, &layout, key);
+                // The overlay's root takes no space; the window bounds it.
+                assert!(node.rect.col >= 0.0 && node.rect.row >= 0.0, "{key}: {:?}", node.rect);
+                assert!(node.rect.col + node.rect.width <= 160.0, "{key}: {:?}", node.rect);
+                assert!(node.rect.row + node.rect.height <= 60.0, "{key}: {:?}", node.rect);
             }
             editor.drain_host_commands();
             eseqlisp::widget_render::clear_overlay();
@@ -50998,9 +51048,7 @@ use panel_kinds_seed::*;
                 "{commands:?}");
             eseqlisp::widget_render::clear_overlay();
             editor.runtime_mut().eval_str("(eseq.settings/close-settings)").unwrap();
-            editor.runtime_mut().run_reactive_cycle();
-            editor.refresh_runtime_side_effects();
-            assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/midi-toggle-a").is_none());
+            assert!(find_layout_node_by_stable_key_suffix(&modals_layout(&mut editor), "/midi-toggle-a").is_none());
         }
     }
 
@@ -51120,9 +51168,7 @@ use panel_kinds_seed::*;
         // New Project with unsaved changes: Save chains the save into a new
         // project, Don't Save starts one directly, Cancel does nothing.
         editor.runtime_mut().eval_str("(eseq.file-dialogs/open-unsaved-prompt)").unwrap();
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         for key in ["/unsaved-prompt-save", "/unsaved-prompt-discard", "/unsaved-prompt-cancel"] {
             let node = find_layout_node_by_stable_key_suffix(&layout, key)
                 .unwrap_or_else(|| panic!("missing {key}"));
@@ -51133,7 +51179,7 @@ use panel_kinds_seed::*;
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
         assert!(editor.drain_host_commands().is_empty());
-        assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/unsaved-prompt-save").is_none());
+        assert!(find_layout_node_by_stable_key_suffix(&modals_layout(&mut editor), "/unsaved-prompt-save").is_none());
         editor.runtime_mut().eval_str("(eseq.file-dialogs/open-unsaved-prompt)").unwrap();
         editor.runtime_mut().eval_str("(eseq.file-dialogs/unsaved-prompt-save)").unwrap();
         assert!(editor.drain_host_commands().iter().any(|command| matches!(command,
@@ -51148,9 +51194,7 @@ use panel_kinds_seed::*;
         // save into a quit, Don't Save confirms the quit, and a later New
         // Project prompt is back to starting a new project.
         editor.runtime_mut().eval_str("(eseq.file-dialogs/open-unsaved-quit-prompt)").unwrap();
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         let message = find_layout_node_by_stable_key_suffix(&layout, "/unsaved-prompt-message").unwrap();
         assert_eq!(message.props.get("text"), Some(&Value::String("Quitting discards unsaved changes.".into())));
         editor.runtime_mut().eval_str("(eseq.file-dialogs/unsaved-prompt-save)").unwrap();
@@ -51211,7 +51255,7 @@ use panel_kinds_seed::*;
         let id = editor.buffers.iter().find(|b| b.name == "*sequencer*").unwrap().id;
         editor.set_active_buffer(id);
         editor.set_layout_viewport(160, 60);
-        assert!(find_layout_node_by_stable_key_suffix(&editor.widget_layout().unwrap(), "/export-name").is_none());
+        assert!(find_layout_node_by_stable_key_suffix(&modals_layout(&mut editor), "/export-name").is_none());
         let fixture = include_str!("../../../ui/capture-fixtures/export-song.lisp");
         let setup = &fixture[fixture.find("(def capture-after-sync").unwrap()..];
         editor.runtime_mut().eval_str(setup).unwrap();
@@ -51229,8 +51273,7 @@ use panel_kinds_seed::*;
                 "{field}"
             );
         }
-        editor.set_layout_viewport(160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         assert_finite_layout_tree(&layout);
         for key in ["/export-name", "/export-range", "/export-start", "/export-end", "/export-rate", "/export-tail", "/export-submit"] {
             let node = find_layout_node_by_stable_key_suffix(&layout, key).unwrap_or_else(|| panic!("missing {key}"));
@@ -51245,7 +51288,7 @@ use panel_kinds_seed::*;
         // resize).
         crate::host_commands::export::publish_job_status(&mut editor, &WorkerStatus::Preparing, true);
         sync_export_kind(&mut editor);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/export-cancel").is_some());
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/export-submit").is_none());
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/export-save-note").is_none());
@@ -51255,14 +51298,14 @@ use panel_kinds_seed::*;
         let preparing_text = status.props.get("text").cloned();
         crate::host_commands::export::publish_job_status(&mut editor, &WorkerStatus::Rendering { percent: 37 }, true);
         sync_export_kind(&mut editor);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         let status = find_layout_node_by_stable_key_suffix(&layout, "/export-status").unwrap();
         assert_ne!(status.props.get("text").cloned(), preparing_text);
         assert!(matches!(status.props.get("text"), Some(Value::String(text)) if text.contains("37%")));
         assert!(find_layout_node_by_stable_key_suffix(&layout, "/export-preparing").is_none());
         crate::host_commands::export::publish_job_status(&mut editor, &WorkerStatus::Completed { frames: 24000, tail_warning: false }, false);
         sync_export_kind(&mut editor);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         let reveal = find_layout_node_by_stable_key_suffix(&layout, "/export-reveal").unwrap();
         assert!(reveal.rect.width > 0.0 && reveal.rect.height > 0.0);
     }

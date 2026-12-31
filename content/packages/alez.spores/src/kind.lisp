@@ -1709,6 +1709,25 @@
     (let ((songs (songs-query self.query)))
       (do (set! self.lib songs) (set! self.lib-query self.query) songs))))
 
+;; The records the library's songs are from (`song-albums`), cached like
+;; the songs themselves: ↻ reads both again.
+(def library-albums (self)
+  (if (and (list? self.albums) (= self.albums-query self.query))
+    self.albums
+    (let ((albums (song-albums self.query)))
+      (do (set! self.albums albums) (set! self.albums-query self.query) albums))))
+
+;; The library browsed by album: the cover grid until one is opened.
+(def album-view? (self)
+  (and (= self.lib-view "albums") (not self.stars-only)))
+
+(def album-grid? (self)
+  (and (album-view? self) (not (string? self.album))))
+
+;; The opened album's songs; "" is the songs from no record.
+(def album-songs (self lib)
+  (filter |s| (if (= self.album "") (not (string? s.album-uid)) (= s.album-uid self.album)) lib))
+
 (def session-index-of (songs hash)
   (let ((hit (first (filter |i| (= (get (nth songs i) :hash) hash) (range (len songs))))))
     (if (= hit nil) -1 hit)))
@@ -1775,7 +1794,7 @@
   (let ((songs (play/ui-songs))
         (base-idx (play/ui-base))
         (lib (library self))
-        (tkey (list songs base-idx lib self.query self.stars-only self.star-rev)))
+        (tkey (list songs base-idx lib self.query self.stars-only self.star-rev self.lib-view self.album)))
     (if (= tkey cached-tree-key)
       cached-tree-items
       (let ((session-rows
@@ -1798,7 +1817,14 @@
                                   :draggable false
                                   :compact true))
                       (map |s| (library-tree-item songs s) lib))))
-            (items (append session-rows (if self.stars-only (star-tree-rows self) song-rows))))
+            (items (append session-rows
+                     (cond (self.stars-only (star-tree-rows self))
+                           ((album-grid? self) (list))
+                           ((album-view? self)
+                            (let ((hits (album-songs self lib)))
+                              (cons (dict :kind "header" :label (str "Songs (" (len hits) ")"))
+                                    (map |s| (library-tree-item songs s) hits))))
+                           (else song-rows)))))
         (do (set! cached-tree-key tkey)
             (set! cached-tree-items items)
             items)))))
@@ -1864,13 +1890,18 @@
           :active (if self.stars-only 1 0)
           :color ink-dim
           :on-click |e| (set! self.stars-only (not self.stars-only)))
+        (lib-view-button self "list" list-icon)
+        (lib-view-button self "albums" covers-icon)
         (button "↻" :debug-name "spores-lib-refresh"
           :variant :ghost :width 1.6 :height 1.4 :font-size 10 :color ink-dim
-          :on-click |e| (set! self.lib nil))
+          :on-click |e| (do (set! self.lib nil) (set! self.albums nil)))
         (box :width 0.25 :height 0))
       (box :height 0.2 :width 0)
       (vk/hairline)
+      (when (and (album-view? self) (string? self.album))
+        (opened-album-header self))
       (scroll :key (str "spores-sidebar-scroll-" self.id) :width :fill :flex 1
+       (v-stack :width :fill :gap 0
         (subtree :key "spores-sidebar-tree"
           (tree :key (str "spores-lib-tree-" self.id)
             :debug-name "spores-lib-tree"
@@ -1889,11 +1920,93 @@
             :on-select |item| (select-sidebar-item! item)
             :on-cursor-change |item| (select-sidebar-item! item)
             :on-activate |item| (activate-sidebar-item! self item)
-            :on-right-click |event| (open-sidebar-menu! event))))
+            :on-right-click |event| (open-sidebar-menu! event)))
+        (when (album-grid? self)
+          (album-grid self))))
       (vk/hairline)
       (sidebar-preview-panel)
       (subtree :key "spores-sidebar-menu"
         (sidebar-context-menu self)))))
+
+;; ── Browsing by album ──
+;; The songs can give way to a grid of the records they are from, by their
+;; covers, as the sample browser's do; a cover opens that record's songs
+;; under a header whose arrow returns to the grid.
+
+(def view-icon-ink (on) (if on ink ink-faint))
+
+(def list-icon (on)
+  (v-stack :gap 0.1
+    (each (range 0 3) |i|
+      (box :width 0.9 :height 0.07 :background-color (view-icon-ink on)))))
+
+(def covers-icon (on)
+  (v-stack :gap 0.1
+    (each (range 0 2) |row|
+      (h-stack :gap 0.16
+        (each (range 0 2) |col|
+          (box :width 0.36 :height 0.18 :background-color (view-icon-ink on)))))))
+
+(def lib-view-button (self view icon)
+  (let ((on (= self.lib-view view)))
+    (box :key (str "spores-lib-view-" view) :debug-name (str "spores-lib-view-" view)
+      :width 1.7 :height 1.3 :padding 0.3 :corner-radius 5
+      :h-align :center :v-align :center
+      :background-color (if on panel-hi :transparent)
+      :on-click |e| (do (set! self.lib-view view) (set! self.album nil))
+      (icon on))))
+
+(def album-tile (self a)
+  (let ((uid (get a :uid))
+        (art (get a :image)))
+    (box :key (str "spores-album-" uid) :debug-name "spores-album-tile"
+      :width :fill :bg :transparent
+      :on-click |e| (set! self.album uid)
+      (v-stack :width :fill :gap 0.12
+        (if art
+          (image :key (str "spores-album-img-" uid) :src art :width :fill :aspect 1 :fit :cover :radius 5)
+          (box :width :fill :aspect 1 :padding 0.4 :corner-radius 5 :background-color panel-hi
+            (label (get a :line) :font-size 10 :color ink-dim :bg :transparent :width :fill :wrap true)))
+        (label (or (get a :title) (get a :line)) :font-size 9.5 :color ink-dim :bg :transparent
+          :width :fill :truncate true)))))
+
+(def album-grid (self)
+  (let ((albums (or (library-albums self) (list))))
+    (if (empty? albums)
+      (box :width :fill :padding 0.6 :bg :transparent
+        (label (if (= self.query "") "No split songs yet" "No matching albums")
+          :font-size 10 :color ink-faint :bg :transparent :width :fill))
+      (box :width :fill :padding 0.4 :bg :transparent
+        (responsive-grid :key (str "spores-album-grid-" self.id) :debug-name "spores-album-grid"
+          :min-columns 1 :max-columns 8 :min-item-width 6.5 :gap 0.45
+          ;; A square cover (a cell is about 0.46 as wide as it is tall) and
+          ;; one line of name under it: the grid holds a row to this height.
+          :row-aspect 0.55
+          (each (range 0 (len albums)) |i|
+            (album-tile self (nth albums i))))))))
+
+(def opened-album (self)
+  (first (filter |a| (= (get a :uid) self.album) (or (library-albums self) (list)))))
+
+(def opened-album-header (self)
+  (let ((a (opened-album self))
+        (art (if a (get a :image) nil))
+        (meta (if a (get a :meta) "")))
+    (box :key "spores-album-header" :debug-name "spores-album-header"
+      :width :fill :padding 0.35 :background-color well-bg
+      (h-stack :width :fill :gap 0.45 :align :center
+        (box :key "spores-album-back" :debug-name "spores-album-back"
+          :padding 0.25 :corner-radius 5 :bg :transparent
+          :on-click |e| (set! self.album nil)
+          (label "‹" :font-size 18 :color ink-dim :hover-color ink :wrap false :bg :transparent))
+        (if art
+          (image :key "spores-album-header-img" :src art :width 3.4 :aspect 1 :fit :cover :radius 4)
+          (box :width 0 :height 0))
+        (v-stack :width 0 :flex 1 :gap 0.1
+          (label (if a (get a :line) "Album") :font-size 11 :bold true :color ink :bg :transparent
+            :width :fill :truncate true)
+          (when (and (string? meta) (> (len meta) 0))
+            (label meta :font-size 9.5 :color ink-dim :bg :transparent :width :fill :truncate true)))))))
 
 ;; ── Tab icon: three cards under an orb ────────────────────────────────────
 
@@ -1923,6 +2036,10 @@
           (tape-speed 1)
           (query "") (lib :any :default nil) (lib-query :any :default nil)
           (stars-only false) (star-rev 0)
+          ;; The library as a list of songs or a grid of albums ("albums"),
+          ;; and the album opened from it (its uid; "" for no album).
+          (lib-view "list") (album :any :default nil)
+          (albums :any :default nil) (albums-query :any :default nil)
           ;; Retired (the DJ-mixer FX section, 2026-12); kept so saved
           ;; instances restore.
           (djfx :any :default nil)

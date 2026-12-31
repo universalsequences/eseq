@@ -244,21 +244,25 @@ fn clip_note_dots_match_the_views_flattening() {
     assert_eq!(format!("{:?}", h.eval(flattened)), "(4 true)");
 }
 
-/// The transport's Take | Pattern toggle is saved with the project, and a
-/// project saved without it records into patterns.
+/// The last-used record button and arrangement overdub are saved with the
+/// project; a project saved without them records into patterns, replacing.
 #[test]
 fn the_record_target_is_saved_with_the_project() {
     let mut h = distro();
     let takes = |h: &Harness| h.app.state.transport.record_into_takes.load(std::sync::atomic::Ordering::Relaxed);
-    h.eval("(eseq.transport/toggle-record-target!)");
+    let overdub = |h: &Harness| h.app.state.transport.take_overdub.load(std::sync::atomic::Ordering::Relaxed);
+    h.eval("(set! transport.record-target \"take\")");
+    h.eval("(set! transport.take-overdub true)");
     h.drain();
-    assert!(takes(&h), "the toggle sets Take");
+    assert!(takes(&h) && overdub(&h));
     let Value::String(saved) = h.eval("(str (eseq.views/saved-state))") else { panic!("saved state") };
     assert!(saved.contains("eseq.transport.record-target"), "{saved}");
+    assert!(saved.contains("eseq.transport.take-overdub"), "{saved}");
     h.eval("(set! eseq.views/opened-extras (list))");
     h.eval("(run-hook eseq.views/restore-extras-hook)");
     h.drain();
     assert!(!takes(&h), "a project without it records into patterns");
+    assert!(!overdub(&h), "a project without it replaces");
 }
 
 /// A capture in flight draws from `song.pending-*`: the recorded take and

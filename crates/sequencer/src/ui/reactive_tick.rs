@@ -238,7 +238,7 @@ pub(crate) fn sync_reactive_tick(
                     app.groups.iter().filter(|group| group.id == rack).flat_map(|group| group.members.iter().copied()),
                 );
             }
-            app.sync_take_arm_holds(armed);
+            app.sync_take_arm_holds(armed, ctx.shared.recording.load(Ordering::Relaxed));
         }
         // Sound binding (takes spec 16.2): keep the live device mirror on the
         // bound source before anything reads it. This is where a song row

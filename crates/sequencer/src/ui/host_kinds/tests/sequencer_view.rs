@@ -44,9 +44,8 @@ fn ported_sequencer_files_use_no_legacy_binding_forms() {
 }
 
 /// The step cells take their step and track, the playhead bars their track,
-/// the headers bind arm, mute, solo, audibility, fader, meter, steps and
-/// swing: playback
-/// repaints the grid and never re-renders it.
+/// the headers bind arm, mute, solo, audibility, fader, meter and
+/// steps: playback repaints the grid and never re-renders it.
 #[test]
 fn the_grid_binds_its_host_state_through_kinds_and_only_repaints_on_playback() {
     let mut h = distro();
@@ -64,7 +63,6 @@ fn the_grid_binds_its_host_state_through_kinds_and_only_repaints_on_playback() {
         "peak-l",
         "peak-r",
         "num-steps",
-        "swing",
         "governed",
         "in-selection",
         "color",
@@ -277,10 +275,10 @@ fn the_reveal_key_names_each_tracks_rendered_grid_row() {
     let h = distro();
     let (tree, _) = h.buffer_tree("*sequencer*");
     let mut keyed = Vec::new();
-    super::views::widgets_with_prop(&tree, "key", &mut keyed);
+    super::views::widgets_with_prop(&tree, "__stable-key", &mut keyed);
     let keys: HashSet<String> = keyed
         .iter()
-        .filter_map(|widget| match widget.get("key") {
+        .filter_map(|widget| match widget.get("__stable-key") {
             Some(Value::String(key)) => Some(key.clone()),
             _ => None,
         })

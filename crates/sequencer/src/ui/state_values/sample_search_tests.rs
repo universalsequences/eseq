@@ -349,12 +349,7 @@ fn sample_search_local_library_latency() {
             editor.refresh_runtime_side_effects();
             let layout = editor.widget_layout().unwrap();
             let layout_time = start.elapsed();
-            let viewport = eseqlisp::widget_render::WidgetViewport {
-                cell_w: 10.0, cell_h: 20.0, vp_w: 720.0, vp_h: 1200.0,
-                time_seconds: 0.0, focused_widget_id: editor.focused_widget_id(),
-                focused_branch: true, overlay_viewport_bottom: 60.0,
-                scroll_top: 0.0, scroll_left: 0.0, inherited_hover: false,
-            };
+            let viewport = paint_viewport(&editor, 72.0, 60.0);
             let start = Instant::now();
             let (primitives, _) = eseqlisp::widget_render::collect_gpu_primitives(&layout, viewport, 0.0, 60);
             eprintln!("sample-search sync={synchronous} char={ch} input={input:?} publish={publish:?} layout={layout_time:?} paint={:?} primitives={}", start.elapsed(), primitives.len());
@@ -376,4 +371,104 @@ fn sample_pack_tree_local_library_latency() {
         let Value::List(folders) = &value else { panic!("folders") };
         eprintln!("pack tree: {} packs in {:?}", folders.len(), start.elapsed());
     }
+}
+
+/// A focused `cols` by `rows` viewport of 10x20 cells.
+fn paint_viewport(editor: &Editor, cols: f32, rows: f32) -> eseqlisp::widget_render::WidgetViewport {
+    eseqlisp::widget_render::WidgetViewport {
+        cell_w: 10.0, cell_h: 20.0, vp_w: cols * 10.0, vp_h: rows * 20.0,
+        time_seconds: 0.0, focused_widget_id: editor.focused_widget_id(),
+        focused_branch: true, overlay_viewport_bottom: rows,
+        scroll_top: 0.0, scroll_left: 0.0, inherited_hover: false,
+    }
+}
+
+/// Clicking a row in a scrolled Packs list must leave the list where it is,
+/// also when the sample belongs to an earlier pack as well: the selection is
+/// the row that was clicked, not the first row with the same `:path`.
+#[test]
+fn clicking_a_pack_sample_keeps_the_list_still() {
+    check_pack_click_keeps_the_list_still(false);
+}
+
+#[test]
+fn clicking_a_sample_of_two_packs_keeps_the_list_still() {
+    check_pack_click_keeps_the_list_still(true);
+}
+
+fn check_pack_click_keeps_the_list_still(shared_with_earlier_pack: bool) {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use eseqlisp::widget_render::scroll::{get_scroll_state, scroll_state_key, set_scroll_state};
+
+    let mut db = sequencer::sample_db::SampleDb::open_in_memory().unwrap();
+    for i in 0..60 {
+        let hash = format!("b{i:02}");
+        db.insert_sample_with_tags(&hash, Some(&format!("Beta {i:02}")), &[]).unwrap();
+        db.add_to_pack("Beta", &hash).unwrap();
+        let hash = format!("a{i:02}");
+        db.insert_sample_with_tags(&hash, Some(&format!("Alpha {i:02}")), &[]).unwrap();
+        db.add_to_pack("Alpha", &hash).unwrap();
+    }
+    if shared_with_earlier_pack {
+        for i in 0..60 {
+            db.add_to_pack("Alpha", &format!("b{i:02}")).unwrap();
+        }
+    }
+    let mut editor = browser_editor_on_instrument_tab();
+    editor.runtime_mut().register_native("seq-sample-pack-tree", move |_args, _ctx| {
+        build_sample_pack_tree_value(&db, "").map_err(|e| e.to_string())
+    });
+    set_browser_view_field(&mut editor, "browser-view", "tab", r#""packs""#);
+    editor.refresh_runtime_side_effects();
+    editor.set_active_buffer(browser_id(&editor));
+    editor.set_layout_viewport(36, 48);
+
+    let click = |editor: &mut Editor, tree_row: usize| {
+        // Each click is a first click, never half of a double-click.
+        editor.active_leaf_mut().last_widget_click = None;
+        let layout = editor.widget_layout().unwrap();
+        let scroll = find_layout_node_by_stable_key_suffix(&layout, "/packs-tab-scroll").unwrap();
+        let tree = find_layout_node_by_stable_key_suffix(&layout, "/packs-tab-tree").unwrap();
+        let Value::Number(row_height) = tree.props["row-height"] else { panic!("row height"); };
+        let offset = get_scroll_state(scroll_state_key(scroll)).offset_y;
+        let col = tree.rect.col + 8.0;
+        let row = tree.rect.row + (tree_row as f32 + 0.5) * row_height as f32 - offset;
+        assert!(row > scroll.rect.row && row < scroll.rect.row + scroll.rect.height);
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            let event = MouseEvent {
+                kind, column: col as u16, row: row as u16, modifiers: KeyModifiers::NONE,
+            };
+            editor.handle_mouse_precise(event, 0, 0, 36, 48, col, row);
+        }
+        editor.refresh_runtime_side_effects();
+        // The frame relayouts an opened folder; painting is what syncs the
+        // scroll offset to the tree's selection.
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(editor, 36, 48);
+        let layout = editor.widget_layout().unwrap();
+        let viewport = paint_viewport(editor, 36.0, 48.0);
+        let _ = eseqlisp::widget_render::collect_gpu_primitives(&layout, viewport, 0.0, 48);
+    };
+    // Beta is the second folder row; opening it leaves Alpha folded.
+    click(&mut editor, 1);
+    let layout = editor.widget_layout().unwrap();
+    let scroll = find_layout_node_by_stable_key_suffix(&layout, "/packs-tab-scroll").unwrap();
+    let key = scroll_state_key(scroll);
+    let mut state = get_scroll_state(key);
+    assert!(state.content_height > state.viewport_height * 1.5, "Beta should be open: {state:?}");
+    state.offset_y = 15.0;
+    set_scroll_state(key, state);
+
+    // Row 0 Alpha, row 1 Beta, row 2 Beta 00.
+    let tree = find_layout_node_by_stable_key_suffix(&layout, "/packs-tab-tree").unwrap();
+    let Value::Number(rh) = tree.props["row-height"] else { panic!("row height"); };
+    let target = ((15.0 + scroll.rect.height * 0.5) / rh as f32) as usize;
+    click(&mut editor, target);
+    let layout = editor.widget_layout().unwrap();
+    let scroll = find_layout_node_by_stable_key_suffix(&layout, "/packs-tab-scroll").unwrap();
+    let after = get_scroll_state(scroll_state_key(scroll));
+    let picked = editor.runtime_mut()
+        .eval_str("(let ((p eseq.browser/sample-pick)) p.sample)").unwrap();
+    assert_eq!(picked, Some(Value::String(format!("samples/b{:02}.wav", target - 2))));
+    assert!((after.offset_y - 15.0).abs() < 1e-3,
+        "shared={shared_with_earlier_pack}: list moved from 15 to {after:?}");
 }

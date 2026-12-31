@@ -59,7 +59,7 @@
 (def toggle-playback () :doc "Start or stop the transport." :command "Play" :group "Transport"
   :current playing? :shortcut "SPC" :pinned true
   (set! transport.playing (not transport.playing)))
-(def toggle-recording () :doc "Arm or disarm recording into the playing patterns." :command "Record"
+(def toggle-recording () :doc "Turn Record on or off, into the arrangement or the playing patterns, whichever was used last." :command "Record"
   :group "Transport" :current recording? :pinned true
   (set! transport.recording (not transport.recording)))
 (def toggle-metronome () :doc "Click on every beat while the transport runs." :command "Metronome"

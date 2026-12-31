@@ -12367,6 +12367,26 @@ pub struct EffectSlotSnapshot {
     pub sampler_slice_edits: Option<crate::analysis::SamplerSliceEdits>,
 }
 
+impl EffectSlotSnapshot {
+    /// Replace `step`'s p-locks with `src`'s at `src_step`. Nothing when the
+    /// two slots do not hold the same params.
+    pub fn copy_step_locks_from(&mut self, step: usize, src: &Self, src_step: usize) {
+        if self.num_params != src.num_params || self.param_node_indices != src.param_node_indices {
+            return;
+        }
+        self.plocks.copy_step_from(step, &src.plocks, src_step);
+        self.plock_param_ids
+            .copy_step_from(step, &src.plock_param_ids, src_step);
+        for (dst, src) in self.tensor_params.iter_mut().zip(&src.tensor_params) {
+            if dst.name == src.name && dst.shape == src.shape {
+                if let Some(lock) = dst.plocks.get_mut(step) {
+                    *lock = src.plocks.get(src_step).cloned().flatten();
+                }
+            }
+        }
+    }
+}
+
 /// The descriptor fields that affect synchronization of an already-normalized
 /// snapshot. Authored defaults survive a rebind; only layout/identity and the
 /// derived modulation-active rules can change such a snapshot.

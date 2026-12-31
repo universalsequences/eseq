@@ -143,6 +143,7 @@
 (def set-transport-roll-mode (tr v) (host-command "set-roll-mode" v))
 (def set-transport-record-quantize (tr v) (host-command "set-record-quantize" v))
 (def set-transport-record-target (tr v) (host-command "set-record-target" v))
+(def set-transport-take-overdub (tr v) (host-command "set-take-overdub" v))
 (def set-transport-launch-quantize (tr v) (host-command "set-scene-launch-quantize" v))
 (def set-master-recording (m v) (seq-set-master-recording v))
 ;; Track settings (the track panel): absolute, addressed by the track's stable
@@ -1585,6 +1586,8 @@
                           :doc "Live-record quantization: off, 1/16, …, 1 bar")
          (record-target   :string :set set-transport-record-target
                           :doc "Where recording writes: pattern (overdub playing patterns; launches do not record into the arrangement) or take (record takes, audio, and scene/clip launches into the arrangement)")
+         (take-overdub    :bool   :set set-transport-take-overdub
+                          :doc "Arrangement overdub: a recorded take is mixed with the notes its lane already has instead of replacing them")
          (roll-rate       :string :set set-transport-roll-rate :doc "One of roll-rate-options")
          (sequence-rolling :bool  :doc "A sequence roll is held")
          (track-events    (list-of (list-of :number))

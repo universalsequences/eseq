@@ -6,8 +6,8 @@ Recording writes notes and control values, not audio. Audio comes from the trans
 
 eseq has four recording routes:
 
-- **Pattern overdub**: in session view, Record writes notes into the pattern each armed track is playing, pass after pass.
-- **Takes**: in arrangement view, Record writes a linear, non-looping performance onto the timeline.
+- **Pattern overdub**: Session Record writes notes into the pattern each armed track is playing, pass after pass.
+- **Takes**: Arrangement Record writes a linear, non-looping performance onto the timeline.
 - **Capture MIDI**: the last 30 seconds of live playing are always kept, whether or not Record was on, and can be turned into patterns afterwards.
 - **Parameter printing**: while Record and Play are on, moving a control writes its value onto the steps that pass.
 
@@ -15,11 +15,13 @@ This chapter covers the controls they share and the ways to play into them, then
 
 ## Record, arm and WAV
 
-Three controls take part in recording, and they are independent of each other.
+Record, arming and WAV are independent of each other.
 
 ![Stop, Play, Record and WAV. Record writes notes and control moves into patterns; WAV writes the master output to an audio file.](images/record-controls.png)
 
-The **Record** button (the red circle in the transport, or the `.` key) is a mode, not a transport command. With the transport stopped it does nothing except wait; Play then starts a recording pass. Pressed while playing, it punches in immediately. Nothing is written while the transport is stopped.
+The transport has two record buttons. **Arrangement Record**, the dot beside Play, records into the arrangement. **Session Record**, the ring to the right of the `+`, records into the patterns that are playing. The button that is recording is red; click it again to stop recording. The `.` key turns on whichever you used last.
+
+Record is a mode, not a transport command. With the transport stopped it does nothing except wait; Play then starts a recording pass. Pressed while playing, it punches in immediately. Nothing is written while the transport is stopped.
 
 **Arming** chooses which tracks receive live notes. The circle in a track header, or **R** on its mixer strip, arms that track. Command-R arms the selected track and disarms all others; pressed again on the only armed track, it disarms it. Any number of tracks can be armed at once, and every armed track sounds and records each note you play. An armed track plays whether or not Record is on, which makes arming the way to audition a sound from a keyboard.
 
@@ -68,7 +70,7 @@ Recorded pad hits land in each member's own pattern, quantized to that member's 
 
 ## Where recorded notes go
 
-The view that is visible when recording starts decides what the pass writes: session view overdubs into patterns, arrangement view records takes. With Record on before Play, that is the view when you press Play. If you press Record during playback, the view that is visible when you play the first note decides. The choice holds until the transport stops or you punch out; switching views during the pass does not reroute it.
+The record button you press decides what the pass writes: Session Record overdubs into patterns, Arrangement Record records takes. The view does not matter. While a pass runs, the other button is dimmed and does nothing; stop, or turn Record off, to change over.
 
 When you release a key during a pass, eseq does the following for each armed track:
 
@@ -82,10 +84,10 @@ Velocity is stored once per step, so a later note on the same step sets the velo
 
 ## Overdub a pattern
 
-1. In session view, select the track and make sure it is playing the pattern you want to record into. Recording writes into the pattern the track is currently playing.
+1. Select the track and make sure it is playing the pattern you want to record into. Recording writes into the pattern the track is currently playing.
 2. Arm the track.
 3. Choose a record quantization in the transport, or **off** to keep your timing.
-4. Turn on Record and press Play (Space).
+4. Turn on Session Record (the ring) and press Play (Space).
 5. Play. The pattern loops, and each pass layers new notes onto what is already there.
 6. Stop, turn off Record, and disarm the track.
 
@@ -121,13 +123,15 @@ A **take** is a linear recording on one track's arrangement lane. It is note dat
 
 1. Switch to arrangement view and click the ruler to set the cursor where recording should start.
 2. Arm the tracks to record.
-3. Turn on Record and press Play.
+3. Turn on Arrangement Record (the dot) and press Play.
 4. Perform. Each armed track's take starts at its first note, snapped by record quantization.
 5. Stop. Each armed track that received notes gets a take clip.
 
 Turning Record off while the arrangement keeps playing punches out: the pass is committed there and playback continues. Recording past the end of the arrangement extends it. A take plays with the sound its track had when you recorded it.
 
-How a take replaces what its lane held, launch capture, clip editing and Back to Arrangement are covered in [Arrangement](arrangement).
+A take replaces what its lane held over the span it covers. To add to it instead, turn on **Arrangement Overdub**, the `+` in the transport: the new notes are mixed with the ones already there. Recording over a take gives one take with both. Recording over a looping pattern writes a take under the recorded span only; the pattern itself is not changed and keeps playing on either side. Where both have the same pitch on the same step, the new note is kept. The `+` is read when the pass ends, and is saved with the project.
+
+Launch capture, clip editing and Back to Arrangement are covered in [Arrangement](arrangement).
 
 ## Recover something you just played
 
@@ -152,13 +156,13 @@ With Record and Play on and **no steps selected**, hold a control and move it. W
 
 Printing stops when you release the control, stop the transport, turn off Record, or select another track. The pattern's base values do not change.
 
-A pass recorded in the arrangement view does this differently: instrument, audio effect, rack macro, volume, pan and send moves are written as automation on the timeline instead of p-locks. See [Automation](arrangement#automation).
+A pass recorded into the arrangement does this differently: instrument, audio effect, rack macro, volume, pan and send moves are written as automation on the timeline instead of p-locks. See [Automation](arrangement#automation).
 
 ## Roll
 
-With **ROLL** on in the transport (the `;` key), a held key repeats on every armed track at the roll rate instead of sounding once. Keys `1` to `8` choose the rate: 1/4, 1/4 triplet, 1/8, 1/8 triplet, 1/16, 1/16 triplet, 1/32 and 1/32 triplet. The first hit falls on the next line of the roll grid, and with the transport stopped a held key stays silent until Play. During a recording pass every audible hit is written as a step on the roll grid, without record quantization.
+With roll on in the transport (the slashes, or the `;` key; the button then shows the rate, and dragging it changes the rate), a held key repeats on every armed track at the roll rate instead of sounding once. Keys `1` to `8` choose the rate: 1/4, 1/4 triplet, 1/8, 1/8 triplet, 1/16, 1/16 triplet, 1/32 and 1/32 triplet. The first hit falls on the next line of the roll grid, and with the transport stopped a held key stays silent until Play. During a recording pass every audible hit is written as a step on the roll grid, without record quantization.
 
-With ROLL on, holding the backtick key in the step grid rolls the whole sequence at the roll rate until you release it. The roll lane, which triggers whole-sequence rolls from a pattern, is described in [Process lanes](process-lanes).
+With roll on, holding the backtick key in the step grid rolls the whole sequence at the roll rate until you release it. The roll lane, which triggers whole-sequence rolls from a pattern, is described in [Process lanes](process-lanes).
 
 ## Undo
 

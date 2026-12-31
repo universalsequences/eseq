@@ -32,22 +32,27 @@ LUFS_FLOOR = -70.0  # EBU R128 absolute gate; reported for silent/too-short span
 @dataclass(frozen=True)
 class Recipe:
     name: str
-    vocal_model: str  # 2-stem vocal model run on the mix
-    split_model: str  # multi-stem model run on the vocal model's instrumental
     tag: str  # short checkpoint tag used in the recipe string
+    vocal_model: str = ""  # 2-stem vocal model run on the mix
+    split_model: str = ""  # multi-stem model run on the vocal model's instrumental
+    fission_model: str = ""  # Stem Fission model run on the mix, instead of the two above
 
 
 RECIPES = {
-    # Default, quality over speed (spores-spec §4.1, decided 2026-12-04). See
-    # docs/spores-tool-benchmark.md for the comparison that picked these.
+    # The default until 2026-12-29. See docs/spores-tool-benchmark.md for the
+    # comparison that picked these models.
     "hq": Recipe(
         name="hq",
         vocal_model="model_bs_roformer_ep_317_sdr_12.9755.ckpt",
         split_model="BS-Roformer-SW.ckpt",
         tag="bsrofo-viperx1297+bsrofo-sw",
     ),
+    # Default: preferred by ear over `hq` on full songs (2026-12-29).
+    # Stem Fission's on-device model, at its default quality. v1-Large is not
+    # offered: one 8 s chunk takes 26 GiB of GPU memory through MPS.
+    "fission-small": Recipe(name="fission-small", tag="v1-Small-medium-fp16", fission_model="v1-Small"),
 }
-DEFAULT_RECIPE = "hq"
+DEFAULT_RECIPE = "fission-small"
 
 
 def _version(dist: str) -> str:
@@ -58,6 +63,8 @@ def _version(dist: str) -> str:
 
 
 def stem_recipe(recipe: Recipe) -> str:
+    if recipe.fission_model:
+        return f"stem-fission@{_version('stem-fission')}:{recipe.tag}"
     return f"mlx-audio-separator@{_version('mlx-audio-separator')}:{recipe.tag}"
 
 
@@ -133,6 +140,53 @@ def _release() -> None:
 
 
 def separate(recipe: Recipe, mix: np.ndarray, work: Path) -> dict[str, np.ndarray]:
+    if recipe.fission_model:
+        return _separate_fission(recipe, mix)
+    return _separate_roformer(recipe, mix, work)
+
+
+def _separate_fission(recipe: Recipe, mix: np.ndarray) -> dict[str, np.ndarray]:
+    """All four stems from one Stem Fission model run on the mix."""
+    import torch
+    from stem_fission.models import MODELS
+    from stem_fission.pipeline import CHUNK_LENGTH, StemSeparator
+
+    model = recipe.fission_model
+    weights = models_dir() / "stem-fission"
+    # The package downloads weights it does not find; nothing may download here.
+    for name in (MODELS[model].encoder_weights, *MODELS[model].separator_weights.values()):
+        if not (weights / name).is_file():
+            raise RuntimeError(f"{name} is not installed; run scripts/fetch_stem_tools.sh")
+    progress("separate", 0.0, model)
+    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    dtype = torch.float16 if device == "mps" else torch.float32
+    separator = StemSeparator.from_pretrained(model, device=device, dtype=dtype, weights_dir=weights)
+
+    separate_chunk = separator._separate_chunk
+    chunks = max(1, mix.shape[0] * separator.overlap // CHUNK_LENGTH + 1)
+    finished = 0
+
+    def counted(chunk):
+        nonlocal finished
+        out = separate_chunk(chunk)
+        finished += 1
+        progress("separate", min(1.0, finished / chunks), model)
+        return out
+
+    separator._separate_chunk = counted
+    waveform = torch.from_numpy(np.ascontiguousarray(mix.T, dtype=np.float32))
+    stems = {role: x.numpy().T.copy() for role, x in separator.separate(waveform, audio.SAMPLE_RATE).items()}
+    if not all(np.isfinite(x).all() for x in stems.values()):
+        raise RuntimeError(f"{model} produced non-finite audio")
+    del separator, separate_chunk, counted
+    _release()
+    if device == "mps":
+        torch.mps.empty_cache()  # the structure stage needs the memory next
+    progress("separate", 1.0)
+    return stems
+
+
+def _separate_roformer(recipe: Recipe, mix: np.ndarray, work: Path) -> dict[str, np.ndarray]:
     """Vocals from the vocal model; drums/bass/other from the split model run on its instrumental.
 
     Running the multi-stem model on the instrumental (not the mix) keeps the

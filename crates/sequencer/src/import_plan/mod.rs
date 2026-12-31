@@ -11,6 +11,8 @@
 //! `manifest.json` with one `dig` per recording (video title, channel, URL,
 //! video id, audio file, thumbnail file).
 
+pub mod albums;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -75,6 +77,10 @@ pub struct ImportPlan {
 pub struct PlanSummary {
     pub linked: usize,
     pub packed: usize,
+    /// Albums the files' tags named, linked as records ([`albums`]).
+    pub albums: usize,
+    /// Of those, the ones that got a cover.
+    pub covers: usize,
 }
 
 impl ImportPlan {

@@ -1308,12 +1308,14 @@
 
 ;; Plain non-rendered pointer to whichever single track currently has a
 ;; highlighted empty slot (nil when none does), so clearing it is O(1).
-(defstate focused-empty-slot-track nil)
+(def-kind empty-slot-focus
+  :key ()
+  :state ((track track :default nil)))
 
 (def clear-empty-slot-focus! ()
-  (let ((prev focused-empty-slot-track))
+  (let ((prev empty-slot-focus.track))
     (when prev
-      (set! focused-empty-slot-track nil)
+      (set! empty-slot-focus.track nil)
       (when (listed? prev (tracks))
         (set! prev.selected-empty-slot nil)))))
 
@@ -1325,10 +1327,10 @@
     (set! clip-slot-selection.row row)))
 
 (def select-empty-clip-slot! (t row)
-  (let ((prev focused-empty-slot-track))
+  (let ((prev empty-slot-focus.track))
     (when (and prev (not (= prev t)) (listed? prev (tracks)))
       (set! prev.selected-empty-slot nil)))
-  (set! focused-empty-slot-track t)
+  (set! empty-slot-focus.track t)
   (unless (= t.selected-empty-slot row)
     (set! t.selected-empty-slot row))
   (unless (= clip-slot-selection.track t)
@@ -1969,7 +1971,9 @@
 ;; clicked clip is in the selection.
 
 ;; (track row) of the last plain- or Cmd-clicked clip; nil for none.
-(defstate clip-select-anchor nil)
+(def-kind clip-select
+  :key ()
+  :state ((anchor :any :default nil)))
 
 ;; The selected MIDI clips as ((track-index pid) ...).
 (def selected-pattern-clip-cells ()
@@ -1993,7 +1997,7 @@
     (let ((midi (or (= kind "track-pattern") (= kind "track-patterns"))))
       (when midi (seq-clear-delete-target))
       (when audio (deselect-any-audio-clip!))
-      (set! clip-select-anchor nil)
+      (set! clip-select.anchor nil)
       (clear-clip-slot-selection!)
       (if (or midi audio) true false))))
 
@@ -2008,7 +2012,7 @@
 (def toggle-pattern-clip-selected! (t row cell)
   (let ((me (list t.index cell.pid))
         (cur (selected-pattern-clip-cells)))
-    (set! clip-select-anchor (list t row))
+    (set! clip-select.anchor (list t row))
     (set-pattern-clip-selection!
       (if (find |x| (same-clip-cell? x me) cur)
         (filter |x| (not (same-clip-cell? x me)) cur)
@@ -2017,7 +2021,7 @@
 ;; The MIDI clips of the tracks from the anchor's to t (mixer order) whose
 ;; slot row lies between the anchor's and `row`.
 (def range-select-pattern-clips! (t row cell)
-  (let ((anchor clip-select-anchor))
+  (let ((anchor clip-select.anchor))
     (if (or (not anchor) (= row nil) (= (nth anchor 1) nil)
             (not (listed? (nth anchor 0) (tracks))))
       (toggle-pattern-clip-selected! t row cell)
@@ -2045,7 +2049,7 @@
   (cond
     (event.shift (range-select-pattern-clips! t row cell))
     ((multi-select-click? event) (toggle-pattern-clip-selected! t row cell))
-    (else (do (set! clip-select-anchor (list t row))
+    (else (do (set! clip-select.anchor (list t row))
               (select-pattern-clip! t row cell)))))
 
 (def select-pattern-clip! (t row cell)
@@ -2835,14 +2839,15 @@
       (strip-height-in mx (if t.group (grouped-strip-height) (strip-height))) 2 12
       (track-strip-props t)
       (v-stack :gap 0.08 :width :fill :height :fill :justify :end
+        ;; Grouped tracks have it too, so their meters start level with the
+        ;; group header's.
+        (box :height 0.05)
         ;; Grouped tracks drop the output dropdown (their output is the group
         ;; bus); the container provides the color above.
         (if t.group
           nil
-          (list
-            (box :height 0.05)
-            (box :width :fill :min-container-height (output-min-strip-h clips? depth max-depth)
-              (track-output-dropdown t))))
+          (box :width :fill :min-container-height (output-min-strip-h clips? depth max-depth)
+            (track-output-dropdown t)))
         (if mx
           (track-fill-slot t mx)
           (if (compact?)
@@ -4297,7 +4302,9 @@
 ;; viewable). Added mixer panels (e.g. `alez.mixer`) subscribe to
 ;; `scene-scroll-hook` and call `reveal-scene-clips!` for their own buffer,
 ;; scroll group, and track scope.
-(defstate mixer-scene-scroll-seen nil)
+(def-kind scene-scroll
+  :key ()
+  :state ((seen :any :default nil)))
 (def scene-scroll-hook "eseq.mixer/scene-scroll-hook")
 
 (def scene-active-clip-keys-for (tracks)
@@ -4352,9 +4359,9 @@
     (let ((scene tr.scene))
       (when scene
         (let ((sig (list scene bank)))
-          (when (not (= sig mixer-scene-scroll-seen))
-            (let ((prev mixer-scene-scroll-seen))
-              (set! mixer-scene-scroll-seen sig)
+          (when (not (= sig scene-scroll.seen))
+            (let ((prev scene-scroll.seen))
+              (set! scene-scroll.seen sig)
               ;; Skip initial boot; only auto-scroll on actual scene/bank changes.
               (when prev
                 (reveal-scene-clips! "*mixer*" clip-slots-scroll-group)

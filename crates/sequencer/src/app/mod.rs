@@ -88,6 +88,7 @@ pub mod song_region;
 pub mod sound_binding;
 pub mod sound_palette;
 pub mod take_edit;
+mod take_overdub;
 pub mod take_recording;
 pub mod song_transport;
 mod synth;
@@ -1217,7 +1218,7 @@ pub struct App {
     /// transitions go through the methods in `song_transport.rs`.
     pub song_transport_mode: song_transport::SongTransportMode,
     /// What the engaged recording writes (docs/unified-transport-spec.md 5):
-    /// stamped from the Take | Pattern toggle when recording engages, cleared
+    /// stamped from the record target when recording engages, cleared
     /// at Stop (or when Record is disengaged during `SongPlayback`). `Capture`
     /// accompanies `ArrangementCapture` (takes, audio takes, and scene/clip
     /// launches into the arrangement); `Overdub` rides `SongPlayback` and

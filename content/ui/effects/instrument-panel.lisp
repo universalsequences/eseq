@@ -97,7 +97,7 @@
 
 (def rack-panel-view-toolbar (inst)
   (box :debug-name "rack-view-toolbar"
-    :width 3.05 :height 9.9
+    :width rack-toolbar-base-w :height 9.9
     :padding 0.16 :h-align :center :v-align :start
     (v-stack :width 2.25 :height :fill :gap 0.26 :align :center
       (box :width 2.25 :height 0.16)
@@ -191,7 +191,7 @@
   (let ((track (get inst :track))
         (rack (dv/inst-device inst))
         (macros (if rack rack.macros '())))
-    (box :debug-name "rack-macro-bank" :width 23.4 :height 9.9 :padding 0.20
+    (box :debug-name "rack-macro-bank" :width rack-macros-section-w :height 9.9 :padding 0.20
       :background-color :transparent :border-color :transparent
       (v-stack :gap 0.18
         (h-stack :gap 0.18
@@ -460,11 +460,17 @@
         inner)
       inner)))
 
+;; The toolbar's width, then what an open list and an open macro bank add: the
+;; section, its divider and the content row's gaps.
+(def rack-toolbar-base-w 3.05)
+(def rack-section-chrome-w 0.6)
+(def rack-list-section-w 23.15)
+(def rack-list-panel-w (+ rack-list-section-w rack-section-chrome-w))
+(def rack-macros-section-w 23.4)
+(def rack-macros-panel-w (+ rack-macros-section-w rack-section-chrome-w))
+
 ;; Shared column geometry for the rack chain header and slot strips so
 ;; controls align cleanly without repeating per-row labels.
-(def rack-toolbar-base-w 2.95)
-(def rack-list-panel-w 23.4)
-(def rack-macros-panel-w 23.6)
 (def rack-col-idx-w 1.15)
 (def rack-col-banks-w 1.2)
 (def rack-col-gain-w 3.95)
@@ -827,7 +833,7 @@
               (box :width 0.04 :height 9.9 :background-color :mixer-strip-border)
               (box :width 0 :height 0))
             (if slots-open
-              (box :width (- rack-list-panel-w 0.25) :height 9.9 :padding 0.20
+              (box :width rack-list-section-w :height 9.9 :padding 0.20
                 :background-color :transparent
                 (let ((shown (rack-shown-slots inst)))
                   (v-stack :debug-name "rack-chain-list" :gap 0.08 :height :fill :width :fill

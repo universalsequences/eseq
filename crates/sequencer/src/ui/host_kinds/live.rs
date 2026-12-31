@@ -1020,6 +1020,9 @@ pub(super) fn live_value<S: KindStore>(
                 }
                 .to_string(),
             ),
+            f::TRANSPORT_TAKE_OVERDUB => {
+                Value::Bool(sources.state.transport.take_overdub.load(Ordering::Relaxed))
+            }
             f::MASTER_PEAK_L => number(shared.borrow().master_peaks.0),
             f::MASTER_PEAK_R => number(shared.borrow().master_peaks.1),
             f::MASTER_RECORDING => Value::Bool(sources.master_recording.load(Ordering::Relaxed)),

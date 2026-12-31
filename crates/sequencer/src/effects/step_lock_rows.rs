@@ -96,6 +96,14 @@ impl<T: Clone> StepLockRows<T> {
         if rows.is_empty() { self.0 = None; }
     }
 
+    /// Replace `step`'s locks with `src`'s at `src_step`.
+    pub fn copy_step_from(&mut self, step: usize, src: &Self, src_step: usize) {
+        self.clear_step(step);
+        for (param, value) in src.get(src_step).into_iter().flatten().enumerate() {
+            if value.is_some() { self.set(step, param, value.clone()); }
+        }
+    }
+
     pub fn truncate_params(&mut self, num_params: usize) {
         if self.iter().all(|row| row.len() <= num_params) { return; }
         let mut rows = self.to_vec();

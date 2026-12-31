@@ -1263,8 +1263,11 @@ fn a_rack_macro_drag_across_a_pattern_switch_keeps_one_entry_per_pattern() {
             .apply_rack_macro_edit(2, id, RackMacroField::Value(value))
             .unwrap();
     }
-    // The pattern switches under the open drag.
-    state.with_scenes_mut(|scenes| scenes.track_overrides[2] = Some(other));
+    // The pattern, and the track's sound with it, switches under the open drag.
+    state.with_scenes_mut(|scenes| {
+        scenes.track_overrides[2] = Some(other);
+        scenes.sync_track_sound_to_effective(2);
+    });
     for value in [0.6, 0.8] {
         h.app
             .apply_rack_macro_edit(2, id, RackMacroField::Value(value))

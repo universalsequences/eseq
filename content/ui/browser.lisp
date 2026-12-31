@@ -187,7 +187,7 @@
           ;; Bumped when a project's star or tags change so the listing
           ;; reads `project_meta.json` again.
           (projects-meta-epoch 0)
-          ;; Panels provider set by ui/views.lisp: (dict :count fn :render fn).
+          ;; Panels provider set by ui/main.lisp: (dict :count fn :render fn).
           (packages-panels :any :default nil)
           (revision 0)))
 
@@ -1218,10 +1218,12 @@
 ;; that drags anywhere. Rows of songs being split say how far along they are.
 
 ;; Moved by the host (`poll_stem_jobs`) whenever a stem job moves.
-(defstate stem-jobs-epoch 0)
+(def-kind stem-jobs-view
+  :key ()
+  :state ((epoch 0)))
 
 (def stem-jobs-changed ()
-  (set! stem-jobs-epoch (+ stem-jobs-epoch 1)))
+  (set! stem-jobs-view.epoch (+ stem-jobs-view.epoch 1)))
 
 (def stem-job-for (jobs path)
   (find |job| (= (get job :path) path) jobs))
@@ -1236,7 +1238,7 @@
 ;; `items` (the flat list's rows) with each song's stems nested under it and
 ;; its job's progress as the row's detail.
 (def nest-song-stems (items)
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (let ((index (stem-song-index))
         (jobs (stem-jobs)))
     (map |item|
@@ -1276,7 +1278,7 @@
         (status (str "Deleted " removed " sample" (if (= removed 1) "" "s")))))))
 
 (def stem-menu-items (item)
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (let ((path (get item :path))
         (recipes (song-recipes (get item :path))))
     (if (> (len recipes) 0)
@@ -2809,7 +2811,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; and only re-renders when `SAMPLE_BROWSER.generation` advances with new results.
 (observe
   browser-view.tab
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (seq-sample-browser :request
     browser-view.search
     sample-pick.tags
@@ -2818,7 +2820,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 (def samples-panel-with-activation (tree-key activation)
   browser-view.collections-epoch
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (let ((listing (seq-sample-browser)))
       (let ((tags (get listing :tags))
           (origins (get listing :origins))

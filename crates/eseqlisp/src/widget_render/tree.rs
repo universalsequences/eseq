@@ -794,6 +794,14 @@ fn get_string_prop(props: &HashMap<String, Value>, key: &str) -> Option<String> 
     }
 }
 
+fn item_field_matches(item: &Value, field: &str, needle: &str) -> bool {
+    match get_item_field(item, field) {
+        Some(Value::String(s)) => s == needle,
+        Some(other) => crate::vm::format_lisp_value(&other) == needle,
+        None => field == "label" && matches!(item, Value::String(s) if s == needle),
+    }
+}
+
 /// Locate an item by field value, returning its index path and identity path.
 fn find_item_path_by_field(
     items: &Value,
@@ -820,16 +828,7 @@ fn find_item_path_by_field(
         let mut id_path = parent_id_path.to_vec();
         id_path.push(item_identity(&item, &label));
 
-        let field_matches = match get_item_field(&item, field) {
-            Some(Value::String(s)) => s == needle,
-            Some(other) => crate::vm::format_lisp_value(&other) == needle,
-            None if field == "label" => match &*item {
-                Value::String(s) => s == needle,
-                _ => false,
-            },
-            None => false,
-        };
-        if field_matches {
+        if item_field_matches(&item, field, needle) {
             return Some((path, id_path));
         }
 
@@ -988,12 +987,23 @@ fn sync_state_with_external_selection(
 
     state.external_selected_row = None;
     state.cursor_view_active = false;
-    if let Some((path, id_path)) = find_item_path_by_field(items, field, &needle, &[], &[]) {
+    // An item can be listed twice (a sample in two packs). The row the cursor
+    // is on wins when it matches, so clicking the second copy does not select,
+    // unfold and scroll to the first.
+    let cursor_match = state.cursor_id.as_ref().and_then(|cursor_id| {
+        cached_rows(widget_id, items, &state.expanded, expand_all)
+            .iter()
+            .find(|row| &row.id_path == cursor_id)
+            .filter(|row| item_field_matches(&row.item_value, field, &needle))
+            .map(|row| (row.path.clone(), row.id_path.clone()))
+    });
+    if let Some((path, id_path)) =
+        cursor_match.or_else(|| find_item_path_by_field(items, field, &needle, &[], &[]))
+    {
         if !expand_all {
             state.expanded.extend(ancestor_paths(&id_path));
         }
-        let mut rows = Vec::new();
-        flatten_items(items, 0, &[], &state.expanded, expand_all, &mut rows);
+        let rows = cached_rows(widget_id, items, &state.expanded, expand_all);
         if let Some(row_idx) = rows.iter().position(|row| row.path == path) {
             if row_is_interactive(&rows[row_idx]) {
                 state.external_selected_row = Some(row_idx);

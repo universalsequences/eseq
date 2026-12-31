@@ -5690,10 +5690,8 @@ fn tree_detail_yields_to_the_label_on_narrow_rows() {
     );
     let (default, default_cells) = render(false, 20);
     assert!(default.iter().any(|t| t == "1 bar · 1/16"), "{default:?}");
-    assert!(
-        !default.iter().any(|t| t == "Dilla take"),
-        "label truncates: {default:?}"
-    );
+    // The label keeps its text and fades out where the detail starts.
+    assert!(default.iter().any(|t| t == "Dilla take"), "{default:?}");
     assert!(default_cells.contains("1 bar · 1/16"), "{default_cells}");
     assert!(
         !default_cells.contains("Dilla take"),
@@ -8715,6 +8713,9 @@ fn probing_focused_text_input_for_backspace_does_not_move_its_caret() {
         input.rect.row + 0.5,
     );
 
+    // The click focuses the input; where it puts the caret depends on font
+    // metrics this harness lacks.
+    editor.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     assert!(editor.focused_widget_consumes_key(
         KeyCode::Backspace,
         KeyModifiers::NONE,
@@ -19270,6 +19271,69 @@ fn context_menu_nested_hover_keyboard_and_leaf_selection() {
     assert!(!eval_bool(&mut editor, "underlay-clicked"));
     right_click_at(&mut editor, 4.0, 2.0);
     assert!(find_menu_item(&editor.runtime.current_layout.clone().unwrap(), "Current").is_none(), "reopen starts collapsed");
+}
+
+/// The mixer's strip menu: a context menu that is itself the root of a
+/// `subtree`, after a widget whose presence shifts the subtree's path. A
+/// partial relayout keeps a subtree root's old stable id where a full one
+/// takes the tree's, so the menu changes identity while it is open; its open
+/// submenu must still close on hovering another row, and not outlive the menu.
+#[test]
+fn context_menu_submenu_in_a_subtree_root_menu_does_not_stay_latched() {
+    let _overlay_guard = OverlayClearGuard;
+    const PROGRAM: &str = r#"
+        (def menu-open (state false))
+        (def menu-col (state 0))
+        (def menu-row (state 0))
+        (effect-buffer "*panel*"
+          (v-stack
+            (box :width 58 :height 3
+              :on-right-click (lambda (event)
+                (set! menu-col (get event :col))
+                (set! menu-row (get event :row))
+                (set! menu-open true)))
+            (subtree :key "strip-menu"
+              (apply context-menu :is-open menu-open
+                :anchor-col menu-col :anchor-row menu-row
+                :on-close (lambda () (set! menu-open false))
+                (if menu-open
+                  (list
+                    (menu-item "Rename" :key "rename" :on-select (lambda (event) nil))
+                    (menu-item "Branch" :key "branch"
+                      (menu-item "Leaf" :key "leaf"
+                        :on-select (lambda (event) (set! menu-open false)))))
+                  (list))))))
+        (effect-buffer "*sequencer*" (button "underlay" :width 60 :height 18))
+        (set-layout
+          (list :rows :gap 0
+            0.5 (list :buf "*panel*" :hide-status true)
+            0.5 (list :buf "*sequencer*" :hide-status true)))
+    "#;
+    fn hover(editor: &mut Editor, text: &str) {
+        let layout = editor.runtime.current_layout.clone().unwrap();
+        let rect = find_menu_item(&layout, text).unwrap_or_else(|| panic!("{text} row")).rect;
+        let (col, row) = (rect.col + rect.width * 0.5, rect.row + rect.height * 0.5);
+        editor.handle_tiled_mouse_precise(mouse_event(MouseEventKind::Moved, col as u16, row as u16), col, row, 0);
+        let _ = crate::ui::frame::build_tiled_render_frame_borderless(editor, 60, 20);
+        register_active_layout_overlays(editor);
+    }
+    fn leaf_shown(editor: &Editor) -> bool {
+        find_menu_item(editor.runtime.current_layout.as_deref().unwrap(), "Leaf").is_some()
+    }
+    let mut editor = context_menu_two_tile_editor_for(PROGRAM);
+    for opening in 0..3 {
+        right_click_at(&mut editor, 20.0, 2.5);
+        assert!(eval_bool(&mut editor, "menu-open"));
+        assert!(!leaf_shown(&editor), "opening {opening} starts collapsed");
+        hover(&mut editor, "Branch");
+        assert!(leaf_shown(&editor), "opening {opening}: hover opens the submenu");
+        hover(&mut editor, "Rename");
+        assert!(!leaf_shown(&editor), "opening {opening}: hovering another row closes it");
+        hover(&mut editor, "Branch");
+        click_menu_item(&mut editor, "Leaf");
+        register_active_layout_overlays(&mut editor);
+        assert!(!eval_bool(&mut editor, "menu-open"));
+    }
 }
 
 #[test]

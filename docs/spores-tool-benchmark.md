@@ -130,7 +130,14 @@ export of the old Jointist table was found locally.
 
 ## 5. Chosen recipe and end-to-end run
 
-Recipe `hq` (the default and, for now, only recipe):
+**Update 2026-12-29:** the default is now `fission-small` (Stem Fission
+v1-Small, fp16 through MPS, run on the mix), preferred by ear over `hq` on two
+full Tim Maia songs. It separates a 3:38 song in 122 s (`hq`: 101 s) and a 4:16
+song in 188 s (`hq`: 130 s). v1-Large is not offered: one 8 s chunk took 26 GiB.
+`hq` stays selectable in the import dialog. The SI-SDR table in §2 scores
+against stems and mixes from old Spores exports, so it is not ground truth.
+
+Recipe `hq` (the default until then):
 
 1. decode (mlx-audio-io: wav/flac/mp3/m4a/aiff) to 44.1 kHz stereo float;
 2. BS-RoFormer viperx ep317 on the mix (at -12 dB) → `vocals` + instrumental;

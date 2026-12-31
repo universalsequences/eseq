@@ -1828,3 +1828,86 @@ fn removing_non_playing_song_or_slot_preserves_currently_playing_stems() {
         "removing the base song must not interrupt Rhythm which was playing Song B"
     );
 }
+
+/// The library browsed by album: a cover per record (and one for the songs
+/// from none), and a cover opens that record's songs under a header whose
+/// arrow returns to the grid.
+#[test]
+fn the_sidebar_browses_the_library_by_album_covers() {
+    let mut h = distro();
+    let (id, _) = create_spores(&mut h);
+    let songs = h.eval(
+        "(list (dict :hash \"s1\" :path \"samples/s1.wav\" :title \"Triste Bahia\" :bpm 100 :album-uid \"u1\" :album \"Caetano Veloso — Transa\")
+               (dict :hash \"s2\" :path \"samples/s2.wav\" :title \"Nine Out Of Ten\" :bpm 96 :album-uid \"u1\" :album \"Caetano Veloso — Transa\")
+               (dict :hash \"s3\" :path \"samples/s3.wav\" :title \"Loose Song\" :bpm 90))",
+    );
+    let albums = h.eval(
+        "(list (dict :uid \"u1\" :kind \"record\" :line \"Caetano Veloso — Transa\" :title \"Transa\" :meta \"1972\" :count 2)
+               (dict :uid \"\" :kind \"none\" :line \"No album\" :meta \"\" :count 1))",
+    );
+    let runtime = h.editor.runtime_mut();
+    runtime.register_native("songs-query", move |_args, _ctx| Ok(songs.clone()));
+    runtime.register_native("song-albums", move |_args, _ctx| Ok(albums.clone()));
+
+    let sidebar = eval_str(&mut h, &format!("(str (eseq.views/instance-sidebar {id}))"));
+    h.eval(&format!("(set-layout (list :buf \"{sidebar}\" :hide-status true))"));
+    h.editor.set_layout_viewport(42, 60);
+    let sbid = h.editor.buffers.iter().find(|b| b.name == sidebar).expect("spores sidebar buffer").id;
+    h.editor.set_active_buffer(sbid);
+
+    fn count_debug(node: &eseqlisp::layout::LayoutNode, name: &str) -> usize {
+        let here = matches!(node.props.get("debug-name"), Some(Value::String(value)) if value == name) as usize;
+        here + node.children.iter().map(|child| count_debug(child, name)).sum::<usize>()
+    }
+    // The song titles the library tree lists.
+    fn tree_songs(layout: &eseqlisp::layout::LayoutNode) -> Vec<String> {
+        let tree = find_debug(layout, "spores-lib-tree").expect("library tree");
+        let Some(Value::List(items)) = tree.props.get("items") else { return Vec::new() };
+        items
+            .iter()
+            .filter_map(|item| {
+                let item = item.borrow();
+                let Value::Map(map) = &*item else { return None };
+                let kind = map.get("kind").map(|kind| kind.borrow().clone());
+                if kind != Some(Value::String("song".into())) {
+                    return None;
+                }
+                match map.get("title").map(|title| title.borrow().clone()) {
+                    Some(Value::String(title)) => Some(title),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+    let mut show = |h: &mut Harness, code: &str| {
+        h.eval(&format!("(let ((s (instance-ref {id}))) {code})"));
+        render(h);
+        render(h);
+        h.editor.widget_layout().expect("sidebar layout")
+    };
+
+    let layout = show(&mut h, "(do (set! s.lib nil) (set! s.albums nil))");
+    assert_eq!(count_debug(&layout, "spores-album-tile"), 0, "the list view by default");
+    assert_eq!(tree_songs(&layout).len(), 3);
+
+    let layout = show(&mut h, "(set! s.lib-view \"albums\")");
+    assert_eq!(count_debug(&layout, "spores-album-tile"), 2, "a cover per record and one for no record");
+    let tile = find_debug(&layout, "spores-album-tile").expect("a tile");
+    assert_laid_out(tile, "album tile");
+    assert!(tree_songs(&layout).is_empty(), "the covers stand in for the song list");
+
+    let layout = show(&mut h, "(set! s.album \"u1\")");
+    assert_laid_out(find_debug(&layout, "spores-album-header").expect("opened album header"), "album header");
+    assert_eq!(count_debug(&layout, "spores-album-tile"), 0);
+    assert_eq!(tree_songs(&layout), vec!["Triste Bahia".to_string(), "Nine Out Of Ten".to_string()]);
+
+    let layout = show(&mut h, "(set! s.album \"\")");
+    assert_eq!(tree_songs(&layout), vec!["Loose Song".to_string()], "the songs from no record");
+
+    let layout = show(&mut h, "(set! s.album nil)");
+    assert_eq!(count_debug(&layout, "spores-album-tile"), 2, "back to the covers");
+    assert!(find_debug(&layout, "spores-album-header").is_none());
+
+    let layout = show(&mut h, "(do (set! s.album \"u1\") (set! s.lib-view \"list\") (set! s.album nil))");
+    assert_eq!(tree_songs(&layout).len(), 3, "the list view lists every song again");
+}

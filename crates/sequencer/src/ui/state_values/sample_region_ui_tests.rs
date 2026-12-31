@@ -54,10 +54,7 @@ fn save_region_menu_opens_the_modal_on_the_samplers_range_and_sends_name_and_tag
     assert_eq!(eval(&mut editor, &view("span")), Value::String("250–500 ms".into()));
     assert_eq!(eval(&mut editor, &view("name")), Value::String("Think Break 250–500 ms".into()));
 
-    editor.runtime_mut().run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
-    let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-    let layout = editor.widget_layout().unwrap();
+    let layout = modals_layout(&mut editor);
     for key in ["/sample-region-from", "/sample-region-name", "/sample-region-pack",
                 "/sample-region-pack-suggest-fills", "/sample-region-commit"] {
         let node = find_layout_node_by_stable_key_suffix(&layout, key).unwrap_or_else(|| panic!("{key}"));

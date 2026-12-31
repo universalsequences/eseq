@@ -2085,7 +2085,7 @@ impl CommittedSubtreeSnapshot {
     }
 }
 
-fn is_subtree_boundary(root_id: Option<u64>, parent_root_id: Option<u64>) -> bool {
+pub(crate) fn is_subtree_boundary(root_id: Option<u64>, parent_root_id: Option<u64>) -> bool {
     root_id.is_some() && root_id != parent_root_id
 }
 
@@ -2218,10 +2218,20 @@ fn replace_subtrees_in_value(
     if let Some(replacement_tree) = prop_u64_from_map(map, "__subtree-root-id")
         .and_then(|root_id| replacement_lookup.get(&root_id))
     {
-        return Some(crate::vm::probed_deep_clone(
-            "w2:buffer-replace-subtrees",
-            replacement_tree,
-        ));
+        let mut replacement =
+            crate::vm::probed_deep_clone("w2:buffer-replace-subtrees", replacement_tree);
+        // A rerun renders the root on its own, so it may not know the subtree
+        // it sits in; it keeps the place of the one it replaces.
+        if let Value::Map(replacement) = &mut replacement
+            && let Some(parent) = map.get("__parent-subtree-root-id")
+        {
+            replacement
+                .entry("__parent-subtree-root-id".to_string())
+                .or_insert_with(|| {
+                    std::rc::Rc::new(std::cell::RefCell::new(parent.borrow().clone()))
+                });
+        }
+        return Some(replacement);
     }
 
     let children_value = map.get("children")?;

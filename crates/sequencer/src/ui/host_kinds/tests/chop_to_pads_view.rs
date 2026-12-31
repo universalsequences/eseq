@@ -99,7 +99,7 @@ fn chop_to_pads_previews_lays_and_rechops_a_rack_members_sample() {
     // The modal renders its grid, strip and buttons.
     h.eval("(set-layout (list :buf \"*sequencer*\" :hide-status true))");
     settle(&mut h);
-    let tree = h.buffer_tree("*sequencer*").0;
+    let tree = h.buffer_tree("*modals*").0;
     for key in ["chop-grid", "chop-strip", "chop-controls", "chop-commit"] {
         assert!(tree_has_string_prop(&tree, "key", key), "{key} is in the modal");
     }

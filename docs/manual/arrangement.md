@@ -56,7 +56,7 @@ The tile at the right edge of each track's header shows the same for that track.
 
 A drum rack's tile does this for all of its tracks at once, and shows the number of the rack clip they play. A dot means they do not all play that clip.
 
-While the transport is stopped, the tiles show what Play will do. With nothing arranged at the cursor, Play launches the current scene, so its patterns are already lit. Click one off to keep that pattern silent, for example before you record a take over it; **Back to Arrangement** clears them all. With the recording toggle on **Take**, arming a track (or a drum rack) clears its tile for you, and disarming brings it back; to record over the pattern instead, click the tile after arming.
+While the transport is stopped, the tiles show what Play will do. With nothing arranged at the cursor, Play launches the current scene, so its patterns are already lit. Click one off to keep that pattern silent, for example before you record a take over it; **Back to Arrangement** clears them all. With Arrangement Record on, arming a track (or a drum rack) clears its tile for you, and disarming brings it back; to record over the pattern instead, click the tile after arming.
 
 The tiles also work while you record into the arrangement. A pattern you bring in is written from the moment it starts sounding, and clicking it off ends it there: whatever was arranged after that point stays, and an empty lane stays empty. Launches wait for the launch quantize setting; choose **Off** to have them land at once.
 
@@ -203,11 +203,11 @@ To repeat the second section, drag across the scene lane from bar 9 to bar 17 an
 
 ## Recording into the arrangement
 
-Recording that starts in the arrangement view writes onto the timeline. Recording that starts in the session view overdubs into looping patterns instead. The view you are in when recording starts decides which, and switching views during the pass does not change it. Arming, quantization and the controls are covered in [Recording](recording).
+**Arrangement Record**, the dot beside Play, writes onto the timeline. **Session Record**, the ring, overdubs into looping patterns instead. The view does not matter. Arming, quantization and the controls are covered in [Recording](recording).
 
-A pass in the arrangement view records three things at once.
+A pass into the arrangement records three things at once.
 
-**Takes.** Each armed track that receives notes gets a take clip over the span it played; see [Recording](recording) for how takes are recorded.
+**Takes.** Each armed track that receives notes gets a take clip over the span it played; see [Recording](recording) for how takes are recorded. The take replaces what was there, or with **Arrangement Overdub** (the `+`) on, is mixed with it.
 
 **Launches.** Scenes and pattern cells launched during the pass are written onto the timeline where they took effect, after launch quantization:
 

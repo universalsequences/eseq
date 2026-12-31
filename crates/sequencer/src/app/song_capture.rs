@@ -1201,6 +1201,29 @@ impl App {
         }
     }
 
+    /// With the transport's `+` on (`take_overdub`), each recorded lane mixed
+    /// with what `arrangement` plays under it; otherwise the lanes as they
+    /// are, which replace it.
+    fn overdub_pending_takes(
+        &self,
+        arrangement: &ProjectArrangement,
+        scenes: &ProjectScenes,
+        pending: Vec<(usize, super::take_recording::PendingTakeLane)>,
+    ) -> Result<Vec<(usize, super::take_recording::PendingTakeLane)>, String> {
+        if !self.state.transport.take_overdub.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(pending);
+        }
+        let song = crate::sequencer::compile_arrangement(arrangement, scenes)?;
+        let lanes = crate::sequencer::project_lanes(&song, scenes);
+        Ok(pending
+            .into_iter()
+            .map(|(track, lane)| {
+                let clips = lanes.get(track).map_or(&[][..], Vec::as_slice);
+                (track, super::take_overdub::overdub_lane(arrangement, scenes, clips, track, lane))
+            })
+            .collect())
+    }
+
     /// Atomic commit of the launch splice PLUS the recorded takes (takes
     /// spec 8.5): register every pending take, paint one take clip per
     /// recorded lane onto the spliced arrangement, and commit ONE composite
@@ -1216,6 +1239,7 @@ impl App {
         use super::history::{ArrangementStructurePatch, EditPatch, SceneStructurePatch};
 
         let scenes_before = self.capture_synchronized_scene_structure_state()?;
+        let pending = self.overdub_pending_takes(&arrangement, &scenes_before, pending)?;
         let lanes = match self.register_pending_takes(pending) {
             Ok(lanes) => lanes,
             Err(error) => {

@@ -2318,7 +2318,7 @@ fn live_note_off(
                 state.transport.record_quantize.load(Ordering::Relaxed) as u8,
             );
             // Recording engaged mid-playback: stamp the recording
-            // kind from the Take | Pattern toggle (unified-transport
+            // kind from the record target (unified-transport
             // spec 5) — Take promotes into arrangement capture so
             // notes record as takes (and launches record into the
             // arrangement); Pattern stamps loop overdub into the

@@ -46,8 +46,8 @@ impl SongTransportMode {
 }
 
 /// What an engaged recording writes (docs/unified-transport-spec.md 5):
-/// stamped once when recording engages, from the transport's Take | Pattern
-/// toggle — `Capture` ("take") enters `ArrangementCapture` and records armed
+/// stamped once when recording engages, from the transport's record
+/// target — `Capture` ("take") enters `ArrangementCapture` and records armed
 /// tracks' takes, audio takes, and scene/clip launches into the arrangement;
 /// `Overdub` ("pattern") rides `SongPlayback` and overdubs armed notes into
 /// the playing pattern without recording into the arrangement. Flipping the
@@ -68,7 +68,7 @@ impl App {
         }
     }
 
-    /// The kind a recording engaged now takes: the Take | Pattern toggle.
+    /// The kind a recording engaged now takes: the record target.
     pub fn record_target_kind(&self) -> RecordingKind {
         if self.state.transport.record_into_takes.load(std::sync::atomic::Ordering::Relaxed) {
             RecordingKind::Capture
@@ -107,8 +107,8 @@ impl App {
     }
 
     /// Recording engaged while the song is ALREADY playing: promote
-    /// `SongPlayback` into `ArrangementCapture` when the Take | Pattern
-    /// toggle targets takes/arrangement, so launches are captured and armed
+    /// `SongPlayback` into `ArrangementCapture` when the record
+    /// target targets takes/arrangement, so launches are captured and armed
     /// note input records into takes (takes spec 8), committing with the
     /// splice at Stop.
     ///
@@ -138,7 +138,7 @@ impl App {
     /// (unified-transport spec 5): record is a live PUNCH control, not a
     /// transport command.
     ///
-    /// - When the Take | Pattern toggle is on Take ("take"): engaging record
+    /// - When the record target is on Take ("take"): engaging record
     ///   mid-playback promotes into arrangement capture so launches, takes,
     ///   and audio takes record into the arrangement; disengaging punches out
     ///   (commits at the current record beat and keeps playing).
@@ -205,8 +205,8 @@ impl App {
     }
 
     /// Stamp the recording kind at the first armed note of a recording
-    /// engaged mid-playback (unified-transport spec 5): when the Take |
-    /// Pattern toggle is on Take, song playback promotes into arrangement
+    /// engaged mid-playback (unified-transport spec 5): when the record
+    /// target is on Take, song playback promotes into arrangement
     /// capture; when on Pattern (or playing outside the state machine), it
     /// stamps loop overdub without opening a capture pass. A recording that
     /// already stamped its kind is never re-routed.
@@ -271,13 +271,15 @@ impl App {
         }
     }
 
-    /// Arming for takes turns the track's pattern off: with the Take |
-    /// Pattern toggle on Take, each track of `armed` that was not armed at
-    /// the last call is held on the arrangement (`set_arrangement_hold`).
-    /// Disarming it, or switching to Pattern, ends a hold arming set. Only
-    /// the change acts, so a launch or a click on an armed track stands.
-    pub fn sync_take_arm_holds(&mut self, armed: impl IntoIterator<Item = usize>) {
-        let armed: std::collections::HashSet<_> = if self.record_target_kind() == RecordingKind::Capture {
+    /// Recording takes turns an armed track's pattern off: with Record on for
+    /// the arrangement (`recording`), each track of `armed` that was not held
+    /// for it at the last call is held on the arrangement
+    /// (`set_arrangement_hold`). Disarming it, or recording into the pattern
+    /// instead, ends that hold; turning Record off does not, so the take can
+    /// be heard back. Only the change acts, so a launch or a click on an
+    /// armed track stands.
+    pub fn sync_take_arm_holds(&mut self, armed: impl IntoIterator<Item = usize>, recording: bool) {
+        let mut armed: std::collections::HashSet<_> = if self.record_target_kind() == RecordingKind::Capture {
             armed
                 .into_iter()
                 .filter(|&track| track < self.tracks.len())
@@ -286,6 +288,9 @@ impl App {
         } else {
             Default::default()
         };
+        if !recording {
+            armed.retain(|id| self.take_armed.contains(id));
+        }
         if armed == self.take_armed {
             return;
         }
@@ -505,8 +510,8 @@ impl App {
     /// Play (docs/unified-transport-spec.md 4.1): the arrangement is the only
     /// transport — playback always starts from the arrangement cursor,
     /// open-ended. `record` is the transport record signal at Play time
-    /// (pattern/note record toggle or `seq-song-capture-arm`): the Take |
-    /// Pattern toggle picks what it records (spec 5), whatever view is
+    /// (pattern/note record toggle or `seq-song-capture-arm`): the record
+    /// target picks what it records (spec 5), whatever view is
     /// showing — Take enters `ArrangementCapture` (takes, audio takes, and
     /// scene/clip launches into the arrangement); Pattern stays in
     /// `SongPlayback` for loop overdub (launches stay live and never touch
@@ -2087,7 +2092,7 @@ mod tests {
     #[test]
     fn note_stamp_routes_by_the_record_target() {
         // stamp_recording_kind_for_note (unified-transport spec 5): the
-        // Take | Pattern toggle at the first armed note picks the kind,
+        // record target at the first armed note picks the kind,
         // whatever the view; only Take opens arrangement capture.
         let mut app = app_with_song();
         record_into_takes(&app);
@@ -2799,7 +2804,7 @@ mod tests {
         app.song_transport_stop().unwrap();
     }
 
-    /// The transport's Take | Pattern toggle set to Take.
+    /// The record target set to takes.
     fn record_into_takes(app: &App) {
         app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
     }
@@ -3056,26 +3061,30 @@ mod tests {
         let mut app = test_app_two_tracks();
         app.track_registry = crate::sequencer::TrackRegistry::for_legacy_track_count(2).unwrap();
         // Pattern target: arming overdubs, so the pattern keeps playing.
-        app.sync_take_arm_holds([0]);
+        app.sync_take_arm_holds([0], true);
         assert_eq!(app.arrangement_hold_mask(), 0);
         // Switching to Take holds what is armed, and hands it back.
         app.apply_manual_pattern_launch(&PatternLaunchTarget::Scene { scene: 0 }).unwrap();
         record_into_takes(&app);
-        app.sync_take_arm_holds([0]);
+        app.sync_take_arm_holds([0], false);
+        assert_eq!(app.arrangement_hold_mask(), 0, "arming alone holds nothing");
+        app.sync_take_arm_holds([0], true);
         assert_eq!(app.arrangement_hold_mask(), 0b01);
         assert_eq!(app.state.song_manual_latch_mask(), 0b10);
-        app.sync_take_arm_holds([]);
+        app.sync_take_arm_holds([0], false);
+        assert_eq!(app.arrangement_hold_mask(), 0b01, "Record off keeps it, to hear the take");
+        app.sync_take_arm_holds([], true);
         assert_eq!(app.arrangement_hold_mask(), 0, "disarming ends it");
         // A launch on an armed track stands: record over its pattern.
-        app.sync_take_arm_holds([0]);
+        app.sync_take_arm_holds([0], true);
         app.apply_manual_pattern_launch(&PatternLaunchTarget::SceneTracks { scene: 1, tracks: vec![0] })
             .unwrap();
-        app.sync_take_arm_holds([0]);
+        app.sync_take_arm_holds([0], true);
         assert_eq!(app.arrangement_hold_mask(), 0);
         // A hold the performer set outlives arming.
         app.set_arrangement_hold(1, true).unwrap();
-        app.sync_take_arm_holds([1]);
-        app.sync_take_arm_holds([]);
+        app.sync_take_arm_holds([1], true);
+        app.sync_take_arm_holds([], true);
         assert_eq!(app.arrangement_hold_mask(), 0b10);
     }
 

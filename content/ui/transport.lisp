@@ -602,26 +602,14 @@
   :paint-margin 0.5
   :state (active)
   :shader
-  (let ((fg-col (if (= active 1) :icon-active-fg :icon-fg)))
-    (sdf/layer
-      (if (= active 1)
-        (sdf/fill (sdf/rounded-rect (* 0.65 height) (* 0.65 height) 0.5)
-          (material
-            :lighting (lighting :edge-min -0.1015 :edge-max 0.9413
-              :light (vec3 -0.31 -0.851 1.3) :shininess 51.0)
-            :color
-            (let ((base :play-active-base)
-                  (lit (+ 0.025 (* 0.05 diffuse)))
-                  (shine (* 0.18 specular)))
-              (+ base (rgba lit lit lit 1) (rgba shine shine shine 0)))))
-        (rgba 0 0 0 0))
-      (sdf/fill
-        (let ((p1x -0.35) (p1y -0.5) (p2x -0.35) (p2y 0.5) (p3x 0.55) (p3y 0.0))
-          (let ((d1 (- (* (- p2x p1x) (- y p1y)) (* (- p2y p1y) (- x p1x))))
-                (d2 (- (* (- p3x p2x) (- y p2y)) (* (- p3y p2y) (- x p2x))))
-                (d3 (- (* (- p1x p3x) (- y p3y)) (* (- p1y p3y) (- x p3x)))))
-            (max (max d1 d2) d3)))
-        (material :color fg-col)))))
+  (sdf/layer
+    (sdf/fill
+      (let ((p1x -0.35) (p1y -0.5) (p2x -0.35) (p2y 0.5) (p3x 0.55) (p3y 0.0))
+        (let ((d1 (- (* (- p2x p1x) (- y p1y)) (* (- p2y p1y) (- x p1x))))
+              (d2 (- (* (- p3x p2x) (- y p2y)) (* (- p3y p2y) (- x p2x))))
+              (d3 (- (* (- p1x p3x) (- y p3y)) (* (- p1y p3y) (- x p3x)))))
+          (max (max d1 d2) d3)))
+      (material :color (if (= active 1) :green :icon-fg)))))
 
 ;; Back to Arrangement (above the arrangement's track headers, not in the
 ;; transport): their override tile for every track at once. A light tile with
@@ -656,26 +644,21 @@
         (set! t.held true)))
     (set! song.manual-latch false)))
 
+;; Arrangement Record: a dot like its neighbors, red only while it records.
+;; `on` is Record itself and `target` whether it writes to the arrangement;
+;; while a pass runs into the pattern it is dimmed (`session-record-icon`
+;; is the lit one).
 (defwidget rec-icon
   :width 2.5 :height 1.9
   :paint-margin 0.5
-  :state (active)
+  :state (on target playing)
   :shader
-  (let ((fg-col (if (= active 1) :icon-active-fg :record-idle-fg)))
-    (sdf/layer
-      (if (= active 1)
-        (sdf/fill (sdf/rounded-rect (* 0.65 height) (* 0.65 height) 0.9)
-          (material
-            :lighting (lighting :edge-min -0.1015 :edge-max 0.9413
-              :light (vec3 -0.31 -0.851 1.5) :shininess 51.0)
-            :color
-            (let ((base :record-active-base)
-                  (lit (+ 0.06 (* 0.40 diffuse)))
-                  (shine (* 0.25 specular)))
-              (+ base (rgba lit 0 0 1) (rgba shine shine shine 0)))))
-        (rgba 0 0 0 0))
-      (sdf/fill (sdf/circle 0.4)
-        (material :color fg-col)))))
+  (sdf/layer
+    (sdf/fill (sdf/circle 0.46)
+      (material :color
+        (if (> on 0)
+          (if (> target 0) :red (* :icon-fg (rgba 1 1 1 (if (> playing 0) 0.3 1.0))))
+          :icon-fg)))))
 
 ;; The master recorder's light: a plain dot, red while the performance is
 ;; being written to a WAV file.
@@ -1084,52 +1067,82 @@
 
 ;; ── Transport layout ──
 
-;; The Take | Pattern toggle beside Record (unified-transport spec 5):
-;; "take" records takes, audio, and scene/clip launches into the arrangement;
-;; "pattern" overdubs armed tracks into the playing pattern without recording
-;; into the arrangement.
+;; The two record buttons (unified-transport spec 5), as in Live: Arrangement
+;; Record (the dot) records takes, audio and scene/clip launches into the
+;; arrangement; Session Record (the ring) records into the playing patterns.
+;; One of them records at a time.
 (def record-into-takes? () (= transport.record-target "take"))
 
-(def toggle-record-target! ()
-  (set! transport.record-target (if (record-into-takes?) "pattern" "take"))
-  ;; The icon alone does not say what it means: name the choice.
-  (toast (if (record-into-takes?)
-           "Record into arrangement: takes, audio, and scene/clip launches"
-           "Record into patterns: overdub playing patterns (no arrangement recording)")))
+;; Press the button that records into `target`. The lit one turns Record
+;; off. While a pass runs the other does nothing: where a pass records is
+;; settled when it starts. Stopped, it takes over.
+(def press-record! (target)
+  (if (and transport.recording (= transport.record-target target))
+    (set! transport.recording false)
+    (unless (and transport.recording transport.playing)
+      (set! transport.record-target target)
+      (unless transport.recording (set! transport.recording true)))))
 
-;; Pattern: a bar of steps, on and off. Take: staggered clips on an
-;; arrangement's lanes. Both fill the same square, in the same weight.
-(defwidget record-target-icon
-  :width 3.0 :height 2.0
-  :paint-margin 0.5
-  :state (take)
+;; The compact toggles' square, side by side in one row.
+(def chip-width 2.2)
+(def chip-height 1.1)
+
+;; Arrangement Overdub: a plus. On, a recorded take is mixed with the notes
+;; its lane already has; off, it replaces them.
+(defwidget overdub-icon
+  :width 1 :height 1
+  :paint-margin 0.1
+  :state (active)
   :shader
-  (if (= take 1)
-    (sdf/layer
-      (sdf/fill (sdf/translate -0.22 -0.33 (sdf/rounded-rect 0.38 0.11 0.09))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate 0.2 0 (sdf/rounded-rect 0.4 0.11 0.09))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate -0.06 0.33 (sdf/rounded-rect 0.34 0.11 0.09))
-        (material :color :clock-fg)))
-    (sdf/layer
-      (sdf/fill (sdf/translate -0.54 0 (sdf/rounded-rect 0.13 0.37 0.1))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate -0.18 0 (sdf/rounded-rect 0.13 0.37 0.1))
-        (material :color :transport-led-dim))
-      (sdf/fill (sdf/translate 0.18 0 (sdf/rounded-rect 0.13 0.37 0.1))
-        (material :color :clock-fg))
-      (sdf/fill (sdf/translate 0.54 0 (sdf/rounded-rect 0.13 0.37 0.1))
-        (material :color :transport-led-dim)))))
+  (sdf/layer
+    (sdf/fill (sdf/rounded-rect width height 0.2)
+      (material :color (if (> active 0) :control-on-bg :mixer-strip-bg)))
+    (sdf/fill (- (sdf/union (sdf/line -0.42 0 0.42 0) (sdf/line 0 -0.42 0 0.42)) 0.1)
+      (material :color (if (> active 0) :control-on-fg :icon-fg)))))
 
-(def record-target-toggle (key width height)
+;; Session Record: a ring, red while Record writes into the patterns and
+;; dimmed while a pass runs into the arrangement. States as `rec-icon`'s.
+(defwidget session-record-icon
+  :width 1 :height 1
+  :paint-margin 0.1
+  :state (on target playing)
+  :shader
+  (sdf/layer
+    (sdf/fill (sdf/rounded-rect width height 0.2)
+      (material :color :mixer-strip-bg))
+    (sdf/fill (- (abs (sdf/circle 0.44)) 0.1)
+      (material :color
+        (if (> on 0)
+          (if (> target 0) :red (* :icon-fg (rgba 1 1 1 (if (> playing 0) 0.3 1.0))))
+          :icon-fg)))))
+
+;; Arrangement Record. Right-click: record quantize.
+(def record-button (key width height)
   (subtree :key key
-    (box :debug-name key :width width :height height
-      :style transport-icon-style
-      :v-align :center
-      :on-click |x y r| (toggle-record-target!)
-      (record-target-icon :width width :height height
-        :take (if (record-into-takes?) 1 0)))))
+    (box :debug-name key :width width
+      :on-click |x y r| (press-record! "take")
+      :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
+      (rec-icon :width width :height height
+        :on #'transport.recording
+        :target (if (record-into-takes?) 1 0)
+        :playing #'transport.playing))))
+
+(def session-record-button (key)
+  (subtree :key key
+    (box :debug-name key :width chip-width :height chip-height
+      :on-click |x y r| (press-record! "pattern")
+      :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
+      (session-record-icon :width chip-width :height chip-height
+        :on #'transport.recording
+        :target (if (record-into-takes?) 0 1)
+        :playing #'transport.playing))))
+
+(def overdub-button (key)
+  (subtree :key key
+    (box :debug-name key :width chip-width :height chip-height
+      :on-click |x y r| (toggle! transport.take-overdub)
+      (overdub-icon :width chip-width :height chip-height
+        :active #'transport.take-overdub))))
 
 ;; A label on a pill: white while on (a value or a #' binding), else gray.
 (def pill-label (text on &key (font 9))
@@ -1175,13 +1188,10 @@
       (box :width 3.0
         :on-click |x y r| (toggle! transport.playing)
         (play-icon :width 3.0 :height 2.0 :active #'transport.playing))
-      (box :width 3.0
-        :v-align :center
-        :on-click |x y r| (toggle! transport.recording)
-        
-        (rec-icon :width 3.0 :height 2.0 :active #'transport.recording
-          ))
-      (record-target-toggle "transport-record-target" 3.0 2.0)
+      (record-button "transport-record-button" 3.0 2.0)
+      (overdub-button "transport-overdub")
+      (session-record-button "transport-session-record")
+      (box :width 0.4)
       (subtree :key "transport-master-record-button"
         (box :debug-name "transport-master-record-button"
           :width 4.6 :height 1.5
@@ -1277,10 +1287,12 @@
 
 ;; Ephemeral roll-button gesture state. `mode` is "roll" (Shift+hold momentary
 ;; sequence roll + drag rate, restoring `start-index` on release), "rate" (plain
-;; drag on the rate readout, keeping the new rate), or "".
+;; press: a drag changes the rate and keeps it, a click toggles roll mode), or
+;; "". `dragged`: the press has moved the rate.
 (def-kind roll-hold
   :key ()
   :state ((mode "")
+          (dragged false)
           (last-row 0.0)
           (raw-index 4.0)
           (rate-index 4)
@@ -1314,6 +1326,7 @@
 (def roll-drag-begin! (mode event)
   (let ((idx (roll-rate-index)))
     (set! roll-hold.mode mode)
+    (set! roll-hold.dragged false)
     (set! roll-hold.last-row event.row)
     (set! roll-hold.raw-index idx)
     (set! roll-hold.rate-index idx)
@@ -1323,11 +1336,6 @@
       (seq-sequence-roll "transport-roll-button" true))))
 
 (def roll-button-down (event)
-  (if event.shift
-    (roll-drag-begin! "roll" event)
-    (toggle! transport.roll-mode)))
-
-(def roll-rate-down (event)
   (roll-drag-begin! (if event.shift "roll" "rate") event))
 
 (def roll-button-drag (event)
@@ -1339,6 +1347,8 @@
                           0.0 (- (len roll-rate-options) 1))))
           (set! roll-hold.raw-index raw)
           (let ((idx (round raw)))
+            (when (>= (abs (- raw roll-hold.start-index)) 0.25)
+              (set! roll-hold.dragged true))
             (unless (= idx roll-hold.rate-index)
               (set! roll-hold.rate-index idx)
               (set! transport.roll-rate (roll-rate-at-index idx)))))))))
@@ -1349,6 +1359,9 @@
         (current roll-hold.rate-index))
     (when (not (= m ""))
       (set! roll-hold.mode "")
+      (when (and (= m "rate") (not roll-hold.dragged))
+        (toggle! transport.roll-mode))
+      (set! roll-hold.dragged false)
       (when (= m "roll")
         (seq-sequence-roll "transport-roll-button" false)
         (unless (= current restore)
@@ -1826,10 +1839,10 @@
       (box :width (window-titlebar-inset) :flex 1))))
 
 ;; ── The titlebar's transport (views rail on) ──
-;; One thin row laid out after Ableton's control bar: related controls share
-;; a panel, split into cells by hairlines, and the panels sit in the order
-;; tempo, position, play and record (bare, as Ableton has them), loop and
-;; roll, scenes; the meters and the session/arrangement pair end the row.
+;; One thin row laid out after Ableton's control bar: tempo (a panel, split
+;; into cells by hairlines), then centered the position, play and record
+;; (bare), the compact toggles (`titlebar-toggles`) and the scenes; the
+;; meters and the session/arrangement pair end the row.
 ;; Everything is neutral: color only marks a control that is on.
 
 ;; A panel of the bar: `cells` side by side with a hairline between them.
@@ -1848,17 +1861,21 @@
 
 (def titlebar-playback ()
   (subtree :key "titlebar-playback"
-    (h-stack :gap 0.1 :align :center
+    (h-stack :gap 0 :align :center
       (box :debug-name "titlebar-stop-button"
         :width 2.97 :on-click |x y r| (transport-stop)
         (stop-icon :width 2.97 :height 2.03))
       (box :width 2.97 :on-click |x y r| (toggle! transport.playing)
         (play-icon :width 2.97 :height 2.03 :active #'transport.playing))
-      ;; Right-click: record quantize.
-      (box :width 2.97 :on-click |x y r| (toggle! transport.recording)
-        :on-right-click (lambda (event) (open-menu! record-quantize-menu event))
-        (rec-icon :width 2.97 :height 2.03 :active #'transport.recording))
-      (record-target-toggle "titlebar-record-target" 2.97 2.03))))
+      (record-button "titlebar-record" 2.97 2.03))))
+
+;; Overdub, Session Record, loop and roll: equal squares in one tight row.
+(def titlebar-toggles ()
+  (h-stack :key "titlebar-toggles" :gap 0.25 :align :center
+    (overdub-button "titlebar-overdub")
+    (session-record-button "titlebar-session-record")
+    (rail-loop-toggle)
+    (rail-roll-control)))
 
 ;; The scenes panel: the playing scene's name, the viewed bank's pads (one
 ;; "add" pad after the last) and the banks.
@@ -1918,10 +1935,11 @@
             (rail-launch-quantize)
             (bar-cell (rail-scene-transpose))))
     (box :width 0 :flex 1)
-    (bar-group "titlebar-position-group" (list (bar-cell (rail-clock))))
-    (titlebar-playback)
-    (bar-group "titlebar-loop-group" (list (rail-loop-toggle) (rail-roll-control)))
-    (titlebar-scenes)
+    (h-stack :key "titlebar-center" :gap 0.8 :align :center
+      (rail-clock)
+      (titlebar-playback)
+      (titlebar-toggles)
+      (titlebar-scenes))
     (box :width 0 :flex 1)
     (bar-group "titlebar-meter-group" (titlebar-meter-cells))
     (bar-group "titlebar-view-group"
@@ -2038,8 +2056,9 @@
            0.075)
         (material :color col)))))
 
-;; The arrangement's loop switch: the repeat glyph, two arrows chasing each
-;; other. Drawn like the metronome: one shape, a neutral chip while on.
+;; A loop switch: the repeat glyph, two arrows chasing each other. Drawn like
+;; the metronome: one shape, a neutral chip while on. Not the titlebar's (that
+;; is `loop-chip`): alez.spores draws it.
 ;; While looping in session mode (`session` > 0), the pill's border visualizes
 ;; live loop progress clockwise from 12 o'clock using pure `#'` bindings.
 (defwidget loop-icon
@@ -2095,64 +2114,80 @@
            0.06)
         (material :color col)))))
 
-;; Roll mode: a tremolo's three slashes, lit while on. Its chip is the
-;; roll control's (icon and rate share one).
-(defwidget roll-icon
+;; The titlebar's loop switch: `loop-icon`'s glyph on a square like its
+;; neighbors', filled while on. While looping in session mode (`session` > 0)
+;; the square's edge fills clockwise with the loop's progress.
+(defwidget loop-chip
   :width 1 :height 1
-  :paint-margin 0.3
-  :state (active)
+  :paint-margin 0.1
+  :state (active session playing pos loop-start loop-end)
   :shader
-  (let ((col (if (> active 0) :icon-active-fg :icon-fg)))
+  (let ((span (- loop-end loop-start))
+        (looping (* (if (> active 0.5) 1.0 0.0) (if (> session 0.5) 1.0 0.0)))
+        (in-loop (* (if (> playing 0.5) 1.0 0.0)
+                    (if (> span 0.0001) 1.0 0.0)
+                    (if (>= pos loop-start) 1.0 0.0)
+                    (if (<= pos (+ loop-end 0.01)) 1.0 0.0)))
+        (progress (clamp (/ (- pos loop-start) (max span 0.0001)) 0.0 1.0))
+        (ang (mod (+ (atan2 x (* -1.0 y)) 6.2831853) 6.2831853))
+        (t (/ ang 6.2831853))
+        (filled (* (if (> progress 0.001) 1.0 0.0)
+                   (- 1.0 (smoothstep (- progress 0.008) (+ progress 0.008) t))))
+        (square-d (sdf/rounded-rect width height 0.2))
+        (edge-d (- (abs (+ square-d 0.09)) 0.07)))
     (sdf/layer
+      (sdf/fill square-d
+        (material :color (if (> active 0) :control-on-bg :mixer-strip-bg)))
+      (sdf/fill edge-d
+        (material :color (* :control-on-fg (rgba 1 1 1 (* looping (* in-loop (* 0.75 filled)))))))
       (sdf/fill
         (- (sdf/union
-             (sdf/line -0.47 0.39 -0.16 -0.39)
-             (sdf/union (sdf/line -0.16 0.39 0.16 -0.39) (sdf/line 0.16 0.39 0.47 -0.39)))
+             ;; Top run, left to right, from its hook down the left side.
+             (sdf/union
+               (sdf/union (sdf/line -0.47 0.03 -0.47 -0.23) (sdf/line -0.47 -0.23 0.39 -0.23))
+               (sdf/union (sdf/line 0.42 -0.23 0.23 -0.42) (sdf/line 0.42 -0.23 0.23 -0.05)))
+             ;; Bottom run, right to left, from its hook up the right side.
+             (sdf/union
+               (sdf/union (sdf/line 0.47 -0.03 0.47 0.23) (sdf/line 0.47 0.23 -0.39 0.23))
+               (sdf/union (sdf/line -0.42 0.23 -0.23 0.42) (sdf/line -0.42 0.23 -0.23 0.05))))
            0.07)
-        (material :color col)))))
+        (material :color (if (> active 0) :control-on-fg :icon-fg))))))
 
-;; Background + live border visualizer for the titlebar's roll control
-;; (matching `loop-icon`'s rounded pill and clockwise progress border). While a
-;; sequence roll runs (`rolling` > 0), the border races clockwise around the
-;; pill at `grid-beats` (the active roll rate) using pure `#'` bindings.
+;; Roll mode: a tremolo's three slashes, shown while it is off (on, the
+;; square shows the rate).
+(defwidget roll-icon
+  :width 1 :height 1
+  :paint-margin 0.1
+  :shader
+  (sdf/fill
+    (- (sdf/union
+         (sdf/line -0.47 0.36 -0.18 -0.36)
+         (sdf/union (sdf/line -0.15 0.36 0.15 -0.36) (sdf/line 0.18 0.36 0.47 -0.36)))
+       0.08)
+    (material :color :icon-fg)))
+
+;; The roll control's square: filled while roll mode is on or a roll runs.
+;; While one runs, its edge sweeps clockwise once per `grid-beats` (the
+;; active roll rate).
 (defwidget roll-control-bg
   :width 1 :height 1
-  :paint-margin 0.3
+  :paint-margin 0.1
   :state (active rolling playing pos grid-beats)
   :shader
-  (let ((pill-d (sdf/rounded-rect (* 0.96 width) (* 0.92 height) 0.5))
-        (border-d (- (abs (+ pill-d 0.065)) 0.065))
-        (lit-pill (if (> (+ active rolling) 0.5) 1.0 0.0))
-        (fill-col (if (> rolling 0.5)
-                    (mix :mixer-strip-selected-bg :red 0.28)
-                    :mixer-strip-selected-bg))
+  (let ((square-d (sdf/rounded-rect width height 0.2))
+        (edge-d (- (abs (+ square-d 0.09)) 0.07))
+        (lit (if (> (+ active rolling) 0.5) 1.0 0.0))
         (grid (max grid-beats 0.001))
-        (in-roll (* (if (> rolling 0.5) 1.0 0.0)
-                    (if (> playing 0.5) 1.0 0.0)))
+        (in-roll (* (if (> rolling 0.5) 1.0 0.0) (if (> playing 0.5) 1.0 0.0)))
         (progress (/ (mod (max pos 0.0) grid) grid))
-        (x-scale (/ height (max width 0.001)))
-        (ang (mod (+ (atan2 (* x x-scale) (* -1.0 y)) 6.2831853) 6.2831853))
+        (ang (mod (+ (atan2 x (* -1.0 y)) 6.2831853) 6.2831853))
         (t (/ ang 6.2831853))
-        (t-aa 0.008)
-        (filled (* (if (> progress 0.001) 1.0 0.0)
-                   (- 1.0 (smoothstep (- progress t-aa) (+ progress t-aa) t))))
-        (behind (- progress t))
-        (in-head (* (if (>= behind 0.0) 1.0 0.0) (if (<= behind 0.14) 1.0 0.0)))
-        (head-falloff (- 1.0 (/ (clamp behind 0.0 0.14) 0.14)))
-        (head-k (* in-head (* head-falloff head-falloff)))
-        (lit-col (mix :red (rgba 1 0.92 0.88 1) (* 0.45 head-k)))
-        (track-col (* :red (rgba 1 1 1 0.26)))
-        (armed-col (* :red (rgba 1 1 1 0.55)))
-        (border-col (if (> in-roll 0.5) (mix track-col lit-col filled) armed-col)))
+        (filled (- 1.0 (smoothstep (- progress 0.008) (+ progress 0.008) t))))
     (sdf/layer
-      (if (> lit-pill 0.5)
-        (sdf/fill pill-d
-          (material :color fill-col))
-        (rgba 0 0 0 0))
-      (if (> rolling 0.5)
-        (sdf/fill border-d
-          (material :color border-col))
-        (rgba 0 0 0 0)))))
+      (sdf/fill square-d
+        (material :color (if (> lit 0.5) :control-on-bg :mixer-strip-bg)))
+      (sdf/fill edge-d
+        (material :color (* :control-on-fg (rgba 1 1 1 (* in-roll (* 0.75 filled)))))))))
 
 ;; Square on screen (a cell is about twice as tall as it is wide), and
 ;; narrow enough that a full bank (24) fits the row.
@@ -2407,7 +2442,7 @@
                   :color (if selected :fg :fg-muted)
                   :bg :transparent))))))
       (box :key "rail-loop-toggle-box" :debug-name "rail-loop-toggle"
-        :width 3.2 :height 1.3
+        :width chip-width :height chip-height :corner-radius 2
         :capture-pointer true
         :background-color (if session-loop.dragging :mixer-strip-selected-bg '(rgba 0 0 0 0))
         :on-mouse-down (lambda (event) (loop-button-down event))
@@ -2415,10 +2450,10 @@
         :on-mouse-up (lambda (event) (loop-button-up event))
         (if session-loop.dragging
           (label (session-loop-label)
-            :font-size 10 :width :fill :height :fill
+            :font-size 8 :width :fill :height :fill
             :h-align :center :v-align :center
             :color :fg :bg :transparent)
-          (loop-icon :width 3.2 :height 1.3
+          (loop-chip :width chip-width :height chip-height
             :active #'song.loop
             :session (if (tabs/seq-arrangement-view?) 0 #'song.manual-latch)
             :playing #'transport.playing
@@ -2426,41 +2461,32 @@
             :loop-start #'song.loop-start
             :loop-end #'song.loop-end))))))
 
-;; Roll: the switch and its rate in one cell, lit while on and with a live
-;; border sweeping at the roll subdivision while a roll runs. Plain click on
-;; the icon toggles roll mode; plain drag on the rate changes roll timing;
-;; Shift+hold on either runs a momentary sequence roll and drags the roll
-;; timing live until release (restoring the pre-click rate on release).
+;; Roll: one square, slashes while off and the rate while on. Click toggles
+;; roll mode; a drag changes the rate; Shift+hold runs a momentary sequence
+;; roll whose rate a drag changes until release (which restores it).
 (def rail-roll-control ()
   (subtree :key "rail-roll-toggle"
-    (box :key "rail-roll-control" :height 1.35
+    (box :key "rail-roll-control" :debug-name "rail-roll-toggle"
+      :width chip-width :height chip-height
+      :capture-pointer true
+      :on-mouse-down (lambda (event) (roll-button-down event))
+      :on-drag (lambda (event) (roll-button-drag event))
+      :on-mouse-up (lambda (event) (roll-button-up event))
       :background "roll-control-bg"
       :active #'transport.roll-mode
       :rolling #'transport.sequence-rolling
       :playing #'transport.playing
       :pos #'song.position
       :grid-beats (roll-rate-beats (roll-displayed-rate))
-      (h-stack :gap 0 :align :center
-        (box :key "rail-roll-toggle-box" :debug-name "rail-roll-toggle"
-          :width 2.8 :height 1.3
-          :capture-pointer true
-          :on-mouse-down (lambda (event) (roll-button-down event))
-          :on-drag (lambda (event) (roll-button-drag event))
-          :on-mouse-up (lambda (event) (roll-button-up event))
-          (roll-icon :width 2.8 :height 1.3
-            :active (if transport.sequence-rolling 1 #'transport.roll-mode)))
-        (box :key "rail-roll-rate-box" :debug-name "rail-roll-rate"
-          :width 3.2 :height 1.2
-          :capture-pointer true
-          :on-mouse-down (lambda (event) (roll-rate-down event))
-          :on-drag (lambda (event) (roll-button-drag event))
-          :on-mouse-up (lambda (event) (roll-button-up event))
+      (let ((on (or transport.roll-mode transport.sequence-rolling)))
+        (if (or on roll-hold.dragged)
           (label (roll-displayed-rate)
-            :font-size 12 :width :fill :height :fill
+            :debug-name "rail-roll-rate"
+            :font-size (if (> (len (roll-displayed-rate)) 2) 8 10)
+            :width :fill :height :fill
             :h-align :center :v-align :center
-            :color (if (or transport.roll-mode transport.sequence-rolling) :fg :fg-muted)
-            :bg :transparent))
-        (box :width 0.3)))))
+            :color (if on :control-on-fg :icon-fg) :bg :transparent)
+          (roll-icon :width chip-width :height chip-height))))))
 
 (def rail-clock ()
   (subtree :key "rail-clock"

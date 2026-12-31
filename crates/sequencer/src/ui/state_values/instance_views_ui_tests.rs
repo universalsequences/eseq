@@ -77,6 +77,8 @@ fn buffer_keys(editor: &Editor, name: &str) -> Vec<String> {
 fn instance_views_get_buffers_and_tabs_that_follow_the_instance_lifecycle() {
     sequencer::lisp_host::clear_kind_registry();
     let mut editor = full_grid_editor_for_scroll_tests();
+    // With the views rail (the default) instances are views, not tabs.
+    use_classic_layout(&mut editor);
     sequencer::lisp_host::register_def_kind_native(editor.runtime_mut());
     eval(&mut editor, VIEW_SOURCE);
 
