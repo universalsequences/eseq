@@ -88,6 +88,19 @@ impl App {
                 insert_unique(&mut bus_outputs[index], target);
             }
         }
+        // A pool voice moves to the bus of whichever combo claims it, at a
+        // time only the sequencers know. Plan for every combo bus it could
+        // reach so the move never changes the export's latency.
+        let combo_buses: Vec<_> = self.instances.voice_pool.combos.iter()
+            .map(|combo| BusId(combo.bus))
+            .filter(|bus| sources.buses.iter().any(|(id, _)| id == bus))
+            .collect();
+        for (track, _) in self.pool_voice_tracks() {
+            let Some(outputs) = track_outputs.get_mut(track) else { continue };
+            for bus in &combo_buses {
+                insert_unique(outputs, TrackOutput::Bus(*bus));
+            }
+        }
         let plan = fixed_plan(&sources, &track_outputs, &sends, &bus_outputs)?;
         plan.validate_bounce()?;
         self.graph.bounce_latency = Some(FixedBounceLatency {

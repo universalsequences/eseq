@@ -45,11 +45,11 @@ pub const SEQ_EMIT_CONTROL_DOCS: &str =
      an unknown track or group reports a host error and applies nothing.";
 pub const SEQ_EMIT_CONTROL_KEYWORDS: &[&str] = &[":op", ":track", ":group", ":at", ":dur"];
 pub const SEQ_EMIT_SLICE_SIGNATURE: &str =
-    "(seq-emit-slice :track t :clip id :at offset-beats :offset frames :len frames :dur beats :rate ratio :pitch semitones :gain g :fade ms | (in-ms out-ms))";
+    "(seq-emit-slice :track t :clip id :at offset-beats :offset frames :len frames :dur beats :rate ratio :pitch semitones :gain g :fade ms | (in-ms out-ms) :combo c :voice key)";
 pub const SEQ_EMIT_SLICE_DOCS: &str =
-    "Emit a slice of an audio clip from a generator :tick: :track's player starts it on the exact sample :at lands on, with no sampler. :clip is one of the track's clips (audio-clip-create / audio-clip-ensure); its source must be loaded (audio-clip-preload). :offset is where the slice starts, in source frames from the clip's start (default 0); :len is its length in source frames (default: to the clip's end). :dur caps how long it sounds, in beats. :rate is the playback speed (1 = the source's own, negative = backwards from the slice's end) and :pitch transposes in semitones; both repitch, neither time-stretches. :gain is linear. :fade is the fade at each edge in milliseconds (default 2), or a list (in out); 0 is a hard cut. Slices overlap freely, up to 16 per track.";
+    "Emit a slice of an audio clip from a generator :tick: :track's player starts it on the exact sample :at lands on, with no sampler. :clip is one of the track's clips (audio-clip-create / audio-clip-ensure); its source must be loaded (audio-clip-preload). :offset is where the slice starts, in source frames from the clip's start (default 0); :len is its length in source frames (default: to the clip's end). :dur caps how long it sounds, in beats. :rate is the playback speed (1 = the source's own, negative = backwards from the slice's end) and :pitch transposes in semitones; both repitch, neither time-stretches. :gain is linear. :fade is the fade at each edge in milliseconds (default 2), or a list (in out); 0 is a hard cut. Slices overlap freely, up to 16 per track. With :combo (a combo's id or name, combo-ensure) the slice plays on a voice of the project's voice pool instead of on :track, which then only names the clip's owner: the chop :voice names (a keyword, string or number; default: the clip) claims a hidden pool track of its own, routed into the combo's submix bus, so each chop of a combo has its own mixer strip (combo-voice-set!). More of the same chop plays on the voice it has. A one-shot's voice returns to the pool when it ends; with every voice busy the oldest (or quietest, voice-pool-ensure :steal) one-shot is cut and its voice taken; voices held with combo-hold are never taken.";
 pub const SEQ_EMIT_SLICE_KEYWORDS: &[&str] = &[
-    ":track", ":clip", ":at", ":offset", ":len", ":dur", ":rate", ":pitch", ":gain", ":fade",
+    ":track", ":clip", ":at", ":offset", ":len", ":dur", ":rate", ":pitch", ":gain", ":fade", ":combo", ":voice",
 ];
 
 /// Install the `defscene` lowering targets (`__defscene-register`,
@@ -1088,6 +1088,7 @@ pub(in crate::lisp_host) fn register_sequencer_natives_with_accumulators(
 
     let _ = install_runtime_globals(runtime, &context, &metadata, &[]);
     register_scene_slot_natives(runtime, Arc::clone(&state));
+    super::voice_pool_natives::register_voice_pool_natives(runtime, Arc::clone(&state));
 
     // `def-sequencer` is a plain variadic builtin (NOT a macro): eseqlisp macros are
     // fixed-arity with no unquote-splicing, and builtins already receive variadic
@@ -3693,6 +3694,8 @@ pub(in crate::lisp_host) fn build_seq_emit_slice(
     let mut pitch = 0.0f64;
     let mut gain = 1.0f32;
     let mut fades = (DEFAULT_SLICE_FADE_SECONDS, DEFAULT_SLICE_FADE_SECONDS);
+    let mut combo: Option<crate::generator::ComboRef> = None;
+    let mut voice_key: Option<String> = None;
     let number = |value: &EValue, key: &str| match value {
         EValue::Number(value) if value.is_finite() => Ok(*value),
         _ => Err(format!("seq-emit-slice :{key} expects a number")),
@@ -3763,6 +3766,13 @@ pub(in crate::lisp_host) fn build_seq_emit_slice(
                     }
                 };
             }
+            // nil is "none" for both, so a caller can pass a chop's
+            // optional combo straight through.
+            "combo" | "voice" if matches!(value, EValue::Nil) => {}
+            "combo" => combo = Some(combo_ref(value).map_err(|error| format!("seq-emit-slice :combo {error}"))?),
+            "voice" => {
+                voice_key = Some(voice_key_of(value).map_err(|error| format!("seq-emit-slice :voice {error}"))?)
+            }
             other => return Err(format!("seq-emit-slice unknown key :{other}")),
         }
         idx += 1;
@@ -3772,6 +3782,15 @@ pub(in crate::lisp_host) fn build_seq_emit_slice(
     };
     let Some(clip) = clip else {
         return Err("seq-emit-slice requires :clip".to_string());
+    };
+    let voice = match (combo, voice_key) {
+        (Some(combo), key) => Some(crate::generator::SliceVoiceTarget {
+            combo,
+            // Each clip is a chop of its own unless the caller names them.
+            key: key.unwrap_or_else(|| format!("clip-{clip}")),
+        }),
+        (None, Some(_)) => return Err("seq-emit-slice :voice needs a :combo".to_string()),
+        (None, None) => None,
     };
     Ok(crate::generator::EmittedSlice {
         track,
@@ -3784,7 +3803,35 @@ pub(in crate::lisp_host) fn build_seq_emit_slice(
         gain,
         fade_in_seconds: fades.0,
         fade_out_seconds: fades.1,
+        voice,
     })
+}
+
+/// A combo argument: its id, or its name.
+pub(in crate::lisp_host) fn combo_ref(value: &EValue) -> Result<crate::generator::ComboRef, String> {
+    match value {
+        EValue::Number(id) if id.is_finite() && *id >= 1.0 && id.fract() == 0.0 => {
+            Ok(crate::generator::ComboRef::Id(*id as u64))
+        }
+        EValue::String(name) | EValue::Keyword(name) | EValue::Symbol(name)
+            if !name.trim_start_matches(':').is_empty() =>
+        {
+            Ok(crate::generator::ComboRef::Name(name.trim_start_matches(':').to_string()))
+        }
+        _ => Err("expects a combo id or name".to_string()),
+    }
+}
+
+/// A voice key: a keyword, string or whole number, compared as text
+/// (`:vocals`, "vocals" and 3 / "3" each name one chop).
+pub(in crate::lisp_host) fn voice_key_of(value: &EValue) -> Result<String, String> {
+    match value {
+        EValue::Number(number) if number.is_finite() && number.fract() == 0.0 => Ok(format!("{}", *number as i64)),
+        EValue::String(key) | EValue::Keyword(key) | EValue::Symbol(key) if !key.trim_start_matches(':').is_empty() => {
+            Ok(key.trim_start_matches(':').to_string())
+        }
+        _ => Err("expects a keyword, string or whole number".to_string()),
+    }
 }
 
 /// A boolean keyword value with eseqlisp's own truthiness (`if`): nil,

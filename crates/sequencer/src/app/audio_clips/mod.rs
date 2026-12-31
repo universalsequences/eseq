@@ -1033,8 +1033,14 @@ impl App {
         self.state.audio_player_slots().set_track_slots(players.iter().map(|&(track, slot, _)| (track, slot)));
         for &(_, slot, track_id) in &players {
             let missing = self.audio_players.slice_report(slot).and_then(|report| report.take_missing());
+            // A pool voice plays other tracks' clips
+            // (docs/voice-pool-spec.md): the clip it missed is its owner's.
             let source = missing
-                .and_then(|clip| self.audio_clips.store.get(track_id, AudioClipId(clip)))
+                .and_then(|clip| {
+                    std::iter::once(track_id)
+                        .chain(players.iter().map(|&(_, _, other)| other))
+                        .find_map(|owner| self.audio_clips.store.get(owner, AudioClipId(clip)))
+                })
                 .map(|clip| clip.source.clone());
             if let Some(source) = source.filter(|source| !self.audio_clips.failed_sources.contains(source)) {
                 self.audio_clips.request_decode(&source);

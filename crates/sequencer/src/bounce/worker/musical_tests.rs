@@ -577,6 +577,96 @@ fn a_slice_sequencer_plays_its_clip_slices_in_the_export() {
     assert_eq!(runs, expected);
 }
 
+/// docs/voice-pool-spec.md: a sequencer plays the chops of a combo on pool
+/// voices. Each chop has a strip of its own (the drums' fader is down, the
+/// vocals are muted from the third beat) and every voice feeds the combo's
+/// bus: with the bus muted the combo is silent and a slice played straight
+/// on the clip's track is not.
+#[test]
+fn a_combo_plays_its_chops_on_pool_voices_with_their_own_strips_through_its_bus() {
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let project_with = |bus_muted: bool| {
+        let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+        let engine = &owner.0;
+        let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+            engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+        app.graph_controller().add_empty_track().unwrap();
+        let track = app.add_audio_track().unwrap();
+        app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+        let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+        assert_eq!(app.voice_pool_ensure_recorded(2, None, None).unwrap(), 2);
+        app.combo_ensure_recorded("verse", None).unwrap();
+        if bus_muted {
+            let bus = app.combo_named("verse").unwrap().bus;
+            app.buses.iter_mut().find(|channel| channel.id.0 == bus).unwrap().mute = true;
+        }
+        // Every beat: a tenth of a second of drums, half a beat later a
+        // twentieth of vocals, and a fortieth straight on the clip's track.
+        app.state.set_scratch_source(format!(
+            "(def-sequencer \"verse\" :resolution :4 \
+               :tick (do \
+                 (combo-voice-set! \"verse\" :drums :level 0.5) \
+                 (combo-voice-set! \"verse\" :vocals :mute (>= (gen-tick) 2)) \
+                 (seq-emit-slice :track {track} :clip {clip} :combo \"verse\" :voice :drums :len 4800 :fade 0) \
+                 (seq-emit-slice :track {track} :clip {clip} :combo \"verse\" :voice :vocals :at 0.5 :len 2400 :fade 0) \
+                 (seq-emit-slice :track {track} :clip {clip} :at 0.75 :len 1200 :fade 0)))\n",
+            clip = clip.0
+        ));
+        app.capture_project("combo-export").unwrap()
+    };
+    let runs_of = |audio: &[f32]| {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (index, frame) in audio.chunks_exact(2).enumerate() {
+            // A muted strip ramps down to a residue far below any signal.
+            if peak(frame) < 1e-6 {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((_, end)) if *end == index => *end = index + 1,
+                _ => runs.push((index, index + 1)),
+            }
+        }
+        runs
+    };
+    let direct = |beat: usize| (beat * FRAMES_PER_BEAT + 18_000, beat * FRAMES_PER_BEAT + 19_200);
+
+    let audio = render(folder.path(), "combo", &project_with(false), None, 0.0);
+    let mut expected = Vec::new();
+    for beat in 0..4 {
+        let start = beat * FRAMES_PER_BEAT;
+        expected.push((start, start + 4_800));
+        if beat < 2 {
+            expected.push((start + 12_000, start + 14_400));
+        }
+        expected.push(direct(beat));
+    }
+    assert_eq!(runs_of(&audio), expected);
+    // The drums' strip is at half the fader, the vocals' at unity: the same
+    // source, the same bus, two levels.
+    let drums = peak(&audio[100 * 2..4_000 * 2]);
+    let vocals = peak(&audio[12_100 * 2..14_000 * 2]);
+    let ratio = crate::mixer_volume::fader_to_gain(0.5)
+        / crate::mixer_volume::fader_to_gain(crate::mixer_volume::default_fader());
+    assert!(vocals > 0.1, "the vocals sound: {vocals}");
+    assert!((drums / vocals - ratio).abs() < 1e-3, "drums {drums}, vocals {vocals}, fader ratio {ratio}");
+
+    // The combo's bus muted: its voices are silent, the track is not.
+    let audio = render(folder.path(), "combo-bus-muted", &project_with(true), None, 0.0);
+    assert_eq!(runs_of(&audio), (0..4).map(direct).collect::<Vec<_>>());
+}
+
 /// The slices of a sculpted clip export as edited: the worker waits for the
 /// clip's edit render before the first block, where the live app would land
 /// it a few frames later.

@@ -59,6 +59,7 @@ mod sample_import;
 mod samples;
 pub(crate) mod sampler_retarget;
 pub(crate) mod audio_clips;
+pub(crate) mod voice_pool;
 mod sampler_slices;
 mod scenes;
 pub(crate) use scenes::clear_scene_cell_command;

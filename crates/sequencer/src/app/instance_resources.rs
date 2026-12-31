@@ -160,7 +160,7 @@ impl App {
 
     /// Run `apply` (several recorded edits) as one undo entry labelled
     /// `label`; on error, roll history and model back to before it.
-    fn compose_recorded<T>(
+    pub(super) fn compose_recorded<T>(
         &mut self,
         label: &'static str,
         apply: impl FnOnce(&mut App) -> Result<T, String>,

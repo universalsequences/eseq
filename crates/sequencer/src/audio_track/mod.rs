@@ -52,6 +52,7 @@ use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionSha
 
 pub mod session;
 pub mod slices;
+pub mod voice_pool;
 pub use slices::{
     ActiveSliceHead, SliceHeadsCell, SliceReport, SliceStart, MAX_REPORTED_SLICE_HEADS,
     MAX_SLICE_VOICES,
@@ -969,6 +970,9 @@ pub struct AudioTrackSlot {
     slice_report: SliceReport,
     /// `AudioSlotRegistry::slices_playing`.
     slices_playing: *const AtomicBool,
+    /// The registry itself: a pool voice reads the session clips of the
+    /// slot that owns the clip it plays (`SliceStart::source_slot`).
+    registry: *const AudioSlotRegistry,
     /// The render timeline (`AudioSlotRegistry::clock`).
     clock: *const SessionClock,
     song: *const SongPositionShared,
@@ -1095,7 +1099,13 @@ unsafe extern "C" fn region_player_process(
         &mut player.slices,
         &slot.slices,
         &slot.slice_report,
-        session,
+        // SAFETY: sessions are retired on one list and freed only once the
+        // rendered counter passes the swap, so another slot's snapshot
+        // lives through this block exactly as this slot's does.
+        |source_slot| match source_slot {
+            0 => session,
+            other => slot.registry.as_ref().and_then(|registry| registry.session_of_slot(other as usize - 1)),
+        },
         slot.slices_playing.as_ref().is_some_and(|playing| playing.load(Ordering::Relaxed)),
         block_start,
         host_rate,
@@ -1297,6 +1307,7 @@ impl AudioTrackPlayers {
             slices: crossbeam_queue::ArrayQueue::new(slices::SLICE_QUEUE_CAPACITY),
             slice_report: SliceReport::default(),
             slices_playing: &registry.slices_playing as *const AtomicBool,
+            registry: registry as *const AudioSlotRegistry,
             clock: &registry.clock as *const SessionClock,
             song: song as *const SongPositionShared,
             rendered: rendered as *const AtomicU64,
@@ -1471,6 +1482,8 @@ pub struct AudioSlotRegistry {
     /// The transport as the slice voices see it: the callback publishes it
     /// every block, whatever the render is for.
     slices_playing: AtomicBool,
+    /// The slice voice pool and its combos (docs/voice-pool-spec.md).
+    pub pool: voice_pool::VoicePool,
 }
 
 /// More than `MAX_TRACKS`: a deleted track's slot is not reused.
@@ -1485,6 +1498,7 @@ impl Default for AudioSlotRegistry {
             board: AudioClipBoard::default(),
             track_slots: (0..crate::sequencer::MAX_TRACKS).map(|_| AtomicU32::new(0)).collect(),
             slices_playing: AtomicBool::new(false),
+            pool: voice_pool::VoicePool::default(),
         }
     }
 }
@@ -1516,6 +1530,37 @@ impl AudioSlotRegistry {
     /// Whether `track` is an audio track with a player.
     pub fn track_has_slot(&self, track: usize) -> bool {
         self.track_slots.get(track).is_some_and(|slot| slot.load(Ordering::Acquire) != 0)
+    }
+
+    /// `track`'s slot plus one, 0 for a track that is not an audio track:
+    /// what a slice played elsewhere names its clip's owner by
+    /// (`SliceStart::source_slot`).
+    pub fn track_source_slot(&self, track: usize) -> u32 {
+        self.track_slots.get(track).map_or(0, |slot| slot.load(Ordering::Acquire))
+    }
+
+    fn slot_ref(&self, slot: usize) -> Option<&AudioTrackSlot> {
+        if slot >= self.len.load(Ordering::Acquire).min(MAX_AUDIO_SLOTS) {
+            return None;
+        }
+        // SAFETY: slots are never freed (`Drop for AudioTrackPlayers`).
+        unsafe { self.slots[slot].load(Ordering::Acquire).as_ref() }
+    }
+
+    /// The session clips slot `slot` plays now (audio thread: see the
+    /// lifetime note in `region_player_process`).
+    unsafe fn session_of_slot<'a>(&self, slot: usize) -> Option<&'a AudioSessionPlayback> {
+        self.slot_ref(slot)?.session.load(Ordering::Acquire).as_ref()
+    }
+
+    /// What `track`'s slice voices last reported, for the voice pool.
+    pub fn slice_activity(&self, track: usize) -> voice_pool::VoiceActivity {
+        let slot = self.track_source_slot(track);
+        let report = (slot != 0).then(|| self.slot_ref(slot as usize - 1)).flatten().map(|slot| &slot.slice_report);
+        report.map_or_else(Default::default, |report| {
+            let (sounding, level) = report.activity();
+            voice_pool::VoiceActivity { sounding, level }
+        })
     }
 
     /// The callback's per-block transport report to the slice voices.

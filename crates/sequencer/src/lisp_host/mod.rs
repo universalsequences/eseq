@@ -153,6 +153,7 @@ pub use eseq::modal_patch::{
     CIRC_PLATE_NATIVE, MESH_NATIVE, NEAREST_NATIVE, READ_DATA_NATIVE, SOLVE_NATIVE,
 };
 pub use eseq::sequencer_natives::*;
+pub use eseq::voice_pool_natives::*;
 
 pub use editor_flow::*;
 use native_arg_parsing::*;

@@ -3383,22 +3383,25 @@ fn feed_track_output_reads(
 /// Resolve an emitted slice against its clip as the board holds it now: the
 /// clip's start is the slice's origin, its end bounds it, and its gain and
 /// transpose apply. Fails when `track` is not an audio track or has no such
-/// clip.
+/// clip. Returns the track that plays it: `track` itself, or for a slice
+/// emitted into a combo the pool voice its chop claims
+/// (docs/voice-pool-spec.md).
 fn resolve_slice(
     state: &SequencerState,
     emission: &crate::generator::SliceEmission,
-) -> Result<crate::audio_track::SliceStart, String> {
+    host_rate: f64,
+) -> Result<(usize, crate::audio_track::SliceStart), String> {
     let slice = &emission.slice;
     let slots = state.audio_player_slots();
     if !slots.track_has_slot(slice.track) {
         return Err(format!("seq-emit-slice: track {} is not an audio track", slice.track));
     }
-    slots
+    let (mut start, source) = slots
         .board
         .with_clip(slice.track, slice.clip, |clip| {
             let start_frame = clip.start_frame as f64 + slice.source_offset_frames;
             let end = clip.loop_end as f64;
-            crate::audio_track::SliceStart {
+            let start = crate::audio_track::SliceStart {
                 sample_time: emission.sample_time,
                 clip: slice.clip,
                 start_frame,
@@ -3413,9 +3416,52 @@ fn resolve_slice(
                 gain: slice.gain * 10f32.powf(clip.gain_db / 20.0),
                 fade_in_seconds: slice.fade_in_seconds,
                 fade_out_seconds: slice.fade_out_seconds,
-            }
+                source_slot: 0,
+                cut: false,
+            };
+            (start, clip.source.clone())
         })
-        .ok_or_else(|| format!("seq-emit-slice: track {} has no clip {}", slice.track, slice.clip))
+        .ok_or_else(|| format!("seq-emit-slice: track {} has no clip {}", slice.track, slice.clip))?;
+    let Some(voice) = &slice.voice else {
+        return Ok((slice.track, start));
+    };
+    let combo = match &voice.combo {
+        crate::generator::ComboRef::Id(id) => *id,
+        crate::generator::ComboRef::Name(name) => slots
+            .pool
+            .combo_named(name)
+            .ok_or_else(|| format!("seq-emit-slice: there is no combo \"{name}\" (combo-ensure)"))?,
+    };
+    // When the slice is over, where that can be told: its `:dur`, else its
+    // span at its rate once the source is decoded. The pool frees a
+    // one-shot's voice for anything that starts after it.
+    let span_frames = slots.board.source_info(&source).and_then(|(source_rate, frames)| {
+        let limit = if start.limit_frame > 0.0 { start.limit_frame.min(frames as f64) } else { frames as f64 };
+        let span = if start.frames > 0.0 { start.frames.min(limit - start.start_frame) } else { limit - start.start_frame };
+        let step = f64::from(start.rate.abs()) * f64::from(source_rate.max(1)) / host_rate.max(1.0);
+        (span > 0.0 && step > 1e-6).then(|| (span / step).ceil() as u64)
+    });
+    let host_frames = match (span_frames, start.max_host_frames) {
+        (Some(span), 0) => Some(span),
+        (Some(span), cap) => Some(span.min(cap)),
+        (None, 0) => None,
+        (None, cap) => Some(cap),
+    };
+    let claim = slots
+        .pool
+        .claim(
+            combo,
+            &voice.key,
+            start.sample_time,
+            host_frames.map(|frames| start.sample_time.saturating_add(frames)),
+            state.audio_rendered_sample(),
+            |track| slots.slice_activity(track),
+        )
+        .map_err(|error| format!("seq-emit-slice: {error}"))?;
+    // The voice reads the clip from the slot of the track that owns it.
+    start.source_slot = if claim.track == slice.track { 0 } else { slots.track_source_slot(slice.track) };
+    start.cut = claim.cut;
+    Ok((claim.track, start))
 }
 
 /// Re-enqueue the graph emissions a mid-play resync cleared with the queue
@@ -3710,13 +3756,14 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
             if parked_generators.contains(&emission.generator_id) {
                 continue;
             }
-            match resolve_slice(state, &emission) {
-                Ok(slice) => {
+            let host_rate = samples_per_quarter * f64::from(snapshot.transport.bpm) / 60.0;
+            match resolve_slice(state, &emission, host_rate) {
+                Ok((track, slice)) => {
                     let event = ScheduledEvent {
                         audition_generation: 0,
                         pattern_epoch,
                         sample_time: emission.sample_time,
-                        kind: ScheduledEventKind::AudioSlice { track: emission.slice.track, slice },
+                        kind: ScheduledEventKind::AudioSlice { track, slice },
                     };
                     if queue.push(event).is_err() {
                         slice_queue_full = true;

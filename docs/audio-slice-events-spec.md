@@ -137,8 +137,9 @@ region player node               SliceVoice          (starts on sample_time)
 - No per-slice pan, choke groups or voice-pool size setting.
 - Processes and accumulators do not act on slice index, offset or length
   yet; a `:tick` computes them.
-- No combo or submix primitives. A chop (§5) still names a clip id on a
-  track the package built, not a content hash.
+- No combo or submix primitives in this step: they are step 2,
+  docs/voice-pool-spec.md. A chop (§5) still names a clip id on a track
+  the package built, not a content hash.
 
 ## 5. Chops (`eseq.chop`)
 

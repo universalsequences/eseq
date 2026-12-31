@@ -4702,6 +4702,125 @@
         });
     }
 
+    /// docs/voice-pool-spec.md §2: a slice emitted into a combo plays on a
+    /// pool voice claimed for its chop, reading the clip from the track
+    /// that owns it. Chops of one combo get a voice each, more of a chop
+    /// plays on the voice it has, and with the pool full the oldest
+    /// one-shot is cut for the next chop.
+    #[test]
+    fn slices_emitted_into_a_combo_claim_pool_voices() {
+        use crate::audio_track::voice_pool::{ComboConfig, PoolVoiceConfig, StealPolicy};
+        run_with_scheduler_stack(|| {
+            let effects = || (0..4).map(|_| default_empty_effect_chain()).collect::<Vec<_>>();
+            let state = Arc::new(SequencerState::new(4, effects()));
+            // Track 1 holds the clips (slot 0); tracks 2 and 3 are the pool.
+            let slots = state.audio_player_slots();
+            slots.set_track_slots([(1, 0), (2, 1), (3, 2)]);
+            slots.board.add_pending(1, 5, "samples/stem.wav", "Verse", None);
+            slots.board.edit(5, |clip| clip.loop_end = 48_000);
+            slots.pool.configure(
+                &[PoolVoiceConfig { track: 2, track_id: 20 }, PoolVoiceConfig { track: 3, track_id: 30 }],
+                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4 }],
+                StealPolicy::Oldest,
+            );
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(); 4],
+                vec![EffectDescriptor::builtin_sampler(); 4],
+                0,
+                0,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "combo"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do
+                             (seq-emit-slice :track 1 :clip 5 :combo "verse" :voice :drums :len 4800)
+                             (seq-emit-slice :track 1 :clip 5 :combo 1 :voice :vocals :at 0.1)
+                             (seq-emit-slice :track 1 :clip 5 :combo 1 :voice "drums" :at 0.2 :len 4800)
+                             (seq-emit-slice :track 1 :clip 5 :combo 1 :voice 3 :at 0.3)
+                             (seq-emit-slice :track 1 :clip 5 :at 0.4))))
+                       (__register-sequencer "nowhere"
+                         :resolution :4
+                         :tick (lambda () (seq-emit-slice :track 1 :clip 5 :combo "bridge")))"#,
+                )
+                .expect("register combo generators");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler.generator_runtime.sync_definitions(&scratch.sequencer_defs(), 0.0);
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<32>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                24_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let mut slices = Vec::new();
+            while let Some(event) = queue.pop_owned() {
+                if let ScheduledEventKind::AudioSlice { track, slice } = event.kind {
+                    slices.push((track, slice.sample_time, slice.source_slot, slice.cut));
+                }
+            }
+            assert_eq!(
+                slices,
+                vec![
+                    // Drums take the first voice; the clip is read from its
+                    // owner's slot (slot 0, named as 1).
+                    (2, 0, 1, false),
+                    // Vocals: a chop of its own, the second voice.
+                    (3, 2_400, 1, false),
+                    // More drums: the voice the chop already has.
+                    (2, 4_800, 1, false),
+                    // A third chop with both voices sounding: the oldest
+                    // (drums) is cut for it.
+                    (2, 7_200, 1, true),
+                    // No :combo: on its own track, from its own slot.
+                    (1, 9_600, 0, false),
+                ]
+            );
+            // The claims ran ahead of the audio: the drums keep their
+            // voice's strip until the slice that cuts them starts.
+            let pool = slots.pool.snapshot(0, |track| slots.slice_activity(track));
+            assert_eq!(pool.voice_of(1, "drums").map(|voice| voice.track), Some(2));
+            assert_eq!(pool.voice_of(1, "vocals").map(|voice| voice.track), Some(3));
+            let pool = slots.pool.snapshot(7_200, |track| slots.slice_activity(track));
+            assert_eq!(pool.voice_of(1, "3").map(|voice| voice.track), Some(2));
+            assert_eq!(pool.voice_of(1, "drums"), None);
+            assert_eq!(pool.stolen, 1);
+
+            let errors: Vec<(String, String)> = state
+                .drain_generator_tick_errors()
+                .into_iter()
+                .map(|notice| (notice.name, notice.error))
+                .collect();
+            assert_eq!(
+                errors,
+                vec![(
+                    "nowhere".to_string(),
+                    "seq-emit-slice: there is no combo \"bridge\" (combo-ensure)".to_string()
+                )]
+            );
+        });
+    }
+
     /// docs/jaki-plock-spec.md §3 fixture: track 0 is a sampler (speed
     /// p-locked to 0.5 on every step) through a Filter in fx slot 1 (mode
     /// p-locked to 1). A `:4` generator emits, each beat, one hit carrying

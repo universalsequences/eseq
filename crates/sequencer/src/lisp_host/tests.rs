@@ -6780,6 +6780,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 gain: 1.0,
                 fade_in_seconds: 0.002,
                 fade_out_seconds: 0.002,
+                voice: None,
             }
         );
         assert_eq!(
@@ -6796,6 +6797,7 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                 gain: 0.5,
                 fade_in_seconds: 0.001,
                 fade_out_seconds: 0.02,
+                voice: None,
             }
         );
         assert_eq!((slices[2].fade_in_seconds, slices[2].fade_out_seconds), (0.0, 0.0));

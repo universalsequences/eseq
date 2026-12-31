@@ -1124,6 +1124,7 @@
          (pan       :number :range (-1 1) :set set-track-pan)
          (soloed    :bool   :set set-track-soloed)
          (collapsed :bool   :set set-track-collapsed :doc "Lane collapsed in the sequencer")
+         (pool-voice :bool  :doc "A hidden track of the slice voice pool (voice-pool): a combo's chops play on it; the track lists leave it out")
          (playhead  :int    :doc "The playing step, -1 while stopped")
          (triggered :bool   :doc "Lit for a moment after each trigger, however it was played (a pad's pad.triggered)")
          (playhead-page :int :doc "The 16-step page the playhead is on (playhead / 16), -1 while stopped")

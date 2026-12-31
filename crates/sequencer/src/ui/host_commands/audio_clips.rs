@@ -1271,6 +1271,8 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
                     gain: gain * 10f32.powf(clip.gain_db / 20.0),
                     fade_in_seconds: fade_s,
                     fade_out_seconds: fade_s,
+                    source_slot: 0,
+                    cut: false,
                 };
                 (slice, clip.source.clone())
             });

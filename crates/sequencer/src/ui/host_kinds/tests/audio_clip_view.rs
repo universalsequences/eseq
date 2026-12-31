@@ -246,6 +246,8 @@ fn the_clip_view_keeps_its_waveform_while_the_clip_plays() {
             fade_in_seconds: 0.002,
             fade_out_seconds: 0.002,
             audition: false,
+            source_slot: 0,
+            cut: false,
         },
     );
     assert!(pushed, "slice should enqueue onto audio track slot");

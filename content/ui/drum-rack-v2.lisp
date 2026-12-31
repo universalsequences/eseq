@@ -132,7 +132,9 @@
         (let ((hit (first (filter (lambda (ga) (= (get ga :anchor) (track-order t))) anchored))))
           (if hit
             (append acc (list (group-item hit)))
-            (if (or t.group (and t.collapsed (not collapsed-tracks))
+            ;; A voice pool's tracks are hidden: combos play on them
+            ;; (docs/voice-pool-spec.md).
+            (if (or t.group t.pool-voice (and t.collapsed (not collapsed-tracks))
                     (not (track-used-in-bank? t viewed)))
               acc
               (append acc (list (dict :kind "track" :track t :viewed viewed))))))
