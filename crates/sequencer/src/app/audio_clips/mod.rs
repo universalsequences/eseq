@@ -240,6 +240,9 @@ pub struct AudioClipRuntime {
     /// lengths were last published at.
     sources_landed: u64,
     source_infos_published: Option<u64>,
+    /// (store revision, decodes landed) the decoded sources were last
+    /// checked against the clips at ([`App::release_unreferenced_clip_audio`]).
+    sources_swept: Option<(u64, u64)>,
     analyses_landed: u64,
     source_onsets_published: Option<u64>,
     /// Freshly decoded sources' mixdowns, to queue for analysis; then the
@@ -294,6 +297,7 @@ impl Default for AudioClipRuntime {
             indexed: None,
             sources_landed: 0,
             source_infos_published: None,
+            sources_swept: None,
             analyses_landed: 0,
             source_onsets_published: None,
             clipboard: None,
@@ -997,6 +1001,58 @@ impl App {
         Ok(())
     }
 
+    /// Let go of decoded audio no clip names any more (spec §8: a source
+    /// is kept while a clip names it). Deleting a clip used to leave its
+    /// source decoded until the next project load, so a session that kept
+    /// swapping stems in and out only ever grew. Runs when the clips or the
+    /// decoded set changed; a decode that lands after its last clip went is
+    /// caught the same way. A source the whole-clip clipboard, the slice
+    /// clipboard or the staged stamp still names is kept. The region
+    /// players hold their own references and drop them when the track is
+    /// republished without the clip. Returns how many sources were freed.
+    pub(crate) fn release_unreferenced_clip_audio(&mut self) -> usize {
+        let key = (self.audio_clips.store.revision(), self.audio_clips.sources_landed);
+        if self.audio_clips.sources_swept == Some(key) {
+            return 0;
+        }
+        self.audio_clips.sources_swept = Some(key);
+        let runtime = &self.audio_clips;
+        let stamp = runtime.active_stamp.as_ref();
+        let named: HashSet<String> = runtime
+            .store
+            .all()
+            .chain(runtime.clipboard.as_ref())
+            .chain(stamp.and_then(|stamp| stamp.pre_fold_snapshot.as_ref()))
+            .flat_map(|clip| std::iter::once(clip.source.as_str()).chain(clip.slice_sources()))
+            .chain(stamp.and_then(|stamp| stamp.stamp.slice_source.as_deref()))
+            .chain(runtime.slice_clipboard.as_ref().and_then(|slice| slice.stored_ref.as_deref()))
+            .map(str::to_string)
+            .collect();
+        let before = self.audio_clips.pcm.len();
+        self.audio_clips.pcm.retain(|source, _| named.contains(source));
+        let freed = before - self.audio_clips.pcm.len();
+        let analyses = self.audio_clips.analyses.len();
+        self.audio_clips.analyses.retain(|source, _| named.contains(source));
+        self.audio_clips.analyzing.retain(|source, _| named.contains(source));
+        self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source));
+        self.audio_clips.failed_sources.retain(|source| named.contains(source));
+        if freed > 0 {
+            // `audio-clips` reports lengths from the decoded set.
+            self.audio_clips.source_infos_published = None;
+        }
+        if self.audio_clips.analyses.len() != analyses {
+            self.audio_clips.analyses_landed += 1;
+        }
+        freed
+    }
+
+    /// The decoded sources held and their size in bytes (diagnostics and
+    /// the memory tests).
+    pub fn audio_clip_resident_audio(&self) -> (usize, usize) {
+        let bytes = self.audio_clips.pcm.values().map(|pcm| pcm.samples.len() * std::mem::size_of::<f32>()).sum();
+        (self.audio_clips.pcm.len(), bytes)
+    }
+
     /// `track`'s latest launch.
     pub fn audio_clip_current_launch(&self, track: usize) -> Option<SessionLaunch> {
         self.audio_clip_track_id(track).and_then(|id| self.audio_clips.launches.get(&id).copied())
@@ -1014,6 +1070,10 @@ impl App {
         // Track reorders and deletes move the bits; republish each frame.
         self.publish_audio_session_overrides();
         self.audio_clips.drain_decodes();
+        self.release_unreferenced_clip_audio();
+        // A snapshot retired by the last publish is otherwise only freed by
+        // the next one, and would hold its clips' audio until then.
+        self.audio_players.reclaim();
         self.poll_clip_bakes();
         self.sync_clip_analyses();
         let players: Vec<(usize, usize, TrackId)> = self

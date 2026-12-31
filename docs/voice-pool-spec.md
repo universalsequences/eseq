@@ -202,7 +202,36 @@ App control pass                 App::sync_voice_pool     route + strip
   (`eseq.drum-rack-v2/render-items-in`) and the arrangement's track list
   (`eseq.track-collapse/visible-track-indices`) leave such tracks out.
 
-## 5. Not in this step
+## 5. Memory
+
+Decoded audio is held in three places, and each lets go when the stem is
+swapped out:
+
+- **The clip runtime's source cache** (`AudioClipRuntime::pcm`, one
+  `Arc<SourcePcm>` per source, stereo f32 at the file's rate). A source is
+  kept while a clip names it. `App::release_unreferenced_clip_audio` runs
+  on the control pass whenever the clips or the decoded set changed and
+  drops every source no clip, clipboard or staged stamp names, with its
+  analysis. Before this step only a project load pruned the cache, so a
+  deleted clip's source stayed decoded for the rest of the session.
+- **The region players' session snapshots**, which hold an `Arc` per
+  resident clip. A track is republished when its clips change; the old
+  snapshot is retired and freed once the audio thread has rendered past
+  the swap. `sync_audio_clips` now reclaims retired snapshots every pass
+  (before, only the next publish did).
+- **Pool voices hold nothing.** A voice reads its clip through the owner
+  track's snapshot on every block (`source_slot`), so a voice returning to
+  the pool has no buffer to release, and a slice whose clip is deleted
+  under it ends on the next block.
+
+Spores is what made this visible: a stem swapped out of a card kept its
+segment clips on the rig tracks, and each clip kept its stem decoded. Now
+`release-orphan-clips!` (eseq `alez.spores.play`) deletes the clips Spores
+made for stems no card slot holds, after every add, move and removal. A
+stem put back gets fresh clips, so Clip View edits made to a swapped-out
+stem's clips are not kept.
+
+## 6. Not in this step
 
 - Spores does not use the pool yet: Hit mode still fires on the rig's
   tracks (docs/audio-slice-events-spec.md §6).
@@ -216,6 +245,13 @@ App control pass                 App::sync_voice_pool     route + strip
   no `combo-voice-set!` key yet.
 - No pool-size or steal-policy UI; no display of voices and combos beyond
   `(voice-pool)` and `(combos)`.
+- The UI's waveform peak registry (`SampleBuffer`, filled by the async
+  waveform loader) is never evicted: it holds reduced peaks, not audio, so
+  it is a fraction of a stem's size, but it still grows with every stem
+  drawn. Spores' per-song analysis caches (`analysis-cache`,
+  `sections-cache`, `sr-cache`) are likewise never trimmed.
+- Clips of a deleted track stay in the clip store (for undo) until the
+  project is saved and loaded, and keep their sources decoded until then.
 - The hidden flag is honoured by the grid, mixer and arrangement lists
   only: other places that enumerate `(tracks)` (route menus, the MIDI
   controller maps) still list pool tracks.

@@ -45,6 +45,7 @@
         repitch? toggle-repitch! set-bpm! sync-repitch-bpm! varispeed-semitones
         encode-session decode-saved-row reset-launch-memo!
         add-song! add-song-to-card! move-slot! remove-card-slot! remove-song! set-base!
+        release-orphan-clips! live-clip-sources
         choose-option! shuffle! set-section! section-at-time! step-section!
         set-tape-speed! tape-of toggle-loop! set-loop! card-loop-lengths card-loop-index card-loop-label toggle-playhead-loop! loop-at-playhead! set-card-loop-length! stars refresh-stars! star-record starred? toggle-star! recall-star! star-card set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
         hit-of hit-on? set-hit! toggle-hit! cycle-hit-rate! cycle-hit-len! cycle-hit-chops! set-hit-swing!
@@ -1466,6 +1467,51 @@
             (when base-changed
               (for-each |card| (apply-pitch! self (card-of self card)) ss/cards)))))))
 
+;; Every sample hash a card slot can still play: each option's stems and its
+;; song's own audio (the slot toggled to the original mix).
+(def live-clip-sources (self)
+  (reduce |acc c|
+    (reduce |a o|
+      (if (map? o)
+        (let ((song (option-song self o))
+              (stems (let ((st (get o :stems))) (if (list? st) st (list)))))
+          (append a (if song (cons song.hash stems) stems)))
+        a)
+      acc
+      (normalize-options-4 c.options))
+    (list)
+    (get (session-of self) :cards)))
+
+;; Delete the rig clips of stems no card slot holds any more, and forget
+;; their ids. A clip keeps its decoded stem in memory for as long as it
+;; exists (the host frees a source when its last clip goes), so without
+;; this every song ever dragged in stays resident after it is swapped out.
+;; Only clips Spores made (the session's :clips) are touched; a stem put
+;; back later gets fresh clips from `populate-slot-clips!`. Returns how
+;; many clips were deleted.
+(def release-orphan-clips! (self)
+  (if (not (rig/rig-tracks-ready? self))
+    0
+    (let ((live (live-clip-sources self))
+          (found (reduce |acc t|
+                   (reduce |a x| (merge a (str x.id) (list t.index x.source)) acc (audio-clips t.index))
+                   (dict)
+                   (rig/rig-tracks self)))
+          (orphan? (lambda (p)
+                     (let ((hit (get found (str (nth p 1)))))
+                       (and hit (empty? (filter |h| (= h (nth hit 1)) live))))))
+          (entries (filter |p| (and (list? p) (>= (len p) 2)) (session-clips self)))
+          (gone (filter orphan? entries)))
+      (if (empty? gone)
+        0
+        (let ((kept (filter |p| (not (orphan? p)) entries)))
+          (do (for-each |p| (audio-clip-delete! (nth (get found (str (nth p 1))) 0) (nth p 1)) gone)
+              (set! populated-slots (list))
+              (set! warp-cache (dict))
+              (rebuild-clip-indexes! kept)
+              (set! self.session (merge (session-of self) :clips kept))
+              (len gone)))))))
+
 ;; Add a song (hash) to the session and place its stem into ALL three cards
 ;; (used when dropping a song onto the Spore orb or activating from the sidebar).
 ;; Places into each card's next empty slot (or replaces slot 3 when full),
@@ -1488,7 +1534,8 @@
                          any))
                      false
                      ss/cards)))
-        added))))
+        (do (when added (release-orphan-clips! self))
+            added)))))
 
 ;; Add a song's stem ONLY to `card`:
 ;; - When `target-slot` is 0..3: place directly in that exact slot (replaces it
@@ -1510,6 +1557,7 @@
           (do (status "Spores: that song has no usable stem") false)
           (if (and (number? target-slot) (>= target-slot 0) (< target-slot 4))
             (do (place-option-in-card! self card opt target-slot false beat)
+                (release-orphan-clips! self)
                 true)
             (let ((existing (find-matching-slot c opt)))
               (if (>= existing 0)
@@ -1517,6 +1565,7 @@
                 (let ((empty (next-empty-slot c))
                       (slot-idx (if (= empty nil) 3 empty)))
                   (do (place-option-in-card! self card opt slot-idx true beat)
+                      (release-orphan-clips! self)
                       true))))))))))
 
 (def remap-swap (idx a b)
@@ -1556,6 +1605,7 @@
           (do (clear-card-slot! self src-card src-slot false)
               (place-option-in-card! self dst-card adapted target was-playing beat)
               (prune-unused-songs! self)
+              (release-orphan-clips! self)
               true))))))
 
 ;; Delete one slot from `card` (right-click -> Remove Stem), preserving
@@ -1563,7 +1613,7 @@
 ;; if no card references it anymore.
 (def remove-card-slot! (self card i)
   (let ((ok (clear-card-slot! self card i true)))
-    (do (when ok (prune-unused-songs! self))
+    (do (when ok (do (prune-unused-songs! self) (release-orphan-clips! self)))
         ok)))
 
 ;; Make song i the base: its tempo and key lead, the others refold.
@@ -1650,7 +1700,8 @@
                              s2.cards)))
             (do (set-session! self (merge s2 :songs songs2 :base base2 :cards cards2))
                 (when base-changed
-                  (for-each |card| (apply-pitch! self (card-of self card)) ss/cards)))))))))
+                  (for-each |card| (apply-pitch! self (card-of self card)) ss/cards))
+                (release-orphan-clips! self))))))))
 
 ;; ── Cards ─────────────────────────────────────────────────────────────────
 

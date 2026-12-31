@@ -2011,3 +2011,96 @@ fn a_card_in_hit_mode_stops_its_loop_and_the_generator_fires_slices_of_its_secti
     assert_eq!(hits(&mut h), "()");
     assert!(calls.borrow().iter().any(|c| launched_source(&h, c) == "aaa-v"), "the loop is back: {:?}", calls.borrow());
 }
+
+/// Dragging song after song onto the orb swaps stems out of full cards.
+/// The clips of a swapped-out stem are deleted with it, so the rig holds
+/// the clips (and the host their decoded audio) of what the cards hold and
+/// no more. Before, every stem ever dragged in kept its clips, and each
+/// clip kept its source decoded.
+#[test]
+fn swapping_songs_through_full_cards_keeps_the_rigs_clips_flat() {
+    let mut h = distro();
+    let (id, _buffer) = create_spores(&mut h);
+    run_until(&mut h, 240, |h| stage(h, id) == 5.0);
+    // Any hash is a one-section song with four stems named after it.
+    h.eval(
+        r#"(do
+             (def song-analysis (h)
+               (dict :bpm 120 :key (dict :value "C major") :sample-rate 1000
+                     :downbeats (list 0 2 4)
+                     :segments (list (dict :start 0 :end 4 :label "verse"))
+                     :loudness (dict :drums (list -8) :bass (list -9) :vocals (list -8) :other (list -9))))
+             (def song-stems (h)
+               (list (list "drums" (str h "-d")) (list "bass" (str h "-b"))
+                     (list "vocals" (str h "-v")) (list "other" (str h "-o")))))"#,
+    );
+    let state = h.shared.state.clone();
+    let runtime = h.editor.runtime_mut();
+    runtime.register_native("seq-sample-waveform", |_args, _ctx| Ok(Value::Bool(false)));
+    runtime.register_native("audio-clip-launch", move |args, _ctx| {
+        let board = &state.audio_player_slots().board;
+        let token = board.next_token();
+        if let Some(Value::Number(track)) = args.first() {
+            board.note_requested(*track as usize, token);
+        }
+        Ok(Value::Number(token as f64))
+    });
+
+    // The rig's clips, their distinct sources, and the ids Spores remembers.
+    let census = |h: &mut Harness| -> (usize, Vec<String>, usize) {
+        let tracks = eval_str(
+            h,
+            &format!("(str (map |t| t.index (alez.spores.rig/rig-tracks (instance-ref {id}))))"),
+        );
+        let mut sources = Vec::new();
+        let mut clips = 0;
+        for track in tracks.trim_matches(|c| c == '(' || c == ')').split_whitespace() {
+            let track: usize = track.parse().unwrap();
+            let stable = h.app.audio_clip_track_id(track).unwrap();
+            for clip in h.app.audio_clip_store().clips(stable) {
+                clips += 1;
+                sources.push(clip.source.clone());
+            }
+        }
+        sources.sort();
+        sources.dedup();
+        let remembered =
+            eval_str(h, &format!("(let ((s (instance-ref {id}))) (str (len (get s.session :clips))))")).parse().unwrap();
+        (clips, sources, remembered)
+    };
+
+    let mut counts = Vec::new();
+    for song in 0..12 {
+        h.eval(&format!("(alez.spores.play/add-song! (instance-ref {id}) \"s{song}\" \"Song {song}\")"));
+        render(&mut h);
+        // Play the newcomer on every card: a stem gets its clips when it
+        // is first cued.
+        let slot = song.min(3);
+        for card in [":rhythm", ":vocals", ":synths"] {
+            h.eval(&format!("(alez.spores.play/choose-option! (instance-ref {id}) {card} {slot})"));
+        }
+        render(&mut h);
+        h.app.sync_audio_clips();
+        let (clips, sources, remembered) = census(&mut h);
+        // Whatever has clips is a stem some card slot still holds.
+        let held = eval_str(&mut h, &format!("(str (alez.spores.play/live-clip-sources (instance-ref {id})))"));
+        for source in &sources {
+            assert!(held.contains(&format!("\"{source}\"")), "song {song}: {source} has clips but no card: {held}");
+        }
+        assert_eq!(remembered, clips, "song {song}: an id remembered per clip");
+        counts.push((clips, sources.len()));
+    }
+    // Four slots a card: from the fourth song on every drop replaces one.
+    let full = counts[3];
+    assert!(full.0 > 0, "the songs made clips: {counts:?}");
+    assert!(counts[4..].iter().all(|count| *count <= full), "clips grow with every song: {counts:?}");
+
+    // Removing every stem empties the rig.
+    for card in [":rhythm", ":vocals", ":synths"] {
+        for slot in 0..4 {
+            h.eval(&format!("(alez.spores.play/remove-card-slot! (instance-ref {id}) {card} {slot})"));
+        }
+    }
+    render(&mut h);
+    assert_eq!(census(&mut h), (0, Vec::new(), 0));
+}

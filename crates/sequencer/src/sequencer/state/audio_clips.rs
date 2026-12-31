@@ -554,6 +554,11 @@ impl AudioClipStore {
         Some(clip)
     }
 
+    /// Every clip of every track.
+    pub fn all(&self) -> impl Iterator<Item = &AudioClip> {
+        self.clips.values().flatten()
+    }
+
     /// Drop the clips of tracks that no longer exist.
     pub fn retain_tracks(&mut self, mut live: impl FnMut(TrackId) -> bool) {
         let before = self.clips.len();
