@@ -41,7 +41,7 @@ use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
 use sequencer::instruments::warp_map::{normalize_markers, WarpMarker};
 use sequencer::quantized_launch::LaunchQuantize;
-use sequencer::sequencer::{AudioClip, AudioClipId, ClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
+use sequencer::sequencer::{AudioClip, AudioClipId, ClipFollowAction, ClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
 
 use super::{map_number, map_string, map_usize};
 use crate::LoopCtx;
@@ -89,7 +89,7 @@ pub(super) const COMMANDS: &[&str] = &[
 /// The `audio-clip-set!` keys a playing voice hears: an edit with any of
 /// them relaunches the clip in place when it plays.
 const SOUND_KEYS: &[&str] = &[
-    "start", "loop", "looping", "sample-bpm", "anchor", "warp", "preserve", "fill", "decay", "transpose", "gain-db",
+    "start", "loop", "looping", "follow", "sample-bpm", "anchor", "warp", "preserve", "fill", "decay", "transpose", "gain-db",
 ];
 
 type Map = HashMap<String, Rc<RefCell<Value>>>;
@@ -168,6 +168,29 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     }
     if let Some(looping) = map_flag(map, "looping") {
         edit.looping = looping;
+    }
+    if let Some(follow_val) = map.get("follow").map(|cell| cell.borrow().clone()) {
+        match follow_val {
+            Value::Nil | Value::Bool(false) => edit.follow = ClipFollowAction::None,
+            Value::Number(id) => {
+                edit.follow = if id >= 1.0 {
+                    ClipFollowAction::Clip(AudioClipId(id as u64))
+                } else {
+                    ClipFollowAction::None
+                };
+            }
+            Value::Keyword(s) | Value::Symbol(s) | Value::String(s) => {
+                match s.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+                    "none" | "off" | "" => edit.follow = ClipFollowAction::None,
+                    "next" => edit.follow = ClipFollowAction::Next,
+                    "prev" | "previous" => edit.follow = ClipFollowAction::Previous,
+                    "first" => edit.follow = ClipFollowAction::First,
+                    "last" => edit.follow = ClipFollowAction::Last,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
     let explicit_markers = map_warp_markers(map, "warp-marker-frames");
     let prev_bpm = edit.warp.sample_bpm.filter(|b| b.is_finite() && *b > 0.0);
@@ -263,6 +286,15 @@ fn clip_value(clip: &AudioClip) -> Value {
         cell(Value::List(vec![num(clip.loop_start as f64), num(clip.loop_end as f64)])),
     );
     map.insert("looping".into(), cell(Value::Bool(clip.looping)));
+    let follow_val = match clip.follow {
+        ClipFollowAction::None => Value::Nil,
+        ClipFollowAction::Next => Value::Keyword("next".into()),
+        ClipFollowAction::Previous => Value::Keyword("prev".into()),
+        ClipFollowAction::First => Value::Keyword("first".into()),
+        ClipFollowAction::Last => Value::Keyword("last".into()),
+        ClipFollowAction::Clip(id) => Value::Number(id.0 as f64),
+    };
+    map.insert("follow".into(), cell(follow_val));
     map.insert("anchor".into(), num(clip.warp.anchor_frame as f64));
     let markers = clip.warp.markers.iter().map(|marker| cell(Value::List(vec![num(marker.frame), num(marker.beat)])));
     map.insert("warp-marker-frames".into(), cell(Value::List(markers.collect())));
@@ -1057,11 +1089,13 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     let s = Arc::clone(&state);
     runtime.register_native_with_docs(
         "audio-clip-set!",
-        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :warp-marker-frames ((f beat) ...) :transpose st :gain-db db :name s :scene n)",
+        "(audio-clip-set! track clip :start f :loop (start end) :looping b :follow clip-id|:next|:prev|:first|:last|:none :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :warp-marker-frames ((f beat) ...) :transpose st :gain-db db :name s :scene n)",
         "Edit an audio clip. Frames are source frames. A launch waiting for \
          its boundary keeps what it resolved; the clip a track plays (or, \
          stopped, the one Play will start) takes the edit at once, keeping \
-         its launch's overrides. :warp-marker-frames pins source frames to the \
+         its launch's overrides. :follow specifies what clip plays next when a \
+         non-looping clip reaches its end (ignored while :looping is true). \
+         :warp-marker-frames pins source frames to the \
          clip's beats (0 = 1.1.1); two or more warp the audio between them \
          (docs/warp-markers-spec.md), and a playing clip follows at once.",
         move |args, ctx| {

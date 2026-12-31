@@ -17,7 +17,8 @@ use crate::audio_track::{
 };
 use crate::quantized_launch::LaunchQuantize;
 use crate::sequencer::{
-    AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, RegionWarp, SceneId, SliceWarpMode, TrackId, WarpMode,
+    AudioClip, AudioClipId, AudioClipStore, ClipFollowAction, ProjectAudioClip, RegionWarp, SceneId,
+    SliceWarpMode, TrackId, WarpMode,
 };
 
 use super::App;
@@ -75,6 +76,8 @@ struct PublishedSession {
     /// Each resident source's clip, onset count (onsets land later),
     /// warp markers ([`markers_key`]), edit revision, and live overlay revision.
     sources: Vec<(u64, usize, u64, u64, u64)>,
+    /// Pre-resolved follow-target launch templates for this track.
+    follow_clips: Vec<SessionLaunch>,
 }
 
 /// An immutable audio slice snapshot on the waveform sculpting clipboard
@@ -625,12 +628,24 @@ impl App {
         let from_id = self.require_clip_track(from)?;
         let to_id = self.require_clip_track(to)?;
         let selection = self.audio_clips.selected;
+        let mut id_map: HashMap<AudioClipId, AudioClipId> = HashMap::new();
         for clip in self.audio_clips.store.clips(from_id).to_vec() {
+            let old_id = clip.id;
             let (slot, scenes) = (clip.slot, clip.scenes.clone());
             let id = self.insert_clip_copy(to_id, clip, slot)?;
+            id_map.insert(old_id, id);
             for scene in scenes {
                 self.audio_clips.store.tie_to_scene(to_id, id, scene);
             }
+        }
+        for &new_id in id_map.values() {
+            self.audio_clips.store.edit(to_id, new_id, |clip| {
+                if let ClipFollowAction::Clip(target) = clip.follow {
+                    if let Some(&mapped) = id_map.get(&target) {
+                        clip.follow = ClipFollowAction::Clip(mapped);
+                    }
+                }
+            });
         }
         self.audio_clips.selected = selection;
         Ok(())
@@ -643,6 +658,78 @@ impl App {
         self.audio_clip_set_selection(Some((track_id, id)));
         self.audio_clips.view_revision += 1;
         Ok(id)
+    }
+
+    /// Resolve `found` on `track_id` into a concrete [`SessionLaunch`].
+    fn resolve_clip_launch(
+        store: &AudioClipStore,
+        track_id: TrackId,
+        found: &AudioClip,
+        options: ClipLaunchOptions,
+        token: u64,
+        project_bpm: f64,
+    ) -> SessionLaunch {
+        let quantize = options.quantize.unwrap_or(LaunchQuantize::Bar);
+        let (loop_window, looping) = match options.loop_window {
+            Some((start, end)) => ((start.max(0.0), end.max(0.0)), true),
+            None => ((found.loop_start as f64, found.loop_end as f64), found.looping),
+        };
+        let follow_clip = store.resolve_follow(track_id, found).map_or(0, |id| id.0);
+        SessionLaunch {
+            token,
+            clip: found.id.0,
+            quantize,
+            legato: options.legato,
+            issued_beat: options.issued_beat,
+            sync_anchor: options.sync_anchor,
+            start_frame: options.start_frame.unwrap_or(found.start_frame as f64).max(0.0),
+            loop_window,
+            looping,
+            follow_clip,
+            sample_bpm: options
+                .sample_bpm
+                .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+                .unwrap_or_else(|| found.warp.effective_sample_bpm(project_bpm))
+                .clamp(20.0, 400.0),
+            anchor_frame: options.anchor_frame.unwrap_or(found.warp.anchor_frame as f64).max(0.0),
+            warp: match (found.warp.enabled, found.warp.mode) {
+                (false, _) => SessionWarp::Off,
+                (true, WarpMode::Beats) => SessionWarp::Beats,
+                (true, WarpMode::Complex) => SessionWarp::Complex,
+                (true, WarpMode::Repitch) => SessionWarp::Repitch,
+            },
+            preserve: found.warp.preserve,
+            fill: found.warp.fill,
+            decay: found.warp.decay,
+            transpose: found.transpose,
+            gain: gain_from_db(found.gain_db),
+        }
+    }
+
+    /// Ensure the source audio of every clip reachable via follow actions from
+    /// `start` is requested for decode, so follow transitions never stall.
+    fn request_follow_chain_decodes(&mut self, track_id: TrackId, start: AudioClipId) {
+        let mut visited = HashSet::new();
+        let mut sources = Vec::new();
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(clip) = self.audio_clips.store.get(track_id, id) else {
+                break;
+            };
+            sources.push(clip.source.clone());
+            for slice in clip.slice_sources() {
+                sources.push(slice.to_string());
+            }
+            cursor = self.audio_clips.store.resolve_follow(track_id, clip);
+        }
+        for source in sources {
+            if !self.audio_clips.failed_sources.contains(&source) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
     }
 
     /// Launch clip `clip` on `track` (`None`: stop the track) at its
@@ -685,38 +772,8 @@ impl App {
                 return Err(format!("no audio clip {} on track {track}", id.0));
             };
             let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
-            let (loop_window, looping) = match options.loop_window {
-                Some((start, end)) => ((start.max(0.0), end.max(0.0)), true),
-                None => ((found.loop_start as f64, found.loop_end as f64), found.looping),
-            };
-            launch = SessionLaunch {
-                clip: id.0,
-                start_frame: options.start_frame.unwrap_or(found.start_frame as f64).max(0.0),
-                loop_window,
-                looping,
-                sample_bpm: options
-                    .sample_bpm
-                    .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
-                    .unwrap_or_else(|| found.warp.effective_sample_bpm(project_bpm))
-                    .clamp(20.0, 400.0),
-                anchor_frame: options.anchor_frame.unwrap_or(found.warp.anchor_frame as f64).max(0.0),
-                warp: match (found.warp.enabled, found.warp.mode) {
-                    (false, _) => SessionWarp::Off,
-                    (true, WarpMode::Beats) => SessionWarp::Beats,
-                    (true, WarpMode::Complex) => SessionWarp::Complex,
-                    (true, WarpMode::Repitch) => SessionWarp::Repitch,
-                },
-                preserve: found.warp.preserve,
-                fill: found.warp.fill,
-                decay: found.warp.decay,
-                transpose: found.transpose,
-                gain: gain_from_db(found.gain_db),
-                ..launch
-            };
-            self.audio_clips.request_decode(&found.source);
-            for slice in found.slice_sources() {
-                self.audio_clips.request_decode(slice);
-            }
+            launch = Self::resolve_clip_launch(&self.audio_clips.store, track_id, &found, options, token, project_bpm);
+            self.request_follow_chain_decodes(track_id, id);
             // Launching a clip selects it (Ableton: the Clip View follows).
             self.audio_clips.selected = Some((track_id, id));
             self.audio_clips.launch_options.insert(track_id, options);
@@ -938,9 +995,10 @@ impl App {
         let sounding = transport && status.playing_clip == id.0;
         let armed = transport && status.armed != 0 && self.audio_clips.launches.get(&track_id).is_some_and(|l| l.token == status.armed && l.clip == id.0);
         // Stopped, the current launch is what Play starts: re-resolve it.
-        // Playing, relaunch a sounding clip in place (legato, immediate) or
-        // re-resolve an armed launch of this clip keeping its quantize boundary.
-        if !current || (transport && !sounding && !armed) {
+        // Playing, relaunch a sounding clip in place (legato, immediate) —
+        // including one reached via a follow action — or re-resolve an armed
+        // launch of this clip keeping its quantize boundary.
+        if !(sounding || (current && (!transport || armed))) {
             return Ok(false);
         }
         let stored = self.audio_clips.launch_options.get(&track_id).copied().unwrap_or_default();
@@ -1138,10 +1196,64 @@ impl App {
         }
         self.sync_rendered_clip_edits(&players);
         self.sync_live_stamp_overlay(&players);
+        let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
+        let transport_playing = self.state.is_playing();
+        // If the audio thread advanced to a follow target under the active
+        // launch token, mirror that clip back into `launches` with the same
+        // token (so the audio thread does not re-fire) so Mixer, edits,
+        // arrangement capture, and Stop->Play all follow it.
+        if transport_playing {
+            for &(_, slot, track_id) in &players {
+                let status = self.audio_players.session_status(slot);
+                if status.playing_clip == 0 || status.armed != 0 {
+                    continue;
+                }
+                let followed = self
+                    .audio_clips
+                    .launches
+                    .get(&track_id)
+                    .copied()
+                    .filter(|l| l.token == status.applied && l.clip != status.playing_clip);
+                if let Some(prev) = followed {
+                    let next_id = AudioClipId(status.playing_clip);
+                    if let Some(clip) = self.audio_clips.store.get(track_id, next_id).cloned() {
+                        let mirrored = Self::resolve_clip_launch(
+                            &self.audio_clips.store,
+                            track_id,
+                            &clip,
+                            ClipLaunchOptions { quantize: Some(prev.quantize), ..ClipLaunchOptions::default() },
+                            prev.token,
+                            project_bpm,
+                        );
+                        self.audio_clips.launches.insert(track_id, mirrored);
+                        if let Some(opts) = self.audio_clips.launch_options.get_mut(&track_id) {
+                            *opts = ClipLaunchOptions { quantize: opts.quantize, ..ClipLaunchOptions::default() };
+                        }
+                        self.request_follow_chain_decodes(track_id, next_id);
+                    }
+                }
+            }
+        }
         let board = &self.state.audio_player_slots().board;
         for &(track, slot, track_id) in &players {
+            let status = self.audio_players.session_status(slot);
             let runtime = &self.audio_clips;
             let launch = runtime.launches.get(&track_id).copied();
+            let follow_clips: Vec<SessionLaunch> = runtime
+                .store
+                .clips(track_id)
+                .iter()
+                .map(|clip| {
+                    Self::resolve_clip_launch(
+                        &runtime.store,
+                        track_id,
+                        clip,
+                        ClipLaunchOptions::default(),
+                        0,
+                        project_bpm,
+                    )
+                })
+                .collect();
             let resident = || {
                 runtime.store.clips(track_id).iter().filter(|clip| {
                     runtime.rendered.contains_key(&clip.id) || runtime.resident(&clip.source).is_some()
@@ -1176,6 +1288,7 @@ impl App {
                         )
                     })
                     .collect(),
+                follow_clips: follow_clips.clone(),
             };
             if runtime.published.get(&slot) != Some(&key) {
                 let sources = resident()
@@ -1201,11 +1314,11 @@ impl App {
                         })
                     })
                     .collect();
-                self.audio_players.publish_session(slot, AudioSessionPlayback { launch, sources });
+                self.audio_players
+                    .publish_session(slot, AudioSessionPlayback { launch, sources, follow_clips });
                 self.audio_clips.published.insert(slot, key);
             }
             self.audio_players.set_session_pitch(slot, board.pitch(track));
-            let status = self.audio_players.session_status(slot);
             let launch_clip = |token: u64| launch.filter(|launch| launch.token == token).map_or(0, |launch| launch.clip);
             let loading = launch
                 .filter(|launch| launch.clip != 0 && launch.token > status.applied)

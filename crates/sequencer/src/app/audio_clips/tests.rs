@@ -1477,3 +1477,51 @@ fn swapping_stems_in_and_out_keeps_decoded_audio_flat() {
     }
     assert_eq!(peak, (1, stem_bytes), "never more than the one stem in play");
 }
+
+#[test]
+fn app_publishes_follow_chain_and_remaps_explicit_follow_on_track_copy() {
+    use crate::app::audio_clips::ClipLaunchOptions;
+    use crate::sequencer::ClipFollowAction;
+
+    let mut rig = Rig::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_stereo_tone_wav(dir.path(), "seg.wav", 48_000, 0.25);
+    let app = rig.app();
+    let track = app.add_audio_track().unwrap();
+    let a = app.audio_clip_create(track, &wav, "Seg 0", Some(0), None).unwrap();
+    let b = app.audio_clip_create(track, &wav, "Seg 1", Some(1), None).unwrap();
+    app.audio_clip_edit(track, a, |c| {
+        c.looping = false;
+        c.follow = ClipFollowAction::Clip(b);
+    })
+    .unwrap();
+    app.audio_clip_edit(track, b, |c| {
+        c.looping = false;
+        c.follow = ClipFollowAction::Clip(a);
+    })
+    .unwrap();
+    app.audio_clip_launch(track, Some(a), ClipLaunchOptions::now()).unwrap();
+    app.wait_for_audio_clip_decodes();
+    app.sync_audio_clips();
+
+    let slot = app.graph.track_node_ids[track].audio_player.unwrap().slot;
+    let published = app.audio_players.published_session(slot).expect("published session");
+    let launch = published.launch.expect("launch");
+    assert_eq!(launch.clip, a.0);
+    assert!(!launch.looping);
+    assert_eq!(launch.follow_clip, b.0);
+    assert_eq!(published.follow_clips.len(), 2);
+    let follow_a = published.follow_clips.iter().find(|c| c.clip == a.0).unwrap();
+    let follow_b = published.follow_clips.iter().find(|c| c.clip == b.0).unwrap();
+    assert_eq!(follow_a.follow_clip, b.0);
+    assert_eq!(follow_b.follow_clip, a.0);
+
+    // Duplicating the track remaps explicit Clip(id) follow targets to the new track's ids.
+    let copy_track = app.add_audio_track().unwrap();
+    app.audio_clips_copy_track(track, copy_track).unwrap();
+    let copy_id = app.audio_clip_track_id(copy_track).unwrap();
+    let copied = app.audio_clip_store().clips(copy_id);
+    assert_eq!(copied.len(), 2);
+    assert_eq!(copied[0].follow, ClipFollowAction::Clip(copied[1].id));
+    assert_eq!(copied[1].follow, ClipFollowAction::Clip(copied[0].id));
+}

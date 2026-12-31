@@ -582,6 +582,7 @@ mod tests {
                 edit_rev: 0,
                 live_overlay: None,
             }],
+            follow_clips: Vec::new(),
         }
     }
 
@@ -685,6 +686,7 @@ mod tests {
                 ..ramp_playback(7, 1, RATE).sources.remove(0)
             }],
             launch: None,
+            follow_clips: Vec::new(),
         };
         // 1 ms fades (48 frames) on a 480-frame slice.
         let mut player = Player::new(constant(RATE as usize));
@@ -804,10 +806,10 @@ mod tests {
     #[test]
     fn a_voice_plays_another_slots_clip_and_reports_its_activity() {
         // The track holds no clip of its own: clip 7 is slot 2's.
-        let mut player = Player::new(AudioSessionPlayback { launch: None, sources: Vec::new() });
+        let mut player = Player::new(AudioSessionPlayback::default());
         player.others = vec![
-            AudioSessionPlayback { launch: None, sources: Vec::new() },
-            AudioSessionPlayback { launch: None, sources: Vec::new() },
+            AudioSessionPlayback::default(),
+            AudioSessionPlayback::default(),
             ramp_playback(7, RATE as usize, RATE),
         ];
         let foreign = SliceStart { source_slot: 3, gain: 0.5, ..hard(100, 1000.0, 400.0) };
@@ -839,6 +841,7 @@ mod tests {
                 ..ramp_playback(7, 1, RATE).sources.remove(0)
             }],
             launch: None,
+            follow_clips: Vec::new(),
         };
         let mut player = Player::new(constant);
         let long = hard(0, 0.0, 40_000.0);
@@ -868,6 +871,7 @@ mod tests {
                 ..ramp_playback(7, 1, RATE).sources.remove(0)
             }],
             launch: None,
+            follow_clips: Vec::new(),
         };
         let mut player = Player::new(constant);
         let long = hard(0, 0.0, 40_000.0);

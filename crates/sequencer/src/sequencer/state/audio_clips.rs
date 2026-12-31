@@ -309,6 +309,32 @@ impl ClipEditOp {
     }
 }
 
+/// What happens automatically when a non-looping session clip reaches its
+/// end (Ableton-style follow action). Ignored while `looping` is true.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipFollowAction {
+    /// Play once and stop (default).
+    #[default]
+    None,
+    /// Advance to the next occupied slot on the same track (wrapping to the first).
+    Next,
+    /// Step to the previous occupied slot on the same track (wrapping to the last).
+    Previous,
+    /// Jump to the first occupied slot on the same track.
+    First,
+    /// Jump to the last occupied slot on the same track.
+    Last,
+    /// Jump directly to a specific clip id on the same track.
+    Clip(AudioClipId),
+}
+
+impl ClipFollowAction {
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioClip {
     pub id: AudioClipId,
@@ -330,6 +356,9 @@ pub struct AudioClip {
     pub loop_start: u64,
     pub loop_end: u64,
     pub looping: bool,
+    /// Follow action executed automatically when a non-looping clip reaches
+    /// its end. Ignored while `looping` is true.
+    pub follow: ClipFollowAction,
     /// Warp: `enabled` false plays at the source's own rate.
     pub warp: RegionWarp,
     pub transpose: f32,
@@ -354,6 +383,7 @@ impl AudioClip {
             loop_start: 0,
             loop_end: 0,
             looping: true,
+            follow: ClipFollowAction::None,
             warp: RegionWarp { enabled: true, mode: WarpMode::Beats, ..RegionWarp::default() },
             transpose: 0.0,
             gain_db: 0.0,
@@ -407,6 +437,8 @@ pub struct ProjectAudioClip {
     pub loop_end: u64,
     #[serde(default = "default_true")]
     pub looping: bool,
+    #[serde(default, skip_serializing_if = "ClipFollowAction::is_none")]
+    pub follow: ClipFollowAction,
     #[serde(default)]
     pub warp: RegionWarp,
     #[serde(default)]
@@ -518,6 +550,42 @@ impl AudioClipStore {
         self.clips(track).iter().filter(|clip| clip.slot == Some(slot)).map(|clip| clip.id).collect()
     }
 
+    /// Resolve `clip`'s [`ClipFollowAction`] to a concrete target clip id on
+    /// `track`, or `None` when the clip does not follow or its target is missing.
+    pub fn resolve_follow(&self, track: TrackId, clip: &AudioClip) -> Option<AudioClipId> {
+        match clip.follow {
+            ClipFollowAction::None => None,
+            ClipFollowAction::Clip(target) => self.get(track, target).map(|c| c.id),
+            ClipFollowAction::Next
+            | ClipFollowAction::Previous
+            | ClipFollowAction::First
+            | ClipFollowAction::Last => {
+                let mut slotted: Vec<(usize, AudioClipId)> = self
+                    .clips(track)
+                    .iter()
+                    .filter_map(|c| Some((c.slot?, c.id)))
+                    .collect();
+                slotted.sort_by_key(|&(slot, id)| (slot, id.0));
+                if slotted.is_empty() {
+                    return None;
+                }
+                match clip.follow {
+                    ClipFollowAction::First => Some(slotted[0].1),
+                    ClipFollowAction::Last => Some(slotted[slotted.len() - 1].1),
+                    ClipFollowAction::Next => {
+                        let pos = slotted.iter().position(|&(_, id)| id == clip.id)?;
+                        Some(slotted[(pos + 1) % slotted.len()].1)
+                    }
+                    ClipFollowAction::Previous => {
+                        let pos = slotted.iter().position(|&(_, id)| id == clip.id)?;
+                        Some(slotted[(pos + slotted.len() - 1) % slotted.len()].1)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
     /// Add a clip to `track` built by `make` from a fresh id.
     pub fn create(&mut self, track: TrackId, make: impl FnOnce(AudioClipId) -> AudioClip) -> AudioClipId {
         self.next_id = self.next_id.max(1);
@@ -588,6 +656,7 @@ impl AudioClipStore {
                 loop_start: clip.loop_start,
                 loop_end: clip.loop_end,
                 looping: clip.looping,
+                follow: clip.follow,
                 warp: clip.warp.clone(),
                 transpose: clip.transpose,
                 gain_db: clip.gain_db,
@@ -612,6 +681,7 @@ impl AudioClipStore {
                 loop_start: saved.loop_start,
                 loop_end: saved.loop_end,
                 looping: saved.looping,
+                follow: saved.follow,
                 warp: saved.warp,
                 transpose: saved.transpose,
                 gain_db: saved.gain_db,
@@ -697,7 +767,56 @@ mod tests {
         let minimal: ProjectAudioClip =
             serde_json::from_str(r#"{"track":1,"id":5,"source":"samples/s.wav"}"#).unwrap();
         assert!(minimal.looping && minimal.scene.is_none());
+        assert_eq!(minimal.follow, ClipFollowAction::None);
         assert!(minimal.edits.is_empty());
+    }
+
+    #[test]
+    fn clip_follow_actions_resolve_slots_explicit_ids_and_round_trip() {
+        let mut store = AudioClipStore::default();
+        let track = TrackId(7);
+        let a = store.create(track, |id| AudioClip {
+            slot: Some(0),
+            looping: false,
+            follow: ClipFollowAction::Next,
+            ..AudioClip::new(id, "samples/a.wav")
+        });
+        let b = store.create(track, |id| AudioClip {
+            slot: Some(1),
+            looping: false,
+            follow: ClipFollowAction::Previous,
+            ..AudioClip::new(id, "samples/b.wav")
+        });
+        let c = store.create(track, |id| AudioClip {
+            slot: Some(2),
+            looping: false,
+            follow: ClipFollowAction::Next,
+            ..AudioClip::new(id, "samples/c.wav")
+        });
+        store.edit(track, b, |clip| clip.follow = ClipFollowAction::Clip(c)).unwrap();
+        assert_eq!(store.resolve_follow(track, store.get(track, a).unwrap()), Some(b));
+        assert_eq!(store.resolve_follow(track, store.get(track, b).unwrap()), Some(c));
+        assert_eq!(store.resolve_follow(track, store.get(track, c).unwrap()), Some(a), "Next wraps last slot to first");
+
+        store.edit(track, a, |clip| clip.follow = ClipFollowAction::Previous).unwrap();
+        assert_eq!(store.resolve_follow(track, store.get(track, a).unwrap()), Some(c), "Previous wraps first slot to last");
+        store.edit(track, a, |clip| clip.follow = ClipFollowAction::Last).unwrap();
+        assert_eq!(store.resolve_follow(track, store.get(track, a).unwrap()), Some(c));
+        store.edit(track, c, |clip| clip.follow = ClipFollowAction::First).unwrap();
+        assert_eq!(store.resolve_follow(track, store.get(track, c).unwrap()), Some(a));
+
+        // Serialization round-trip preserves every follow action variant.
+        let saved = store.to_project();
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Vec<ProjectAudioClip> = serde_json::from_str(&json).unwrap();
+        let restored = AudioClipStore::from_project(back);
+        assert_eq!(restored.get(track, a).unwrap().follow, ClipFollowAction::Last);
+        assert_eq!(restored.get(track, b).unwrap().follow, ClipFollowAction::Clip(c));
+        assert_eq!(restored.get(track, c).unwrap().follow, ClipFollowAction::First);
+
+        // Deleting a target clip causes explicit follow to resolve cleanly to None.
+        store.delete(track, c).unwrap();
+        assert_eq!(store.resolve_follow(track, store.get(track, b).unwrap()), None);
     }
 
     #[test]
