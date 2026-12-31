@@ -218,6 +218,9 @@ pub struct GeneratorTickResult {
     pub controls: Vec<crate::mixer_control::EmittedMixerControl>,
     /// Lock holds emitted via `seq-emit :lock true`.
     pub locks: Vec<EmittedLockHold>,
+    /// Audio clip slices emitted via `seq-emit-slice`
+    /// (docs/audio-slice-events-spec.md).
+    pub slices: Vec<EmittedSlice>,
     pub random_state: u64,
     pub state: HashMap<String, f64>,
 }
@@ -239,6 +242,40 @@ pub struct MixerControlEmission {
     pub release_sample: u64,
     pub generator_index: usize,
     pub control: crate::mixer_control::EmittedMixerControl,
+}
+
+/// `seq-emit-slice`: play a span of one of an audio track's clips
+/// (docs/audio-slice-events-spec.md). Musical time is relative to the tick's
+/// boundary; source positions are frames of the clip's source, counted from
+/// the clip's start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmittedSlice {
+    pub track: usize,
+    pub clip: u64,
+    pub offset_beats: f32,
+    /// Source frames from the clip's start to the slice's.
+    pub source_offset_frames: f64,
+    /// Source frames to play (`:len`); `None`: to the clip's end.
+    pub source_frames: Option<f64>,
+    /// The longest it sounds (`:dur`), in beats; `None`: its whole span.
+    pub duration_beats: Option<f32>,
+    /// Signed speed: `:rate` times the `:pitch` ratio.
+    pub rate: f32,
+    /// Linear gain.
+    pub gain: f32,
+    pub fade_in_seconds: f32,
+    pub fade_out_seconds: f32,
+}
+
+/// A slice resolved to the sample it starts on; the scheduler resolves its
+/// clip (`scheduler::lookahead`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceEmission {
+    pub generator_id: u64,
+    pub sample_time: u64,
+    /// `duration_beats` in host frames (0: no cap).
+    pub max_host_frames: u64,
+    pub slice: EmittedSlice,
 }
 
 /// `seq-emit :lock true` / `:lock :sustain`: instead of playing a note, stamp
@@ -545,6 +582,7 @@ impl GeneratorRuntime {
             out,
             control_out,
             &mut Vec::new(),
+            &mut Vec::new(),
         );
     }
 
@@ -564,6 +602,7 @@ impl GeneratorRuntime {
         out: &mut Vec<GeneratorEmission>,
         control_out: &mut Vec<MixerControlEmission>,
         lock_out: &mut Vec<LockHoldEmission>,
+        slice_out: &mut Vec<SliceEmission>,
     ) where
         I: Fn(u64) -> bool,
         F: FnMut(GeneratorTickInput) -> GeneratorTickResult,
@@ -578,6 +617,7 @@ impl GeneratorRuntime {
             out,
             control_out,
             lock_out,
+            slice_out,
         );
     }
 
@@ -614,6 +654,7 @@ impl GeneratorRuntime {
         out: &mut Vec<GeneratorEmission>,
         control_out: &mut Vec<MixerControlEmission>,
         lock_out: &mut Vec<LockHoldEmission>,
+        slice_out: &mut Vec<SliceEmission>,
     ) where
         I: Fn(u64) -> bool,
         F: FnMut(GeneratorTickInput) -> GeneratorTickResult,
@@ -687,6 +728,16 @@ impl GeneratorRuntime {
                             hold,
                         });
                     }
+                    for slice in result.slices {
+                        slice_out.push(SliceEmission {
+                            generator_id: id,
+                            sample_time: boundary_sample.saturating_add(to_samples(slice.offset_beats)),
+                            max_host_frames: slice
+                                .duration_beats
+                                .map_or(0, |beats| to_samples(beats).max(1)),
+                            slice,
+                        });
+                    }
                     tick_count = tick_count.saturating_add(1);
                 },
             );
@@ -754,6 +805,7 @@ mod tests {
                 named_params: Vec::new(),
             }],
             controls: Vec::new(),
+            slices: Vec::new(),
             locks: Vec::new(),
             random_state: 0,
             state: HashMap::new(),
@@ -804,6 +856,7 @@ mod tests {
                 GeneratorTickResult {
                     emitted: Vec::new(),
                     controls: Vec::new(),
+                    slices: Vec::new(),
                     locks: Vec::new(),
                     random_state: input.random_state,
                     state: input.state,
@@ -864,6 +917,7 @@ mod tests {
                 GeneratorTickResult {
                     emitted: vec![event],
                     controls: Vec::new(),
+                    slices: Vec::new(),
                     locks: Vec::new(),
                     random_state: input.random_state,
                     state: input.state,
@@ -891,6 +945,7 @@ mod tests {
             |input| GeneratorTickResult {
                 emitted: Vec::new(),
                 controls: Vec::new(),
+                slices: Vec::new(),
                 locks: Vec::new(),
                 random_state: input.random_state,
                 state: input.state,
@@ -920,6 +975,7 @@ mod tests {
             |input| GeneratorTickResult {
                 emitted: vec![],
                 controls: Vec::new(),
+                slices: Vec::new(),
                 locks: Vec::new(),
                 random_state: input.random_state,
                 state: input.state,
@@ -953,6 +1009,7 @@ mod tests {
                 GeneratorTickResult {
                     emitted: Vec::new(),
                     controls: Vec::new(),
+                    slices: Vec::new(),
                     locks: Vec::new(),
                     random_state: input.random_state,
                     state: input.state,
@@ -1043,11 +1100,13 @@ mod tests {
                 GeneratorTickResult {
                     emitted: Vec::new(),
                     controls: Vec::new(),
+                    slices: Vec::new(),
                     locks: Vec::new(),
                     random_state: input.random_state,
                     state: input.state,
                 }
             },
+            &mut Vec::new(),
             &mut Vec::new(),
             &mut Vec::new(),
             &mut Vec::new(),

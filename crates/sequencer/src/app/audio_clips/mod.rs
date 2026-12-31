@@ -236,6 +236,12 @@ pub struct AudioClipRuntime {
     boarded: Vec<usize>,
     /// (store revision, track generation) the board's index was built at.
     indexed: Option<(u64, u64)>,
+    /// How many decodes have landed, and the count the board's source
+    /// lengths were last published at.
+    sources_landed: u64,
+    source_infos_published: Option<u64>,
+    analyses_landed: u64,
+    source_onsets_published: Option<u64>,
     /// Freshly decoded sources' mixdowns, to queue for analysis; then the
     /// sources queued, and what analysis found.
     to_analyze: Vec<(String, Arc<Vec<f32>>, u32)>,
@@ -286,6 +292,10 @@ impl Default for AudioClipRuntime {
             view_revision: 0,
             boarded: Vec::new(),
             indexed: None,
+            sources_landed: 0,
+            source_infos_published: None,
+            analyses_landed: 0,
+            source_onsets_published: None,
             clipboard: None,
             capture: None,
             to_analyze: Vec::new(),
@@ -401,6 +411,7 @@ impl AudioClipRuntime {
                     self.to_analyze.push((decoded.source.clone(), Arc::new(mono), pcm.sample_rate));
                 }
                 self.pcm.insert(decoded.source, Arc::new(pcm));
+                self.sources_landed += 1;
             }
             Err(error) => {
                 self.failed_sources.insert(decoded.source);
@@ -956,6 +967,36 @@ impl App {
         self.audio_clips.request_decode(source);
     }
 
+    /// Make every audio track clip playable and publish it, waiting for
+    /// what the frame loop would otherwise land later (the export worker
+    /// has none): each clip's source and slice sources decoded and its edit
+    /// stack rendered, so a sequencer's slices sound from the first block
+    /// and an edited clip sounds edited (docs/audio-slice-events-spec.md).
+    /// A source that cannot be read is left to the clip-error report; edits
+    /// that do not finish rendering are an error, never silently dropped.
+    pub(crate) fn load_audio_clip_sources(&mut self) -> Result<(), String> {
+        let clips: Vec<AudioClip> = (0..self.graph.track_node_ids.len())
+            .filter_map(|track| self.audio_clip_track_id(track))
+            .flat_map(|track_id| self.audio_clips.store.clips(track_id))
+            .cloned()
+            .collect();
+        if clips.is_empty() {
+            return Ok(());
+        }
+        for clip in &clips {
+            for source in std::iter::once(clip.source.as_str()).chain(clip.slice_sources()) {
+                self.audio_clips.request_decode(source);
+            }
+        }
+        self.wait_for_audio_clip_decodes();
+        for clip in &clips {
+            self.ensure_audio_clip_ready_for_dry_render(clip)
+                .map_err(|error| format!("audio clip {:?}: {error}", clip.name))?;
+        }
+        self.sync_audio_clips();
+        Ok(())
+    }
+
     /// `track`'s latest launch.
     pub fn audio_clip_current_launch(&self, track: usize) -> Option<SessionLaunch> {
         self.audio_clip_track_id(track).and_then(|id| self.audio_clips.launches.get(&id).copied())
@@ -986,6 +1027,19 @@ impl App {
             })
             .collect();
         self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
+        // Where the audio callback sends each track's slices, and the
+        // sources slices asked for before they were resident
+        // (docs/audio-slice-events-spec.md).
+        self.state.audio_player_slots().set_track_slots(players.iter().map(|&(track, slot, _)| (track, slot)));
+        for &(_, slot, track_id) in &players {
+            let missing = self.audio_players.slice_report(slot).and_then(|report| report.take_missing());
+            let source = missing
+                .and_then(|clip| self.audio_clips.store.get(track_id, AudioClipId(clip)))
+                .map(|clip| clip.source.clone());
+            if let Some(source) = source.filter(|source| !self.audio_clips.failed_sources.contains(source)) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
         // The selected clip decodes (along with any slice snapshots its edits
         // reference), so the Clip View draws its post-edit waveform.
         let shown_sources: Vec<String> = self
@@ -1092,6 +1146,12 @@ impl App {
                 .and_then(|launch| self.audio_clips.store.get(track_id, AudioClipId(launch.clip)))
                 .is_some_and(|clip| self.audio_clips.source_loading(&clip.source));
             board.publish(track, &status, launch_clip(status.armed), loading);
+            if let Some(report) = self.audio_players.slice_report(slot) {
+                let (heads, count) = report.active_heads();
+                board.publish_slice_heads(track, &heads[..count]);
+            } else {
+                board.publish_slice_heads(track, &[]);
+            }
         }
         let live: Vec<usize> = players.iter().map(|&(track, ..)| track).collect();
         for track in std::mem::take(&mut self.audio_clips.boarded) {
@@ -1117,6 +1177,24 @@ impl App {
                 })
                 .collect();
             board.replace_index(entries);
+        }
+        // What `audio-clips` reports as each clip's :frames: its source's
+        // length, once decoded.
+        if self.audio_clips.source_infos_published != Some(self.audio_clips.sources_landed) {
+            self.audio_clips.source_infos_published = Some(self.audio_clips.sources_landed);
+            board.replace_source_infos(
+                self.audio_clips.pcm.iter().map(|(source, pcm)| (source.clone(), (pcm.sample_rate, pcm.frames()))).collect(),
+            );
+        }
+        if self.audio_clips.source_onsets_published != Some(self.audio_clips.analyses_landed) {
+            self.audio_clips.source_onsets_published = Some(self.audio_clips.analyses_landed);
+            board.replace_source_onsets(
+                self.audio_clips
+                    .analyses
+                    .iter()
+                    .map(|(source, analysis)| (source.clone(), Arc::clone(&analysis.onsets)))
+                    .collect(),
+            );
         }
         self.observe_clip_capture();
     }
@@ -1219,6 +1297,7 @@ impl App {
             };
             self.audio_clips.analyzing.remove(&source);
             self.audio_clips.analyses.insert(source, analysis);
+            self.audio_clips.analyses_landed += 1;
             self.audio_clips.view_revision += 1;
         }
         if !self.audio_clips.awaiting_tempo.is_empty() {
@@ -1337,6 +1416,7 @@ impl App {
             .collect();
         self.audio_clips.pcm.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.analyses.retain(|source, _| named.contains(source.as_str()));
+        self.audio_clips.analyses_landed += 1;
         self.audio_clips.analyzing.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source.as_str()));
         self.audio_clips.awaiting_tempo.clear();

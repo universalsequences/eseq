@@ -863,6 +863,9 @@ pub(super) fn render_audio_block(
             transport_playing && drive_session,
         );
     }
+    // Slice voices follow the transport whatever the render is for (the
+    // session clock above stops for an arrangement export).
+    data.state.audio_player_slots().publish_slice_transport(transport_playing);
     // After the scheduled params, so a region lock wins over a stamp.
     unsafe {
         crate::audio_track::apply_region_locks(

@@ -31,6 +31,7 @@ fn player() -> RegionPlayerState {
         beats_voices: [BeatsVoiceSlot::default(); 2],
         complex_voices: [ComplexVoiceMeta::default(); 2],
         session: SessionState::new(),
+        slices: SliceState::new(),
     }
 }
 
@@ -235,6 +236,9 @@ fn retired_snapshots_wait_for_the_audio_thread_to_finish_a_block() {
         session: AtomicPtr::new(std::ptr::null_mut()),
         session_pitch: std::sync::atomic::AtomicU32::new(0),
         session_status: SessionStatusCell::default(),
+        slices: crossbeam_queue::ArrayQueue::new(1),
+        slice_report: SliceReport::default(),
+        slices_playing: std::ptr::null(),
         clock: std::ptr::null(),
         rendered: rendered as *const AtomicU64,
         complex_engines: UnsafeCell::new(Box::new(ComplexTrackEngines::new())),
@@ -281,6 +285,9 @@ fn lock_slot() -> AudioTrackSlot {
         session: AtomicPtr::new(std::ptr::null_mut()),
         session_pitch: std::sync::atomic::AtomicU32::new(0),
         session_status: SessionStatusCell::default(),
+        slices: crossbeam_queue::ArrayQueue::new(1),
+        slice_report: SliceReport::default(),
+        slices_playing: std::ptr::null(),
         clock: std::ptr::null(),
         song: song as *const SongPositionShared,
         rendered: rendered as *const AtomicU64,

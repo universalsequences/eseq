@@ -446,6 +446,7 @@ impl SchedulerDriver {
             // runtime build.
             self.lookahead_state.parked_generators.clear();
             self.lookahead_state.gate_conflicts_reported.clear();
+            self.lookahead_state.slice_errors_reported.clear();
 
             reconcile_graph_runtimes(
                 new_manifests,

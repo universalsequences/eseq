@@ -6110,6 +6110,13 @@ pub(crate) fn init_runtime(
         sequencer::lisp_host::SEQ_EMIT_KEYWORDS.iter().copied(),
     );
 
+    runtime.document_symbol_with_keywords(
+        "seq-emit-slice",
+        sequencer::lisp_host::SEQ_EMIT_SLICE_SIGNATURE,
+        sequencer::lisp_host::SEQ_EMIT_SLICE_DOCS,
+        sequencer::lisp_host::SEQ_EMIT_SLICE_KEYWORDS.iter().copied(),
+    );
+
     register_song_natives(&mut runtime);
     crate::project_import_ui::register_project_import_natives(&mut runtime);
 

@@ -60,6 +60,15 @@ pub struct PackageKind {
     /// Optional per-kind tags merged with the package's `tags` in the browser.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// `module` needs the editor (it imports views or defines widgets), so a
+    /// headless runtime (the scheduler's, an export's) cannot load it. Such
+    /// a runtime does not import the module: it registers the kind from the
+    /// `def-kind` form's playing slots alone (`:generator` / `:sequencer`,
+    /// `:document`, `:routes`), which must then stand on their own: literal
+    /// document defaults, and a tick that reaches its code through
+    /// `:requires`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_ui: bool,
 }
 
 /// Normalize a list of tags: trim, lowercase, drop empty entries, deduplicate
@@ -650,6 +659,7 @@ mod tests {
                 module: "alec.neural.seq".into(),
                 legacy_sequencer: None,
                 tags: Vec::new(),
+                needs_ui: false,
             }]
         );
         assert_eq!(installed.manifest.kind_id("neural"), "alec/neural:neural");

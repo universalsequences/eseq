@@ -59,12 +59,30 @@ pub struct SimulatedHit {
     pub params: usize,
 }
 
+/// One emitted clip slice (`seq-emit-slice`), as the tick named it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimulatedSlice {
+    /// Quarter-note beats from the start.
+    pub beat: f64,
+    pub track: usize,
+    pub clip: u64,
+    /// Source frames from the clip's start.
+    pub offset: f64,
+    /// Source frames (`:len`), if it gave one.
+    pub frames: Option<f64>,
+    /// Beats (`:dur`), if it gave one.
+    pub duration: Option<f32>,
+    pub rate: f32,
+    pub gain: f32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Simulation {
     /// Bars run, after clamping to 1..=[`MAX_BARS`].
     pub bars: u32,
     pub ticks: u64,
     pub hits: Vec<SimulatedHit>,
+    pub slices: Vec<SimulatedSlice>,
     pub failure: Option<TickFailure>,
 }
 
@@ -115,6 +133,7 @@ pub fn simulate_instance(
     let mut generators = GeneratorRuntime::default();
     generators.sync_definitions(&scratch.sequencer_defs(), START_BEATS);
     let mut emissions = Vec::new();
+    let mut slices = Vec::new();
     let mut ticks = 0;
     let mut failure = None;
     generators.process_block(
@@ -128,6 +147,7 @@ pub fn simulate_instance(
             let skipped = |random_state| GeneratorTickResult {
                 emitted: Vec::new(),
                 controls: Vec::new(),
+                slices: Vec::new(),
                 locks: Vec::new(),
                 random_state,
                 state: HashMap::new(),
@@ -139,6 +159,16 @@ pub fn simulate_instance(
             let (index, beat, random_state) = (input.tick_index, input.beat, input.random_state);
             match scratch.invoke_sequencer_tick(input.generator_index, input) {
                 Ok(mut result) => {
+                    slices.extend(result.slices.iter().map(|slice| SimulatedSlice {
+                        beat: ((beat.max(0.0) + f64::from(slice.offset_beats)) * 1e6).round() / 1e6,
+                        track: slice.track,
+                        clip: slice.clip,
+                        offset: slice.source_offset_frames,
+                        frames: slice.source_frames,
+                        duration: slice.duration_beats,
+                        rate: slice.rate,
+                        gain: slice.gain,
+                    }));
                     if let Some(members) = &rack_members {
                         crate::scheduler::map_rack_member_emissions(&mut result.emitted, members);
                     }
@@ -171,7 +201,7 @@ pub fn simulate_instance(
             }
         })
         .collect();
-    Ok(Simulation { bars, ticks, hits, failure })
+    Ok(Simulation { bars, ticks, hits, slices, failure })
 }
 
 /// A tick that calls `module/name` it cannot see is usually a module left
@@ -238,6 +268,29 @@ impl Simulation {
         }
         if self.hits.len() > MAX_REPORTED_HITS {
             lines.push(format!("… {} more hit(s) not listed; simulate fewer bars", self.hits.len() - MAX_REPORTED_HITS));
+        }
+        if !self.slices.is_empty() {
+            lines.push(format!("{} clip slice(s):", self.slices.len()));
+        }
+        for slice in self.slices.iter().take(MAX_REPORTED_HITS) {
+            let track = format!("track {}", slice.track);
+            let mut line = format!(
+                "{:>8}  {track:<9} clip {}  from frame {:.0}",
+                position(slice.beat),
+                slice.clip,
+                slice.offset
+            );
+            if let Some(frames) = slice.frames {
+                line.push_str(&format!("  {frames:.0} frames"));
+            }
+            if let Some(duration) = slice.duration {
+                line.push_str(&format!("  dur {duration:.3}"));
+            }
+            line.push_str(&format!("  rate {:.3}  gain {:.2}", slice.rate, slice.gain));
+            lines.push(line);
+        }
+        if self.slices.len() > MAX_REPORTED_HITS {
+            lines.push(format!("… {} more slice(s) not listed; simulate fewer bars", self.slices.len() - MAX_REPORTED_HITS));
         }
         if let Some(failure) = &self.failure {
             lines.push(format!(

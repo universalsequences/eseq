@@ -316,8 +316,84 @@ pub(crate) fn source_is_view_only_kind_module(source: &str) -> bool {
 /// imports the factory UI (alez/mixer imports eseq.views), which needs
 /// editor natives the scheduler runtime does not have.
 pub fn scheduler_may_skip_import(module: &str) -> bool {
-    !declared_kinds_for_module(module).is_empty()
-        && package_module_source(module).is_some_and(|source| source_is_view_only_kind_module(&source))
+    module_needs_ui(module)
+        || !declared_kinds_for_module(module).is_empty()
+            && package_module_source(module).is_some_and(|source| source_is_view_only_kind_module(&source))
+}
+
+/// The names of the kinds `module`'s package marks `needs_ui` there
+/// (`PackageKind::needs_ui`): the module cannot load without the editor.
+fn needs_ui_kind_names(module: &str) -> Vec<String> {
+    crate::app_paths::app_paths()
+        .package_catalog()
+        .package_for_module(module)
+        .map(|package| {
+            let kinds = package.manifest.kinds.iter();
+            kinds.filter(|kind| kind.module == module && kind.needs_ui).map(|kind| kind.name.clone()).collect()
+        })
+        .unwrap_or_default()
+}
+
+fn module_needs_ui(module: &str) -> bool {
+    !needs_ui_kind_names(module).is_empty()
+}
+
+/// `(def-kind name …)` forms of `source` cut down to their playing slots
+/// (`:generator` / `:sequencer`, `:document`, `:routes`), for the kinds in
+/// `names` that play, under `(module module)`. None when there is none.
+pub(crate) fn headless_kind_stub(source: &str, module: &str, names: &[String]) -> Option<String> {
+    use eseqlisp::parser::ExprKind;
+    let text = |expr: &eseqlisp::parser::Expr| {
+        let span = &expr.origin.primary_span;
+        source.get(span.start_byte..span.end_byte)
+    };
+    let mut stubs = String::new();
+    for form in top_level_lists(source)? {
+        let Some(("def-kind", items)) = list_head(&form) else { continue };
+        let Some(ExprKind::Symbol(name)) = items.get(1).map(|name| &name.kind) else { continue };
+        if !names.contains(name) || !def_kind_form_plays(items) {
+            continue;
+        }
+        stubs.push_str(&format!("(def-kind {name}"));
+        let mut slots = items[2..].iter();
+        while let (Some(key), Some(value)) = (slots.next(), slots.next()) {
+            let ExprKind::Keyword(keyword) = &key.kind else { continue };
+            if matches!(keyword.trim_start_matches(':'), "generator" | "sequencer" | "document" | "routes") {
+                stubs.push_str(&format!("\n  :{} {}", keyword.trim_start_matches(':'), text(value)?));
+            }
+        }
+        stubs.push_str(")\n");
+    }
+    (!stubs.is_empty()).then(|| format!("(module {module})\n{stubs}"))
+}
+
+/// What a headless runtime evaluates in place of `(import module)` for a
+/// module whose kinds need the editor: their playing `def-kind` slots
+/// ([`headless_kind_stub`]). None for any other module, when the kinds
+/// have nothing to play, or when every one is already registered (the UI
+/// runtime's full definition stands).
+pub fn headless_kind_source(module: &str) -> Option<String> {
+    let names = needs_ui_kind_names(module);
+    if names.is_empty() {
+        return None;
+    }
+    let registered = declared_kinds_for_module(module).iter().all(|kind| kind_is_registered(&kind.id));
+    if registered {
+        return None;
+    }
+    headless_kind_stub(&package_module_source(module)?, module, &names)
+}
+
+/// The modules `source` imports at top level that a headless runtime
+/// registers from their `def-kind` forms instead ([`headless_kind_source`]).
+pub fn headless_kind_modules(source: &str) -> Vec<String> {
+    let mut modules: Vec<String> = Vec::new();
+    for (module, _) in crate::app::import_forms(source) {
+        if module_needs_ui(&module) && !modules.contains(&module) {
+            modules.push(module);
+        }
+    }
+    modules
 }
 
 /// `source` with its top-level `(import M …)` forms blanked (spaces, so
@@ -1108,6 +1184,25 @@ mod tests {
         let schema = runtime.instance_kind_schema("scratch:solo").expect("schema");
         assert!(schema.singleton && schema.sidebar.is_none());
         clear_kind_registry();
+    }
+
+    /// A kind whose module needs the editor registers headlessly from its
+    /// `def-kind` form's playing slots: the view, the tick and anything
+    /// else that reaches the UI is left out; a kind that plays nothing, or
+    /// is not asked for, yields no stub.
+    #[test]
+    fn a_headless_kind_stub_keeps_only_the_playing_slots() {
+        let source = "(module pkg.kind)\n(import pkg.ui :as ui)\n\
+            (def-kind player\n  :view (ui/panel self)\n  :generator (:resolution :16 :tick (pkg.hits/tick self))\n  \
+            :on-tick ui/tick\n  :document ((hits (list))))\n\
+            (def-kind viewer :view (ui/panel self) :document ((n 0)))\n\
+            (def-kind other :generator (:tick (seq-emit 0 0 1)))\n";
+        let names = vec!["player".to_string(), "viewer".to_string()];
+        assert_eq!(
+            headless_kind_stub(source, "pkg.kind", &names).as_deref(),
+            Some("(module pkg.kind)\n(def-kind player\n  :generator (:resolution :16 :tick (pkg.hits/tick self))\n  :document ((hits (list))))\n")
+        );
+        assert_eq!(headless_kind_stub(source, "pkg.kind", &["viewer".to_string()]), None);
     }
 
     /// `:on-tick` (spores-spec §5.5): an awake instance ticks once per frame

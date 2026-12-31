@@ -29,11 +29,15 @@
 //! (docs/audio-session-clips-spec.md, [`session`]): a second published
 //! pointer carries the track's latest clip launch, which the node arms and
 //! fires against the render timeline, ducking the regions while it plays.
+//!
+//! And its slice player (docs/audio-slice-events-spec.md, [`slices`]): a
+//! queue of sequencer-fired slices of the track's clips, each started on
+//! its exact frame by a small voice pool that mixes on top of the rest.
 
 use std::cell::UnsafeCell;
 use std::ffi::CString;
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::audio_input::InputRing;
@@ -47,6 +51,12 @@ use crate::instruments::{sample_core, warp_grid};
 use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionShared, SongRenderMapping};
 
 pub mod session;
+pub mod slices;
+pub use slices::{
+    ActiveSliceHead, SliceHeadsCell, SliceReport, SliceStart, MAX_REPORTED_SLICE_HEADS,
+    MAX_SLICE_VOICES,
+};
+use slices::SliceState;
 pub use session::{
     AudioClipBoard, AudioSessionPlayback, BoardStatus, ClipIndexEntry, ClipProgress, ClockReading,
     SessionClock, SessionLaunch, SessionLiveOverlay, SessionSource, SessionStatus, SessionWarp,
@@ -380,6 +390,7 @@ impl AudioTrackPlayback {
             beats_voices: [BeatsVoiceSlot::default(); 2],
             complex_voices: [ComplexVoiceMeta::default(); 2],
             session: SessionState::new(),
+            slices: SliceState::new(),
         };
         let mut rendered = 0usize;
         while rendered < total_frames {
@@ -951,6 +962,13 @@ pub struct AudioTrackSlot {
     session_pitch: AtomicU32,
     /// What the session voice reports.
     session_status: SessionStatusCell,
+    /// Slices the audio callback hands over for the block it is about to
+    /// render (callback pushes, the node pops).
+    slices: crossbeam_queue::ArrayQueue<SliceStart>,
+    /// What the slice voices report.
+    slice_report: SliceReport,
+    /// `AudioSlotRegistry::slices_playing`.
+    slices_playing: *const AtomicBool,
     /// The render timeline (`AudioSlotRegistry::clock`).
     clock: *const SessionClock,
     song: *const SongPositionShared,
@@ -994,6 +1012,8 @@ struct RegionPlayerState {
     complex_voices: [ComplexVoiceMeta; 2],
     /// The session clip voice.
     session: SessionState,
+    /// The slice voices.
+    slices: SliceState,
 }
 
 const STATE_SIZE: usize = std::mem::size_of::<RegionPlayerState>();
@@ -1023,6 +1043,7 @@ unsafe extern "C" fn region_player_init(
             beats_voices: [BeatsVoiceSlot::default(); 2],
             complex_voices: [ComplexVoiceMeta::default(); 2],
             session: SessionState::new(),
+            slices: SliceState::new(),
         },
     );
 }
@@ -1067,6 +1088,17 @@ unsafe extern "C" fn region_player_process(
         host_rate,
         pitch,
         Some(&slot.session_status),
+        left,
+        right,
+    );
+    slices::render_slices(
+        &mut player.slices,
+        &slot.slices,
+        &slot.slice_report,
+        session,
+        slot.slices_playing.as_ref().is_some_and(|playing| playing.load(Ordering::Relaxed)),
+        block_start,
+        host_rate,
         left,
         right,
     );
@@ -1262,6 +1294,9 @@ impl AudioTrackPlayers {
             session: AtomicPtr::new(std::ptr::null_mut()),
             session_pitch: AtomicU32::new(0),
             session_status: SessionStatusCell::default(),
+            slices: crossbeam_queue::ArrayQueue::new(slices::SLICE_QUEUE_CAPACITY),
+            slice_report: SliceReport::default(),
+            slices_playing: &registry.slices_playing as *const AtomicBool,
             clock: &registry.clock as *const SessionClock,
             song: song as *const SongPositionShared,
             rendered: rendered as *const AtomicU64,
@@ -1319,6 +1354,11 @@ impl AudioTrackPlayers {
             self.retired_sessions.push((old, stamp));
         }
         self.reclaim();
+    }
+
+    /// What `slot`'s slice voices report.
+    pub fn slice_report(&self, slot: usize) -> Option<&SliceReport> {
+        self.slots.get(slot).map(|slot| &slot.slice_report)
     }
 
     /// `slot`'s live pitch offset in semitones.
@@ -1424,6 +1464,13 @@ pub struct AudioSlotRegistry {
     pub clock: SessionClock,
     /// Session clip tokens, statuses and index for the Lisp natives.
     pub board: AudioClipBoard,
+    /// Each track's slot plus one (0: not an audio track), so the audio
+    /// callback can hand a slice to the track it names. The App keeps it
+    /// current ([`AudioSlotRegistry::set_track_slots`]).
+    track_slots: Box<[AtomicU32]>,
+    /// The transport as the slice voices see it: the callback publishes it
+    /// every block, whatever the render is for.
+    slices_playing: AtomicBool,
 }
 
 /// More than `MAX_TRACKS`: a deleted track's slot is not reused.
@@ -1436,6 +1483,8 @@ impl Default for AudioSlotRegistry {
             len: AtomicUsize::new(0),
             clock: SessionClock::default(),
             board: AudioClipBoard::default(),
+            track_slots: (0..crate::sequencer::MAX_TRACKS).map(|_| AtomicU32::new(0)).collect(),
+            slices_playing: AtomicBool::new(false),
         }
     }
 }
@@ -1447,6 +1496,47 @@ impl AudioSlotRegistry {
             self.slots[index].store(slot as *mut AudioTrackSlot, Ordering::Release);
             self.len.store(index + 1, Ordering::Release);
         }
+    }
+
+    /// Which slot each audio track plays through: `(track, slot)` pairs;
+    /// every other track has none.
+    pub fn set_track_slots(&self, players: impl IntoIterator<Item = (usize, usize)>) {
+        // Called every UI frame: no allocation.
+        let mut next = [0u32; crate::sequencer::MAX_TRACKS];
+        for (track, slot) in players {
+            if let Some(entry) = next.get_mut(track) {
+                *entry = slot as u32 + 1;
+            }
+        }
+        for (cell, value) in self.track_slots.iter().zip(next) {
+            cell.store(value, Ordering::Release);
+        }
+    }
+
+    /// Whether `track` is an audio track with a player.
+    pub fn track_has_slot(&self, track: usize) -> bool {
+        self.track_slots.get(track).is_some_and(|slot| slot.load(Ordering::Acquire) != 0)
+    }
+
+    /// The callback's per-block transport report to the slice voices.
+    pub fn publish_slice_transport(&self, playing: bool) {
+        self.slices_playing.store(playing, Ordering::Relaxed);
+    }
+
+    /// Hand `slice` to `track`'s player for the block about to render
+    /// (audio callback). False when the track has no player or its queue
+    /// is full: the slice is lost.
+    pub fn push_slice(&self, track: usize, slice: SliceStart) -> bool {
+        let Some(slot) = self.track_slots.get(track).map(|slot| slot.load(Ordering::Acquire)) else {
+            return false;
+        };
+        if slot == 0 || slot as usize > self.len.load(Ordering::Acquire).min(MAX_AUDIO_SLOTS) {
+            return false;
+        }
+        let Some(slot) = (unsafe { self.slots[slot as usize - 1].load(Ordering::Acquire).as_ref() }) else {
+            return false;
+        };
+        slot.slices.push(slice).is_ok()
     }
 }
 

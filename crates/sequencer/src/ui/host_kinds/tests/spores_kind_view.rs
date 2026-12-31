@@ -223,6 +223,13 @@ fn the_spores_tab_lays_out_the_orb_over_three_stem_cards_and_the_library_sidebar
         assert_laid_out(find_debug(&layout, &format!("spores-orig-{card}")).expect("orig toggle"), "orig toggle");
         assert_laid_out(find_debug(&layout, &format!("spores-mute-{card}")).expect("mute button"), "mute button");
         assert_laid_out(find_debug(&layout, &format!("spores-solo-{card}")).expect("solo button"), "solo button");
+        assert_laid_out(find_debug(&layout, &format!("spores-hit-{card}")).expect("hit pill"), "hit pill");
+        // The Hit pill sits in the title row and pushes nothing off the card.
+        let card_rect = find_debug(&layout, &format!("spores-card-{card}")).unwrap().rect;
+        for name in ["spores-hit", "spores-sec", "spores-transpose", "spores-card-menu"] {
+            let r = find_debug(&layout, &format!("{name}-{card}")).unwrap().rect;
+            assert!(r.col >= card_rect.col && r.col + r.width <= card_rect.col + card_rect.width - 0.6, "{name}-{card} stays inside its card: {r:?} in {card_rect:?}");
+        }
         assert_laid_out(find_debug(&layout, &format!("spores-sec-{card}")).expect("section text"), "section text");
         assert_laid_out(find_debug(&layout, &format!("spores-card-menu-{card}")).expect("expand gear"), "expand gear");
         let tr_pick = find_debug(&layout, &format!("spores-transpose-{card}")).expect("transpose picker");
@@ -255,6 +262,50 @@ fn the_spores_tab_lays_out_the_orb_over_three_stem_cards_and_the_library_sidebar
     );
     assert_laid_out(find_debug(&layout, "spores-exp-orig-Vocals").expect("expanded orig toggle"), "expanded orig toggle");
     assert_laid_out(find_debug(&layout, "spores-quantize").expect("quantize"), "quantize");
+    assert_laid_out(find_debug(&layout, "spores-hit-exp-Vocals").expect("expanded hit pill"), "expanded hit pill");
+    // The expanded waveform box must never collapse to zero height.
+    let exp_wave_off = find_debug(&layout, "spores-expanded").unwrap().rect;
+    assert!(exp_wave_off.height >= 11.0, "expanded card reserves room for waveform: {exp_wave_off:?}");
+
+    // In Hit mode the zoomed waveform, brick sequence, and compact control
+    // strip all sit inside the expanded editor with finite, nonzero rects.
+    h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+    render(&mut h);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let editor = find_debug(&layout, "spores-expanded").unwrap().rect;
+    let bricks = find_debug(&layout, "spores-hit-bricks-Vocals").expect("hit bricks row");
+    assert_laid_out(bricks, "hit bricks row");
+    assert!(
+        bricks.rect.row >= editor.row && bricks.rect.row + bricks.rect.height <= editor.row + editor.height + 0.01,
+        "bricks row inside editor: {:?} in {editor:?}", bricks.rect
+    );
+    for i in 0..8 {
+        let b = find_debug(&layout, &format!("spores-hit-brick-Vocals-{i}")).unwrap_or_else(|| panic!("brick {i}"));
+        assert_laid_out(b, &format!("brick {i}"));
+    }
+    let quantize = find_debug(&layout, "spores-quantize").unwrap().rect;
+    assert!(quantize.row + quantize.height <= editor.row + editor.height + 0.01, "quantize row inside the editor: {quantize:?} in {editor:?}");
+    let mut right = {
+        let r = find_debug(&layout, "spores-hit-exp-Vocals").expect("hit pill, on").rect;
+        r.col + r.width
+    };
+    for control in ["orb", "punch", "rate", "len", "chops", "swing", "rest", "tie", "rev", "stutter", "deal", "clear"] {
+        let node = find_debug(&layout, &format!("spores-hit-{control}-Vocals")).unwrap_or_else(|| panic!("{control} control"));
+        assert_laid_out(node, control);
+        if matches!(control, "rate" | "len" | "chops") {
+            assert_eq!(node.widget_type, "dropdown", "{control} should be a dropdown widget");
+        }
+        let r = node.rect;
+        assert!(r.col >= right - 0.01, "{control} starts after its neighbour: {r:?} vs {right}");
+        assert!(
+            r.col + r.width <= editor.col + editor.width + 0.01 && r.row >= editor.row && r.row + r.height <= editor.row + editor.height + 0.01,
+            "{control} sits inside the editor: {r:?} in {editor:?}"
+        );
+        right = r.col + r.width;
+    }
+    h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+    render(&mut h);
 
     // The library sidebar uses native theme tokens, a native search input,
     // and a native tree widget with finite, nonzero measured geometry.
@@ -1101,7 +1152,23 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
     h.eval(&format!("(alez.spores.play/toggle-original! (instance-ref {id}) :rhythm)"));
     h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 3)"));
     h.eval(&format!("(alez.spores.play/toggle-loop! (instance-ref {id}) :synths)"));
+    h.eval(&format!(
+        "(let ((s (instance-ref {id})))
+           (do (alez.spores.play/toggle-hit! s :vocals)
+               (alez.spores.play/set-hit! s :vocals :every 2)
+               (alez.spores.play/set-hit! s :vocals :chance 0.5)
+               (alez.spores.play/set-hit! s :vocals :pick \"random\")))"
+    ));
     render(&mut h);
+    let hit_of = |h: &mut Harness, card: &str| {
+        eval_str(
+            h,
+            &format!(
+                "(let ((x (alez.spores.play/hit-of (alez.spores.play/card-of (instance-ref {id}) :{card}))))
+                   (str (list x.on x.every x.len x.chance x.pick x.held)))"
+            ),
+        )
+    };
 
     // 1. Print views state exactly as project save does, wipe live session, and restore quoted.
     let printed = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
@@ -1130,6 +1197,9 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
         ),
     );
     assert_eq!(summary, "2 (\"aaa\" \"bbb\") 1 0.35 true 3 true true", "v1 round-trip: {summary}");
+    // A card's Hit mode saves with it.
+    assert_eq!(hit_of(&mut h, "vocals"), "(true 2 2 0.5 \"random\" 0)");
+    assert_eq!(hit_of(&mut h, "rhythm"), "(false 4 2 1 \"follow\" 0)");
 
     // 2. Legacy raw-dict `{:base ...}` recovery (projects saved before v1 encoding).
     let legacy = format!(
@@ -1161,6 +1231,7 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
         "2 (\"Song A\" \"Song B\") :alt 1 2 1 2 true -2 true false true",
         "legacy raw-dict recovery: {legacy_summary}"
     );
+    assert_eq!(hit_of(&mut h, "vocals"), "(false 4 2 1 \"follow\" 0)", "an older session has no card in Hit mode");
 }
 
 #[test]
@@ -1827,4 +1898,116 @@ fn removing_non_playing_song_or_slot_preserves_currently_playing_stems() {
         rhythm_req_before,
         "removing the base song must not interrupt Rhythm which was playing Song B"
     );
+}
+
+/// Hit mode (docs/audio-slice-events-spec.md §6): a card in Hit mode stops
+/// looping its section and its instance's generator fires short slices of
+/// that section's clips on the card's tracks instead. Turning it off
+/// relaunches the loop.
+#[test]
+fn a_card_in_hit_mode_stops_its_loop_and_the_generator_fires_slices_of_its_section() {
+    let mut h = distro();
+    let (id, _buffer) = create_spores(&mut h);
+    run_until(&mut h, 240, |h| stage(h, id) == 5.0);
+    let calls = stub_library(&mut h);
+    h.eval(&format!("(alez.spores.play/add-song! (instance-ref {id}) \"aaa\" \"Song A\")"));
+    render(&mut h);
+    run_until(&mut h, 3, |_| false);
+    let toggle = |h: &mut Harness| {
+        h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+        render(h);
+        run_until(h, 3, |_| false);
+    };
+    let hits = |h: &mut Harness| eval_str(h, &format!("(let ((s (instance-ref {id}))) (str s.hits))"));
+    assert_eq!(hits(&mut h), "()", "no card hits until asked");
+
+    // The vocals card's track and its first section's clip (10 s of a
+    // 1 kHz-rate stub: frames 0..10 000, five bars).
+    let ti: usize = eval_str(&mut h, &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 4))) (str t.index))"))
+        .parse()
+        .unwrap();
+    let stable = h.app.audio_clip_track_id(ti).unwrap();
+    let clip = h.app.audio_clip_store().clips(stable)[0].id.0;
+
+    calls.borrow_mut().clear();
+    toggle(&mut h);
+    let entry = eval_str(
+        &mut h,
+        &format!(
+            "(let ((s (instance-ref {id})) (e (first s.hits)))
+               (str (list e.on e.rate e.len e.swing (len e.steps) (len e.banks) (len (get (first e.banks) :pads)))))"
+        ),
+    );
+    assert_eq!(entry, "(true 2 8 57 8 1 8)");
+    assert!(calls.borrow().is_empty(), "a card in Hit mode launches no loop: {:?}", calls.borrow());
+
+    // Straight 1/8 pattern: 4 bricks: A (pad 0), D tied across slot 2 (pad 3, dur 1.0),
+    // rest on slot 3, F reversed (pad 5, rate -1) — and verify offsets, durations, rest & reverse.
+    h.eval(&format!(
+        "(let ((s (instance-ref {id})))
+           (do (alez.spores.play/set-hit-swing! s :vocals 50)
+               (alez.spores.play/set-hit! s :vocals :len 4)
+               (alez.spores.play/stamp-hit-pad! s :vocals 0 0)
+               (alez.spores.play/stamp-hit-pad! s :vocals 1 3)
+               (alez.spores.play/toggle-hit-step-type! s :vocals 2 \"tie\")
+               (alez.spores.play/stamp-hit-pad! s :vocals 3 5)
+               (alez.spores.play/toggle-hit-step-flag! s :vocals 3 :rev)))"
+    ));
+    let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 1).unwrap();
+    assert_eq!(run.failure, None);
+    assert!(run.hits.is_empty(), "slices, not notes: {:?}", run.hits);
+    // 1 bar = 4 beats = 8 eighths = 2 cycles of the 4-brick strand (3 hits per cycle = 6 slices).
+    // 10 000 frames / 8 chops = 1 250 frames per chop.
+    let fired: Vec<(f64, usize, u64, f64, Option<f32>, f32)> =
+        run.slices.iter().map(|s| (s.beat, s.track, s.clip, s.offset, s.duration, s.rate)).collect();
+    assert_eq!(
+        fired,
+        vec![
+            (0.0, ti, clip, 0.0, Some(0.5), 1.0),
+            (0.5, ti, clip, 3_750.0, Some(1.0), 1.0),
+            (1.5, ti, clip, 6_250.0, Some(0.5), -1.0),
+            (2.0, ti, clip, 0.0, Some(0.5), 1.0),
+            (2.5, ti, clip, 3_750.0, Some(1.0), 1.0),
+            (3.5, ti, clip, 6_250.0, Some(0.5), -1.0),
+        ]
+    );
+
+    // An edit made while stopped (the tick asleep) reaches the generator
+    // before Play: the session wakes the tick, which re-projects.
+    h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 3)"));
+    run_until(&mut h, 3, |_| false);
+    assert_eq!(eval_str(&mut h, &format!("(let ((s (instance-ref {id}))) (str (get (first s.hits) :pitch)))")), "3");
+    h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 0)"));
+    run_until(&mut h, 3, |_| false);
+    assert_eq!(eval_str(&mut h, &format!("(let ((s (instance-ref {id}))) (str (get (first s.hits) :pitch)))")), "0");
+
+    // Live Spore orb scrub overrides the fired chop on every quantized beat
+    // without touching the recorded brick sequence; releasing resumes it.
+    h.eval(&format!("(alez.spores.play/set-hit-scrub! (instance-ref {id}) :vocals 6)"));
+    let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 1).unwrap();
+    assert_eq!(run.slices.len(), 8);
+    assert!(run.slices.iter().all(|s| s.offset == 7_500.0 && s.rate == 1.0), "orb scrub held on chop G: {:?}", run.slices);
+    h.eval(&format!("(alez.spores.play/set-hit-scrub! (instance-ref {id}) :vocals nil)"));
+    let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 1).unwrap();
+    assert_eq!(run.slices.len(), 6, "releasing orb resumes recorded brick sequence");
+
+    // Persistence: encode/decode round-trips Hit settings and brick sequence.
+    let roundtrip = eval_str(
+        &mut h,
+        &format!(
+            "(let ((s (instance-ref {id}))
+                   (enc (alez.spores.play/encode-session s.session))
+                   (dec (nth (alez.spores.play/decode-saved-row (list {id} enc)) 1))
+                   (vc (first (filter |c| (= c.card :vocals) dec.cards)))
+                   (h (alez.spores.play/hit-of vc)))
+               (str (list h.on h.rate h.len h.swing (get (nth h.steps 1) :pad) (get (nth h.steps 2) :type) (get (nth h.steps 3) :rev))))"
+        ),
+    );
+    assert_eq!(roundtrip, "(true 2 4 50 3 \"tie\" true)");
+
+    // Off again: nothing to fire, and the loop relaunches.
+    calls.borrow_mut().clear();
+    toggle(&mut h);
+    assert_eq!(hits(&mut h), "()");
+    assert!(calls.borrow().iter().any(|c| launched_source(&h, c) == "aaa-v"), "the loop is back: {:?}", calls.borrow());
 }

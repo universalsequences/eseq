@@ -260,6 +260,8 @@ pub(crate) struct GeneratorTickContext {
     pub(super) controls: Vec<crate::mixer_control::EmittedMixerControl>,
     /// Lock holds pushed by `seq-emit :lock true`.
     pub(super) locks: Vec<crate::generator::EmittedLockHold>,
+    /// Audio clip slices pushed by `seq-emit-slice`.
+    pub(super) slices: Vec<crate::generator::EmittedSlice>,
     /// The gate other sequencers hold on this generator at this boundary
     /// (`gen-gate`, docs/jaki-trig-modes-spec.md §4).
     pub(super) gate: crate::generator::GeneratorGateView,
@@ -1405,6 +1407,7 @@ impl ScratchControlRuntime {
                 state: input.state,
                 emitted: Vec::new(),
                 controls: Vec::new(),
+                slices: Vec::new(),
                 locks: Vec::new(),
                 gate: input.gate,
             });
@@ -1424,6 +1427,7 @@ impl ScratchControlRuntime {
             emitted: ctx.emitted,
             controls: ctx.controls,
             locks: ctx.locks,
+            slices: ctx.slices,
             random_state: ctx.random_state,
             state: ctx.state,
         })
