@@ -3407,6 +3407,8 @@ fn resolve_slice(
                 // the source's end): a start past the clip's end plays nothing.
                 limit_frame: end.max(0.0),
                 max_host_frames: emission.max_host_frames,
+                max_seconds: 0.0,
+                audition: false,
                 rate: slice.rate * 2f32.powf(clip.transpose / 12.0),
                 gain: slice.gain * 10f32.powf(clip.gain_db / 20.0),
                 fade_in_seconds: slice.fade_in_seconds,

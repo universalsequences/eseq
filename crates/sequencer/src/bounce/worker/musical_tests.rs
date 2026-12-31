@@ -868,10 +868,17 @@ fn a_spores_instance_in_hit_mode_plays_its_hits_in_the_export() {
         ("track", L::Number(track as f64)), ("clip", L::Number(clip.0 as f64)),
         ("offset", L::Number(0.0)), ("len", L::Number(48_000.0)),
     ]);
+    let bank = map(vec![("full", chop.clone()), ("pads", L::List(vec![chop]))]);
+    let hit_brick = map(vec![
+        ("type", L::String("chop".into())), ("pad", L::Number(0.0)),
+        ("rev", L::Bool(false)), ("stutter", L::Bool(false)), ("pitch", L::Number(0.0)),
+    ]);
+    let rest_brick = map(vec![("type", L::String("rest".into()))]);
     let card = map(vec![
-        ("on", L::Bool(true)), ("every", L::Number(4.0)), ("len", L::Number(2.0)), ("chance", L::Number(1.0)),
-        ("pick", L::String("follow".into())), ("held", L::Number(0.0)), ("pitch", L::Number(0.0)),
-        ("beats", L::Number(2.0)), ("chops", L::List(vec![chop])),
+        ("on", L::Bool(true)), ("rate", L::Number(2.0)), ("len", L::Number(2.0)),
+        ("swing", L::Number(50.0)), ("pitch", L::Number(0.0)),
+        ("steps", L::List(vec![hit_brick, rest_brick])),
+        ("banks", L::List(vec![bank])),
     ]);
     app.state
         .write_current_scene_slot(crate::lisp_host::instance_document_slot(id, "hits"), L::List(vec![card]))

@@ -38,8 +38,16 @@ pub struct SliceStart {
     /// source: the source's end. A span that starts at or past it plays
     /// nothing.
     pub limit_frame: f64,
-    /// The longest it may sound, in host frames (a `:dur`); 0: the span.
+    /// The longest it may sound, in host frames (a `:dur`); 0: use
+    /// `max_seconds` if set, else the span.
     pub max_host_frames: u64,
+    /// Optional cap in seconds when the caller does not know the host sample
+    /// rate (live audition from the UI); ignored when `max_host_frames > 0`.
+    pub max_seconds: f32,
+    /// True for a one-shot live audition (clicking a chop on the waveform):
+    /// plays immediately on the next audio block even when transport is
+    /// stopped, and is not cancelled by transport stop.
+    pub audition: bool,
     /// Source frames per source-rate frame: 1 is the source's own speed and
     /// pitch whatever the device rate. Negative plays the span backwards,
     /// from its end.
@@ -59,6 +67,8 @@ impl Default for SliceStart {
             frames: 0.0,
             limit_frame: 0.0,
             max_host_frames: 0,
+            max_seconds: 0.0,
+            audition: false,
             rate: 1.0,
             gain: 1.0,
             fade_in_seconds: DEFAULT_SLICE_FADE_SECONDS,
@@ -90,6 +100,8 @@ struct SliceVoice {
     /// Cut short (stolen, or the transport stopped): `release` runs 1..0.
     releasing: bool,
     release: f32,
+    /// One-shot live audition: survives transport stop.
+    audition: bool,
     /// Start order, for stealing the oldest.
     serial: u64,
 }
@@ -163,10 +175,19 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
     } else {
         ((hi - 1.0 - lo) / -step).floor() as u64 + 1
     };
-    let length = if start.max_host_frames > 0 { span.min(start.max_host_frames) } else { span };
-    // A slice handed over late keeps its place on the timeline: it joins
-    // where it would have been, under its fade-in.
-    let late = block_start.saturating_sub(start.sample_time);
+    let max_host_frames = if start.max_host_frames > 0 {
+        start.max_host_frames
+    } else if start.max_seconds.is_finite() && start.max_seconds > 0.0 {
+        (f64::from(start.max_seconds) * host_rate.max(1.0)).round().max(1.0) as u64
+    } else {
+        0
+    };
+    let length = if max_host_frames > 0 { span.min(max_host_frames) } else { span };
+    // Live audition with sample_time 0 starts immediately on frame 0 of this
+    // block. Otherwise a slice handed over late keeps its place on the
+    // timeline: it joins where it would have been, under its fade-in.
+    let immediate = start.audition && start.sample_time == 0;
+    let late = if immediate { 0 } else { block_start.saturating_sub(start.sample_time) };
     if late >= length {
         return None;
     }
@@ -176,7 +197,7 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
     Some(SliceVoice {
         active: true,
         clip: start.clip,
-        wait: start.sample_time.saturating_sub(block_start),
+        wait: if immediate { 0 } else { start.sample_time.saturating_sub(block_start) },
         position: origin + step * late as f64,
         step,
         age: 0,
@@ -186,6 +207,7 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
         gain: if start.gain.is_finite() { start.gain } else { 0.0 },
         releasing: false,
         release: 1.0,
+        audition: start.audition,
         serial: 0,
     })
 }
@@ -248,7 +270,7 @@ pub(super) fn render_slices(
     right: &mut [f32],
 ) {
     while let Some(start) = queue.pop() {
-        if !playing {
+        if !playing && !start.audition {
             continue;
         }
         let Some(source) = playback.and_then(|playback| playback.source(start.clip)) else {
@@ -279,7 +301,7 @@ pub(super) fn render_slices(
         if !voice.active {
             continue;
         }
-        if !playing {
+        if !playing && !voice.audition {
             if voice.wait > 0 || voice.age == 0 {
                 voice.active = false;
                 continue;
@@ -571,5 +593,23 @@ mod tests {
         player.queue.push(hard(0, 0.0, 100.0)).unwrap();
         player.render(&[], 256, 256, true);
         assert_eq!(player.report.dropped(), 1);
+    }
+
+    #[test]
+    fn audition_slices_play_immediately_when_stopped_and_cap_by_seconds() {
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.rendered = 10_000;
+        let audition = SliceStart {
+            sample_time: 0,
+            audition: true,
+            max_seconds: 0.01, // 480 frames at 48 kHz
+            ..hard(0, 200.0, 5_000.0)
+        };
+        player.queue.push(audition).unwrap();
+        player.render(&[], 600, 256, false);
+        assert_eq!(player.report.started(), 1);
+        assert_eq!(player.left[0], 201.0);
+        assert_eq!(player.left[479], 680.0);
+        assert_eq!(player.left[480], 0.0);
     }
 }

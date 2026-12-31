@@ -219,6 +219,9 @@ struct WaveformView {
     /// slice boundary. Inactive markers stay visible and editable, and playback
     /// runs straight through them.
     slice_active: Vec<bool>,
+    slice_colors: Vec<crate::backend::Color>,
+    slice_labels: Vec<String>,
+    slice_end: Option<f64>,
     active_slice: Option<usize>,
     /// The explicitly picked slice, with no playhead fallback. `active_slice`
     /// is a *display* value and resolves to whatever chop the playhead is in;
@@ -348,7 +351,7 @@ Example: (waveform :buffer buf :view-start v.start :view-duration v.dur \
             "buffer", "on-action", "view-start", "view-duration", "zoom-min-duration",
             "zoom-max-duration", "selection-start", "selection-end", "marker-selection", "marker-style", "range-start",
             "range-end", "playhead-beat", "playhead-map",
-            "active-marker", "playhead-time", "cursor-time", "slices", "slice-active", "playhead-slice", "stereo-lanes",
+            "active-marker", "playhead-time", "cursor-time", "slices", "slice-active", "slice-colors", "slice-labels", "slice-end", "playhead-slice", "stereo-lanes",
             "active-slice", "slice-select", "slices-editable", "transients", "warp-markers", "selected-warp-marker", "grid-subdivide", "snap-to-grid", "snap-mode", "stamp-overlay", "edit-highlight", "header-height", "sidebar-width", "time-ruler",
             "ruler-font-size", "ruler-color", "ruler-bg", "grid-major-color",
             "grid-minor-color", "bg", "background-color", "waveform-color",
@@ -1190,18 +1193,68 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
         }));
     }
 
-    if let Some((start, end)) = view.active_slice_range() {
-        let start = start.max(view.view_start);
-        let end = end.min(view.view_start + view.view_duration);
-        if end > start {
-            let mut color = active_marker_color(&node.props);
-            color.a *= 0.14;
+    if view.slice_colors.is_empty() {
+        if let Some((start, end)) = view.active_slice_range() {
+            let start = start.max(view.view_start);
+            let end = end.min(view.view_start + view.view_duration);
+            if end > start {
+                let mut color = active_marker_color(&node.props);
+                color.a *= 0.14;
+                primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                    x: view.x_for_time(start),
+                    y: content.row,
+                    width: (view.x_for_time(end) - view.x_for_time(start)).max(0.0),
+                    height: content.height,
+                    color,
+                }));
+            }
+        }
+    } else {
+        // Per-slice color-coded regions: subtle wash + top accent bar, brighter
+        // when the slice is active (playing or picked).
+        let view_end = view.view_start + view.view_duration;
+        let last_end = view
+            .slice_end
+            .or_else(|| view.buffer.as_ref().map(|buffer| view.axis_end(buffer)))
+            .unwrap_or(view_end);
+        let top_bar_h = (0.16_f32).min(content.height);
+        for (index, &start) in view.slices.iter().enumerate() {
+            if !start.is_finite() || !view.slice_is_active(index) {
+                continue;
+            }
+            let end = view
+                .slices
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find(|(next_i, t)| t.is_finite() && view.slice_is_active(*next_i))
+                .map(|(_, t)| *t)
+                .unwrap_or(last_end);
+            if end <= view.view_start || start >= view_end {
+                continue;
+            }
+            let (from, to) = (start.max(view.view_start), end.min(view_end));
+            let x0 = view.x_for_time(from);
+            let width = (view.x_for_time(to) - x0).max(0.0);
+            let is_active = view.active_slice == Some(index);
+            let Some(base) = view.slice_color(index) else { continue };
+            let mut wash = base;
+            wash.a *= if is_active { 0.24 } else { 0.08 };
             primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: view.x_for_time(start),
+                x: x0,
                 y: content.row,
-                width: (view.x_for_time(end) - view.x_for_time(start)).max(0.0),
+                width,
                 height: content.height,
-                color,
+                color: wash,
+            }));
+            let mut bar = base;
+            bar.a *= if is_active { 1.0 } else { 0.65 };
+            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                x: x0 + 0.06,
+                y: content.row,
+                width: (width - 0.12).max(0.0),
+                height: top_bar_h,
+                color: bar,
             }));
         }
     }
@@ -1572,8 +1625,9 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             }));
             continue;
         }
-        let mut line = active_color;
-        line.a *= lod.active_line_alpha;
+        let color_for_slice = view.slice_color(index).unwrap_or(active_color);
+        let mut line = color_for_slice;
+        line.a *= if view.slice_colors.is_empty() { lod.active_line_alpha } else { 0.45 };
         primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
             x: sx,
             y: content.row,
@@ -1581,26 +1635,76 @@ fn build_primitives(node: &LayoutNode, viewport: WidgetViewport) -> Vec<GpuPrimi
             height: content.height,
             color: line,
         }));
-        if lod.active_flags {
-            let flag_height = SLICE_FLAG_HEIGHT.min(content.height);
-            primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
-                points: [
-                    [x - SLICE_FLAG_HALF_WIDTH, content.row],
-                    [x + SLICE_FLAG_HALF_WIDTH, content.row],
-                    [x, content.row + flag_height],
-                ],
-                color: active_color,
-            }));
-        } else {
-            // Too dense for flags: a full-strength tick in the band keeps the
-            // grab point visible without the flags fusing into one bar.
-            primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
-                x: sx,
-                y: content.row,
-                width: sw,
-                height: band_height,
-                color: active_color,
-            }));
+        if view.slice_colors.is_empty() {
+            if lod.active_flags {
+                let flag_height = SLICE_FLAG_HEIGHT.min(content.height);
+                primitives.push(GpuPrimitive::Triangle(GpuTrianglePrimitive {
+                    points: [
+                        [x - SLICE_FLAG_HALF_WIDTH, content.row],
+                        [x + SLICE_FLAG_HALF_WIDTH, content.row],
+                        [x, content.row + flag_height],
+                    ],
+                    color: active_color,
+                }));
+            } else {
+                // Too dense for flags: a full-strength tick in the band keeps the
+                // grab point visible without the flags fusing into one bar.
+                primitives.push(GpuPrimitive::Quad(GpuQuadPrimitive {
+                    x: sx,
+                    y: content.row,
+                    width: sw,
+                    height: band_height,
+                    color: active_color,
+                }));
+            }
+        }
+    }
+    if !view.slice_labels.is_empty() {
+        let view_end = view.view_start + view.view_duration;
+        let last_end = view
+            .slice_end
+            .or_else(|| view.buffer.as_ref().map(|buffer| view.axis_end(buffer)))
+            .unwrap_or(view_end);
+        let transparent_bg = crate::backend::Color::rgba(0.0, 0.0, 0.0, 0.0);
+        for (index, &start) in view.slices.iter().enumerate() {
+            if !start.is_finite() || !view.slice_is_active(index) {
+                continue;
+            }
+            let Some(label) = view.slice_labels.get(index).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let end = view
+                .slices
+                .iter()
+                .enumerate()
+                .skip(index + 1)
+                .find(|(next_i, t)| t.is_finite() && view.slice_is_active(*next_i))
+                .map(|(_, t)| *t)
+                .unwrap_or(last_end);
+            if end <= view.view_start || start >= view_end {
+                continue;
+            }
+            let x0 = view.x_for_time(start.max(view.view_start));
+            let x1 = view.x_for_time(end.min(view_end));
+            if x1 - x0 < 1.2 {
+                continue;
+            }
+            let fg = view.slice_color(index).unwrap_or(active_color);
+            primitives.push(GpuPrimitive::ProportionalText(
+                GpuProportionalTextPrimitive {
+                    row: content.row + 0.22,
+                    col: x0 + 0.35,
+                    align_width: 0.0,
+                    h_align: 0.0,
+                    text: label.clone(),
+                    font_size: 9.5,
+                    scale: 1.0,
+                    fg,
+                    bg: transparent_bg,
+                    face: crate::ui::glyph_atlas::TextFace::Bold,
+                    fade_width: 0.0,
+                },
+            ));
         }
     }
 
@@ -1715,6 +1819,33 @@ impl WaveformView {
                 .into_iter()
                 .map(|value| value != 0.0)
                 .collect(),
+            slice_colors: props
+                .get("slice-colors")
+                .map(|value| match value {
+                    Value::List(items) => items
+                        .iter()
+                        .filter_map(|item| theme::parse_color_value(&item.borrow()))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default(),
+            slice_labels: props
+                .get("slice-labels")
+                .map(|value| match value {
+                    Value::List(items) => items
+                        .iter()
+                        .map(|item| match &*item.borrow() {
+                            Value::String(s) => s.clone(),
+                            _ => String::new(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default(),
+            slice_end: props
+                .get("slice-end")
+                .and_then(as_number)
+                .filter(|t| t.is_finite()),
             active_slice,
             selected_slice,
             slice_select: get_bool(props, "slice-select", false),
@@ -2074,6 +2205,13 @@ impl WaveformView {
     /// Markers default to active when no flag list is supplied.
     fn slice_is_active(&self, index: usize) -> bool {
         self.slice_active.get(index).copied().unwrap_or(true)
+    }
+
+    fn slice_color(&self, index: usize) -> Option<crate::backend::Color> {
+        if self.slice_colors.is_empty() {
+            return None;
+        }
+        Some(self.slice_colors[index % self.slice_colors.len()])
     }
 
     /// The slice a click lands in: the last division at or before `time`.

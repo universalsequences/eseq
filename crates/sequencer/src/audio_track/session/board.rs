@@ -6,7 +6,7 @@
 //! can answer synchronously. Lives in the `AudioSlotRegistry`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::SessionStatus;
 use crate::sequencer::{AudioClip, AudioClipId, MAX_TRACKS};
@@ -76,6 +76,8 @@ pub struct AudioClipBoard {
     index: Mutex<Vec<ClipIndexEntry>>,
     /// Each decoded source's (sample rate, frames), by source.
     source_infos: Mutex<std::collections::HashMap<String, (u32, usize)>>,
+    /// Each analysed source's sorted onset frames, by source.
+    source_onsets: Mutex<std::collections::HashMap<String, Arc<[u32]>>>,
 }
 
 impl Default for AudioClipBoard {
@@ -86,6 +88,7 @@ impl Default for AudioClipBoard {
             tracks: (0..MAX_TRACKS).map(|_| TrackBoard::default()).collect(),
             index: Mutex::new(Vec::new()),
             source_infos: Mutex::new(std::collections::HashMap::new()),
+            source_onsets: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -219,6 +222,16 @@ impl AudioClipBoard {
     /// `source`'s sample rate and length in frames, once it is decoded.
     pub fn source_info(&self, source: &str) -> Option<(u32, usize)> {
         self.source_infos.lock().unwrap().get(source).copied()
+    }
+
+    /// Replace the analysed sources' sorted onset tables.
+    pub fn replace_source_onsets(&self, onsets: std::collections::HashMap<String, Arc<[u32]>>) {
+        *self.source_onsets.lock().unwrap() = onsets;
+    }
+
+    /// `source`'s detected onset frames, once analysed.
+    pub fn source_onsets(&self, source: &str) -> Option<Arc<[u32]>> {
+        self.source_onsets.lock().unwrap().get(source).cloned()
     }
 
     /// A native made clip `id`: index it at once (pending).

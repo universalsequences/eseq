@@ -1,4 +1,4 @@
-;; alez.spores.hits — the scheduler side of a card's Hit mode
+;; alez.spores.hits — the scheduler side of a card's Hit sequencer
 ;; (docs/audio-slice-events-spec.md §6). No UI imports: the scheduler VM
 ;; loads only this and eseq.chop.
 ;;
@@ -6,53 +6,88 @@
 ;; field holds one entry per card in Hit mode, written by
 ;; alez.spores.play/sync-hits!:
 ;;
-;;   (dict :on true :every 4 :len 2 :chance 1 :pick "follow" :held 0
-;;         :pitch 0 :beats 16 :chops (chop …))
+;;   (dict :on true :rate 2 :len 8 :swing 57 :pitch 0
+;;         :steps ((dict :type "chop" :pad 0 :rev false :stutter false :pitch 0) …)
+;;         :banks ((dict :full chop :pads (chop0 chop1 …)) …))
 ;;
-;; :chops is the card's section, one chop per stem track (eseq.chop), and
-;; :beats how long that section is. Every :every sixteenths, with
-;; probability :chance, the card fires :len sixteenths of each chop: the
-;; part the loop would be playing now ("follow"), the part it was playing
-;; when Hold was picked ("hold", :held), or any sixteenth ("random").
+;; Every `:rate` sixteenths (1 = 1/16, 2 = 1/8, 4 = 1/4), the card steps
+;; through `:steps` (wrapping at `:len`). A "chop" brick fires its pad across
+;; every stem bank, extended across any trailing "tie" bricks; "rest" and
+;; "tie" emit nothing. Odd steps delay by `:swing` (50 = straight).
 
 (module alez.spores.hits)
 
 (import eseq.chop)
 
-(export hit-tick hit-step)
+(export hit-tick)
 
 (def hit-num (v d) (if (number? v) v d))
 
-;; The sixteenth of its section a card in Hit mode fires at sixteenth `step`
-;; of the song.
-(def hit-step (h step steps)
-  (let ((pick (get h :pick)))
-    (if (= pick "hold")
-      (eseq.chop/chop-wrap (hit-num (get h :held) 0) steps)
-      (if (= pick "random")
-        (min (- steps 1) (floor (* (gen-rand) steps)))
-        (eseq.chop/chop-wrap step steps)))))
+;; Count consecutive "tie" bricks immediately after `slot` (wrapping at `n`).
+(def count-ties (steps slot n)
+  (reduce (lambda (acc k)
+            (if (nth acc 1)
+              (let ((b (nth steps (eseq.chop/chop-wrap (+ slot k) n))))
+                (if (and (map? b) (= (get b :type) "tie"))
+                  (list (+ (nth acc 0) 1) true)
+                  (list (nth acc 0) false)))
+              acc))
+          (list 0 true)
+          (range 1 n)))
+
+;; Emit one chop brick for one stem bank (forward extends to section end so
+;; tied bricks ring naturally; reverse stays strictly inside the pad chop).
+(def fire-bank-brick! (bank pad-idx at dur rev stutter pitch)
+  (let ((full (get bank :full))
+        (pads (get bank :pads))
+        (pad (eseq.chop/chop-nth pads pad-idx)))
+    (if (and pad full)
+      (let ((span (if rev
+                    pad
+                    (let ((rel (- pad.offset full.offset)))
+                      (eseq.chop/chop-sub full rel (- full.len rel)))))
+            (rate (if rev -1 1)))
+        (if stutter
+          (do (eseq.chop/chop-hit span :at at :dur (* dur 0.48) :rate rate :pitch pitch)
+              (eseq.chop/chop-hit span :at (+ at (* dur 0.5)) :dur (* dur 0.48) :rate rate :pitch pitch :gain 0.8))
+          (eseq.chop/chop-hit span :at at :dur dur :rate rate :pitch pitch)))
+      nil)))
 
 (def hit-card! (h step)
-  (let ((chops (get h :chops))
-        (every (max 1 (round (hit-num (get h :every) 4))))
-        (len-steps (max 0.25 (hit-num (get h :len) 2)))
-        (chance (hit-num (get h :chance) 1))
-        (steps (max 1 (round (* 4 (hit-num (get h :beats) 16)))))
-        (pitch (hit-num (get h :pitch) 0)))
-    (if (and (= (get h :on) true) (list? chops) (not (empty? chops))
-             (= (eseq.chop/chop-wrap step every) 0)
-             (or (>= chance 1) (< (gen-rand) chance)))
-      (let ((s (hit-step h step steps)))
-        (for-each
-          (lambda (c)
-            ;; From the chosen sixteenth to the section's end: :dur cuts the
-            ;; hit at its musical length whatever the source's tempo or
-            ;; the transpose, so it never runs out of source early.
-            (let ((from (* s (/ c.len steps))))
-              (eseq.chop/chop-hit (eseq.chop/chop-sub c from (- c.len from))
-                                  :dur (* len-steps 0.25) :pitch pitch)))
-          chops))
+  (let ((banks (get h :banks))
+        (steps (get h :steps))
+        (rate (max 1 (round (hit-num (get h :rate) 2))))
+        (swing (hit-num (get h :swing) 50))
+        (card-pitch (hit-num (get h :pitch) 0)))
+    (if (and (= (get h :on) true)
+             (list? banks) (not (empty? banks))
+             (list? steps) (not (empty? steps))
+             (= (eseq.chop/chop-wrap step rate) 0))
+      (let ((n (max 1 (min (len steps) (round (hit-num (get h :len) (len steps))))))
+            (hit-idx (floor (/ step rate)))
+            (slot (eseq.chop/chop-wrap hit-idx n))
+            (step-beats (* rate 0.25))
+            (at (if (= (eseq.chop/chop-wrap hit-idx 2) 1)
+                  (* (/ (max 0 (- swing 50)) 100) step-beats 2)
+                  0))
+            (scrub (get h :scrub)))
+        (if (number? scrub)
+          (let ((pad-idx (round scrub)))
+            (for-each
+              (lambda (bank) (fire-bank-brick! bank pad-idx at step-beats false false card-pitch))
+              banks))
+          (let ((brick (nth steps slot)))
+            (if (and (map? brick) (= (get brick :type) "chop"))
+              (let ((ties (nth (count-ties steps slot n) 0))
+                    (dur (* (+ 1 ties) step-beats))
+                    (pad-idx (round (hit-num (get brick :pad) 0)))
+                    (rev (= (get brick :rev) true))
+                    (stutter (= (get brick :stutter) true))
+                    (pitch (+ card-pitch (hit-num (get brick :pitch) 0))))
+                (for-each
+                  (lambda (bank) (fire-bank-brick! bank pad-idx at dur rev stutter pitch))
+                  banks))
+              nil))))
       nil)))
 
 ;; The spores kind's generator :tick.

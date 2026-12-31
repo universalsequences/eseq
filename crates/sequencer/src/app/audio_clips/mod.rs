@@ -240,6 +240,8 @@ pub struct AudioClipRuntime {
     /// lengths were last published at.
     sources_landed: u64,
     source_infos_published: Option<u64>,
+    analyses_landed: u64,
+    source_onsets_published: Option<u64>,
     /// Freshly decoded sources' mixdowns, to queue for analysis; then the
     /// sources queued, and what analysis found.
     to_analyze: Vec<(String, Arc<Vec<f32>>, u32)>,
@@ -292,6 +294,8 @@ impl Default for AudioClipRuntime {
             indexed: None,
             sources_landed: 0,
             source_infos_published: None,
+            analyses_landed: 0,
+            source_onsets_published: None,
             clipboard: None,
             capture: None,
             to_analyze: Vec::new(),
@@ -1176,6 +1180,16 @@ impl App {
                 self.audio_clips.pcm.iter().map(|(source, pcm)| (source.clone(), (pcm.sample_rate, pcm.frames()))).collect(),
             );
         }
+        if self.audio_clips.source_onsets_published != Some(self.audio_clips.analyses_landed) {
+            self.audio_clips.source_onsets_published = Some(self.audio_clips.analyses_landed);
+            board.replace_source_onsets(
+                self.audio_clips
+                    .analyses
+                    .iter()
+                    .map(|(source, analysis)| (source.clone(), Arc::clone(&analysis.onsets)))
+                    .collect(),
+            );
+        }
         self.observe_clip_capture();
     }
 
@@ -1277,6 +1291,7 @@ impl App {
             };
             self.audio_clips.analyzing.remove(&source);
             self.audio_clips.analyses.insert(source, analysis);
+            self.audio_clips.analyses_landed += 1;
             self.audio_clips.view_revision += 1;
         }
         if !self.audio_clips.awaiting_tempo.is_empty() {
@@ -1395,6 +1410,7 @@ impl App {
             .collect();
         self.audio_clips.pcm.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.analyses.retain(|source, _| named.contains(source.as_str()));
+        self.audio_clips.analyses_landed += 1;
         self.audio_clips.analyzing.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source.as_str()));
         self.audio_clips.awaiting_tempo.clear();

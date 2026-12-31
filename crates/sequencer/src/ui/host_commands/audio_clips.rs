@@ -1235,4 +1235,82 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
             Ok(Value::Bool(true))
         },
     );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-audition-slice",
+        "(audio-clip-audition-slice track clip :offset frames :len frames :dur-sec secs :rate ratio :pitch st :gain g :fade ms)",
+        "Immediately audition a slice of `clip` on audio track `track` \
+         (plays on the next audio block even while transport is stopped).",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-audition-slice", &args)?;
+            let clip_id = arg_clip("audio-clip-audition-slice", &args)?;
+            let kw = keyword_args(&args[2..]);
+            let offset = map_number(&kw, "offset").unwrap_or(0.0).max(0.0);
+            let frames = map_number(&kw, "len").filter(|v| *v > 0.0).unwrap_or(0.0);
+            let max_seconds = map_number(&kw, "dur-sec").filter(|v| *v > 0.0).unwrap_or(0.0) as f32;
+            let raw_rate = map_number(&kw, "rate").filter(|v| *v != 0.0).unwrap_or(1.0);
+            let pitch = map_number(&kw, "pitch").unwrap_or(0.0);
+            let gain = map_number(&kw, "gain").unwrap_or(1.0).max(0.0) as f32;
+            let fade_s = map_number(&kw, "fade")
+                .map(|ms| (ms.max(0.0) / 1000.0) as f32)
+                .unwrap_or(sequencer::audio_track::slices::DEFAULT_SLICE_FADE_SECONDS);
+            let slots = s.audio_player_slots();
+            let resolved = slots.board.with_clip(track, clip_id, |clip| {
+                let start_frame = clip.start_frame as f64 + offset;
+                let end = clip.loop_end as f64;
+                let slice = sequencer::audio_track::SliceStart {
+                    sample_time: 0,
+                    clip: clip_id,
+                    start_frame,
+                    frames,
+                    limit_frame: end,
+                    max_host_frames: 0,
+                    max_seconds,
+                    audition: true,
+                    rate: (raw_rate * 2f64.powf(pitch / 12.0)) as f32 * 2f32.powf(clip.transpose / 12.0),
+                    gain: gain * 10f32.powf(clip.gain_db / 20.0),
+                    fade_in_seconds: fade_s,
+                    fade_out_seconds: fade_s,
+                };
+                (slice, clip.source.clone())
+            });
+            let Some((slice, source)) = resolved else {
+                return Ok(Value::Bool(false));
+            };
+            if slots.board.source_info(&source).is_none() {
+                let mut preload = HashMap::new();
+                preload.insert("source".into(), cell(Value::String(source)));
+                enqueue(ctx, "audio-clip-preload", preload);
+            }
+            Ok(Value::Bool(slots.push_slice(track, slice)))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-onsets",
+        "(audio-clip-onsets track clip)",
+        "Detected onset positions of `clip` on audio track `track`, as a list \
+         of source frames relative to the clip's start (empty until analysed).",
+        move |args, _ctx| {
+            let track = arg_track("audio-clip-onsets", &args)?;
+            let clip_id = arg_clip("audio-clip-onsets", &args)?;
+            let board = &s.audio_player_slots().board;
+            let clip_meta = board.with_clip(track, clip_id, |clip| {
+                (clip.source.clone(), clip.start_frame, clip.loop_end)
+            });
+            let Some((source, start, end)) = clip_meta else {
+                return Ok(Value::List(Vec::new()));
+            };
+            let Some(onsets) = board.source_onsets(&source) else {
+                return Ok(Value::List(Vec::new()));
+            };
+            let items = onsets
+                .iter()
+                .map(|&f| u64::from(f))
+                .filter(|&f| f > start && (end == 0 || f < end))
+                .map(|f| cell(Value::Number((f - start) as f64)))
+                .collect();
+            Ok(Value::List(items))
+        },
+    );
 }
