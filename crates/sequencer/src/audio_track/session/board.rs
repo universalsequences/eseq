@@ -27,6 +27,7 @@ struct TrackBoard {
     clip_looping: AtomicBool,
     loading: AtomicBool,
     pitch_bits: AtomicU32,
+    slice_heads: crate::audio_track::SliceHeadsCell,
 }
 
 /// One clip as the natives see it.
@@ -143,6 +144,24 @@ impl AudioClipBoard {
         board.loading.store(loading, Ordering::Relaxed);
     }
 
+    /// The App's per-frame copy of `track`'s currently sounding slice voices.
+    pub fn publish_slice_heads(&self, track: usize, heads: &[crate::audio_track::ActiveSliceHead]) {
+        if let Some(board) = self.tracks.get(track) {
+            board.slice_heads.write(heads);
+        }
+    }
+
+    /// Currently sounding slice voices on `track` (newest first).
+    pub fn slice_heads(
+        &self,
+        track: usize,
+    ) -> ([crate::audio_track::ActiveSliceHead; crate::audio_track::MAX_REPORTED_SLICE_HEADS], usize) {
+        self.tracks
+            .get(track)
+            .map(|board| board.slice_heads.read())
+            .unwrap_or_default()
+    }
+
     /// Forget `track`'s status and pitch (its slot changed: a track
     /// deleted, a project loaded).
     pub fn reset_track(&self, track: usize) {
@@ -150,6 +169,7 @@ impl AudioClipBoard {
             let requested = board.requested.load(Ordering::Relaxed);
             board.applied.fetch_max(requested, Ordering::Relaxed);
             board.pitch_bits.store(0, Ordering::Relaxed);
+            board.slice_heads.write(&[]);
             self.publish(track, &SessionStatus::default(), 0, false);
         }
     }

@@ -9,12 +9,88 @@
 //! the clip's resident source unwarped (rate is varispeed), and ramp in and
 //! out over their own edge fades, so a cut never clicks.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crossbeam_queue::ArrayQueue;
 
 use super::session::AudioSessionPlayback;
 use super::DECLICK_FRAMES;
+
+/// Maximum active slice voices published per track for UI playhead display.
+pub const MAX_REPORTED_SLICE_HEADS: usize = 4;
+
+/// One currently sounding slice voice as reported for waveform/mixer UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ActiveSliceHead {
+    pub clip: u64,
+    /// Current source playhead in seconds.
+    pub position: f64,
+    /// Actual sounding slice span `[start, end]` in source seconds (`start <= end`).
+    pub start: f64,
+    pub end: f64,
+    /// Signed playback rate (`>= 0` forward, `< 0` reverse).
+    pub rate: f32,
+}
+
+#[derive(Default)]
+struct SliceHeadSlot {
+    clip: AtomicU64,
+    pos_bits: AtomicU64,
+    start_bits: AtomicU64,
+    end_bits: AtomicU64,
+    rate_bits: AtomicU32,
+}
+
+/// Lock-free seqlock snapshot of up to [`MAX_REPORTED_SLICE_HEADS`] active
+/// slice voices for one track (written on the audio thread, read on UI/App).
+#[derive(Default)]
+pub struct SliceHeadsCell {
+    seq: AtomicU32,
+    count: AtomicUsize,
+    slots: [SliceHeadSlot; MAX_REPORTED_SLICE_HEADS],
+}
+
+impl SliceHeadsCell {
+    pub fn write(&self, heads: &[ActiveSliceHead]) {
+        let count = heads.len().min(MAX_REPORTED_SLICE_HEADS);
+        self.seq.fetch_add(1, Ordering::Release);
+        self.count.store(count, Ordering::Relaxed);
+        for (slot, head) in self.slots.iter().zip(heads.iter().take(count)) {
+            slot.clip.store(head.clip, Ordering::Relaxed);
+            slot.pos_bits.store(head.position.to_bits(), Ordering::Relaxed);
+            slot.start_bits.store(head.start.to_bits(), Ordering::Relaxed);
+            slot.end_bits.store(head.end.to_bits(), Ordering::Relaxed);
+            slot.rate_bits.store(head.rate.to_bits(), Ordering::Relaxed);
+        }
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn read(&self) -> ([ActiveSliceHead; MAX_REPORTED_SLICE_HEADS], usize) {
+        let mut out = [ActiveSliceHead::default(); MAX_REPORTED_SLICE_HEADS];
+        for _ in 0..8 {
+            let s0 = self.seq.load(Ordering::Acquire);
+            if s0 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let count = self.count.load(Ordering::Relaxed).min(MAX_REPORTED_SLICE_HEADS);
+            for (dst, slot) in out.iter_mut().take(count).zip(self.slots.iter()) {
+                *dst = ActiveSliceHead {
+                    clip: slot.clip.load(Ordering::Relaxed),
+                    position: f64::from_bits(slot.pos_bits.load(Ordering::Relaxed)),
+                    start: f64::from_bits(slot.start_bits.load(Ordering::Relaxed)),
+                    end: f64::from_bits(slot.end_bits.load(Ordering::Relaxed)),
+                    rate: f32::from_bits(slot.rate_bits.load(Ordering::Relaxed)),
+                };
+            }
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == s0 {
+                return (out, count);
+            }
+        }
+        (out, 0)
+    }
+}
 
 /// Slices one track sounds at once. One more releases the oldest.
 pub const MAX_SLICE_VOICES: usize = 16;
@@ -88,6 +164,13 @@ struct SliceVoice {
     wait: u64,
     /// Source frame the next host frame reads.
     position: f64,
+    /// Sounding slice bounds `[start_frame, end_frame]` in source frames.
+    start_frame: f64,
+    end_frame: f64,
+    /// Source sample rate for converting frames to seconds on readout.
+    source_rate: u32,
+    /// Signed playback rate (`>= 0` forward, `< 0` reverse).
+    rate: f32,
     /// Source frames per host frame, signed.
     step: f64,
     /// Host frames sounded, and still to sound.
@@ -132,6 +215,8 @@ pub struct SliceReport {
     /// The clip of the last slice dropped because its source was not
     /// resident (0: none since the last [`SliceReport::take_missing`]).
     missing: AtomicU64,
+    /// Active sounding slice voices as of the end of the last rendered block.
+    heads: SliceHeadsCell,
 }
 
 impl SliceReport {
@@ -149,6 +234,11 @@ impl SliceReport {
     /// The clip a slice last missed its source for, once.
     pub fn take_missing(&self) -> Option<u64> {
         Some(self.missing.swap(0, Ordering::Relaxed)).filter(|clip| *clip != 0)
+    }
+
+    /// Currently sounding slice voices (newest first).
+    pub fn active_heads(&self) -> ([ActiveSliceHead; MAX_REPORTED_SLICE_HEADS], usize) {
+        self.heads.read()
     }
 }
 
@@ -192,6 +282,11 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
         return None;
     }
     let origin = if step > 0.0 { lo } else { hi - 1.0 };
+    let (span_lo, span_hi) = if step > 0.0 {
+        (lo, (lo + step * length as f64).min(hi))
+    } else {
+        (((hi - 1.0) + step * length as f64).max(lo), hi)
+    };
     let half = (length - late) as f32 * 0.5;
     let fade = |seconds: f32| (seconds.max(0.0) * host_rate as f32).min(half);
     Some(SliceVoice {
@@ -199,6 +294,10 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
         clip: start.clip,
         wait: if immediate { 0 } else { start.sample_time.saturating_sub(block_start) },
         position: origin + step * late as f64,
+        start_frame: span_lo,
+        end_frame: span_hi.max(span_lo),
+        source_rate: source_rate.round().max(1.0) as u32,
+        rate: start.rate,
         step,
         age: 0,
         remaining: length - late,
@@ -341,6 +440,49 @@ pub(super) fn render_slices(
             }
         }
     }
+    publish_active_heads(state, report);
+}
+
+fn publish_active_heads(state: &SliceState, report: &SliceReport) {
+    let mut picked: [(u64, ActiveSliceHead); MAX_REPORTED_SLICE_HEADS] =
+        [(0, ActiveSliceHead::default()); MAX_REPORTED_SLICE_HEADS];
+    let mut count = 0usize;
+    for voice in &state.voices {
+        if !voice.active || voice.wait > 0 || voice.releasing || voice.source_rate == 0 {
+            continue;
+        }
+        let inv_rate = 1.0 / f64::from(voice.source_rate);
+        let start = (voice.start_frame * inv_rate).max(0.0);
+        let end = (voice.end_frame * inv_rate).max(start);
+        let position = (voice.position * inv_rate).clamp(start, end);
+        let head = ActiveSliceHead {
+            clip: voice.clip,
+            position,
+            start,
+            end,
+            rate: voice.rate,
+        };
+        let mut pos = count.min(MAX_REPORTED_SLICE_HEADS);
+        if count < MAX_REPORTED_SLICE_HEADS {
+            count += 1;
+        } else if voice.serial <= picked[MAX_REPORTED_SLICE_HEADS - 1].0 {
+            continue;
+        } else {
+            pos = MAX_REPORTED_SLICE_HEADS - 1;
+        }
+        while pos > 0 && voice.serial > picked[pos - 1].0 {
+            if pos < MAX_REPORTED_SLICE_HEADS {
+                picked[pos] = picked[pos - 1];
+            }
+            pos -= 1;
+        }
+        picked[pos] = (voice.serial, head);
+    }
+    let mut heads = [ActiveSliceHead::default(); MAX_REPORTED_SLICE_HEADS];
+    for i in 0..count {
+        heads[i] = picked[i].1;
+    }
+    report.heads.write(&heads[..count]);
 }
 
 #[cfg(test)]
@@ -611,5 +753,30 @@ mod tests {
         assert_eq!(player.left[0], 201.0);
         assert_eq!(player.left[479], 680.0);
         assert_eq!(player.left[480], 0.0);
+    }
+
+    #[test]
+    fn slice_report_publishes_active_heads_for_forward_and_reverse_and_clears_on_stop() {
+        let mut player = Player::new(ramp_playback(7, RATE as usize * 2, RATE));
+        // Forward slice starting at 0.25s, 0.5s long, plus a newer reverse slice at 1.0s..1.5s.
+        let fwd = hard(0, 12_000.0, 24_000.0);
+        let rev = SliceStart { rate: -1.0, ..hard(0, 48_000.0, 24_000.0) };
+        player.render(&[fwd, rev], 4_800, 256, true);
+        let (heads, count) = player.report.active_heads();
+        assert_eq!(count, 2, "both voices active");
+        // Newest voice first (rev, then fwd).
+        assert_eq!(heads[0].clip, 7);
+        assert!(heads[0].rate < 0.0, "reverse slice rate negative: {:?}", heads[0]);
+        assert!((heads[0].start - 1.0).abs() < 1e-3 && (heads[0].end - 1.5).abs() < 1e-3, "{:?}", heads[0]);
+        assert!((heads[0].position - 1.4).abs() < 1e-3, "reverse moved 0.1s back from 1.5s: {:?}", heads[0]);
+        assert_eq!(heads[1].clip, 7);
+        assert!(heads[1].rate > 0.0, "forward slice rate positive: {:?}", heads[1]);
+        assert!((heads[1].start - 0.25).abs() < 1e-3 && (heads[1].end - 0.75).abs() < 1e-3, "{:?}", heads[1]);
+        assert!((heads[1].position - 0.35).abs() < 1e-3, "forward moved 0.1s ahead of 0.25s: {:?}", heads[1]);
+
+        // Stopping transport clears active slice heads at once.
+        player.render(&[], 512, 256, false);
+        let (_, count_stopped) = player.report.active_heads();
+        assert_eq!(count_stopped, 0, "stopped transport clears active slice heads");
     }
 }

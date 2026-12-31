@@ -1146,6 +1146,12 @@ impl App {
                 .and_then(|launch| self.audio_clips.store.get(track_id, AudioClipId(launch.clip)))
                 .is_some_and(|clip| self.audio_clips.source_loading(&clip.source));
             board.publish(track, &status, launch_clip(status.armed), loading);
+            if let Some(report) = self.audio_players.slice_report(slot) {
+                let (heads, count) = report.active_heads();
+                board.publish_slice_heads(track, &heads[..count]);
+            } else {
+                board.publish_slice_heads(track, &[]);
+            }
         }
         let live: Vec<usize> = players.iter().map(|&(track, ..)| track).collect();
         for track in std::mem::take(&mut self.audio_clips.boarded) {

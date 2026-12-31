@@ -53,23 +53,29 @@
 
 ;; The part of `c` starting `from` frames in, `len` frames long, kept inside `c`.
 (def chop-sub (c from len)
-  (let ((start (max 0 (min from (- c.len 1)))))
-    (merge c :offset (+ c.offset start) :len (max 1 (min len (- c.len start))))))
+  (if (not (map? c))
+    nil
+    (let ((start (max 0 (min from (- c.len 1)))))
+      (merge c :offset (+ c.offset start) :len (max 1 (min len (- c.len start)))))))
 
-;; `c` cut into `n` equal chops, in order.
+;; `c` cut into `n` equal chops, in order. Returns () when `c` is nil.
 (def chop-split (c n)
-  (let ((count (max 1 (round n)))
-        (each (/ c.len count)))
-    (map (lambda (i) (chop-sub c (* i each) each)) (range 0 count))))
+  (if (not (map? c))
+    (list)
+    (let ((count (max 1 (round n)))
+          (each (/ c.len count)))
+      (map (lambda (i) (chop-sub c (* i each) each)) (range 0 count)))))
 
 ;; `c` cut at `cuts`: ascending frame positions from the start of `c`, such
 ;; as onsets. A leading 0 is implied; a cut outside `c` is ignored.
 (def chop-cuts (c cuts)
-  (let ((inside (filter (lambda (x) (and (number? x) (> x 0) (< x c.len))) cuts))
-        (starts (cons 0 inside))
-        (ends (append inside (list c.len))))
-    (map (lambda (i) (chop-sub c (nth starts i) (- (nth ends i) (nth starts i))))
-         (range 0 (len starts)))))
+  (if (not (map? c))
+    (list)
+    (let ((inside (filter (lambda (x) (and (number? x) (> x 0) (< x c.len))) cuts))
+          (starts (cons 0 inside))
+          (ends (append inside (list c.len))))
+      (map (lambda (i) (chop-sub c (nth starts i) (- (nth ends i) (nth starts i))))
+           (range 0 (len starts))))))
 
 ;; `i` wrapped into 0..n-1, for any integer `i` (-1 is n-1).
 (def chop-wrap (i n)

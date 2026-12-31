@@ -52,7 +52,10 @@ use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionSha
 
 pub mod session;
 pub mod slices;
-pub use slices::{SliceReport, SliceStart, MAX_SLICE_VOICES};
+pub use slices::{
+    ActiveSliceHead, SliceHeadsCell, SliceReport, SliceStart, MAX_REPORTED_SLICE_HEADS,
+    MAX_SLICE_VOICES,
+};
 use slices::SliceState;
 pub use session::{
     AudioClipBoard, AudioSessionPlayback, BoardStatus, ClipIndexEntry, ClipProgress, ClockReading,

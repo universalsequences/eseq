@@ -382,6 +382,11 @@ pub(crate) mod f {
     pub(crate) const TRACK_SESSION_POSITION: FieldKey = (TRACK, "session-position");
     /// Source second of the shown audio session clip while playing, else -1.
     pub(crate) const TRACK_SHOWN_SESSION_POSITION: FieldKey = (TRACK, "shown-session-position");
+    /// Active slice playhead on the shown audio clip (`-1` while none sounds).
+    pub(crate) const TRACK_SHOWN_SLICE_POSITION: FieldKey = (TRACK, "shown-slice-position");
+    pub(crate) const TRACK_SHOWN_SLICE_START: FieldKey = (TRACK, "shown-slice-start");
+    pub(crate) const TRACK_SHOWN_SLICE_END: FieldKey = (TRACK, "shown-slice-end");
+    pub(crate) const TRACK_SHOWN_SLICE_RATE: FieldKey = (TRACK, "shown-slice-rate");
     pub(crate) const TRACK_SESSION_PROGRESS: FieldKey = (TRACK, "session-progress");
     pub(crate) const TRACK_SESSION_PHASE: FieldKey = (TRACK, "session-phase");
     pub(crate) const TRACK_SESSION_BEATS: FieldKey = (TRACK, "session-beats");
@@ -976,6 +981,7 @@ pub(crate) mod f {
     pub(crate) const CELL_TRACK: FieldKey = (CELL, "track");
     pub(crate) const CELL_PID: FieldKey = (CELL, "pid");
     pub(crate) const CELL_ACTIVE: FieldKey = (CELL, "active");
+    pub(crate) const CELL_SLICING: FieldKey = (CELL, "slicing");
     pub(crate) const CELL_ASSIGNED: FieldKey = (CELL, "assigned");
     pub(crate) const CELL_OVERRIDE: FieldKey = (CELL, "override");
     pub(crate) const CELL_QUEUED: FieldKey = (CELL, "queued");
@@ -1560,6 +1566,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_EDITED_REGION, ":any", Model),
     (f::TRACK_SESSION_POSITION, ":any", Model),
     (f::TRACK_SHOWN_SESSION_POSITION, ":number", Model),
+    (f::TRACK_SHOWN_SLICE_POSITION, ":number", Model),
+    (f::TRACK_SHOWN_SLICE_START, ":number", Model),
+    (f::TRACK_SHOWN_SLICE_END, ":number", Model),
+    (f::TRACK_SHOWN_SLICE_RATE, ":number", Model),
     (f::TRACK_SESSION_PROGRESS, ":any", Model),
     (f::TRACK_SESSION_PHASE, ":number", Model),
     (f::TRACK_SESSION_BEATS, ":number", Model),
@@ -1650,6 +1660,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::CELL_TRACK, "track", Model),
     (f::CELL_PID, ":int", Model),
     (f::CELL_ACTIVE, ":bool", Model),
+    (f::CELL_SLICING, ":bool", Model),
     (f::CELL_ASSIGNED, ":bool", Model),
     (f::CELL_OVERRIDE, ":bool", Model),
     (f::CELL_QUEUED, ":bool", Live),

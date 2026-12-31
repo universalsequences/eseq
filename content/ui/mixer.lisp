@@ -1249,36 +1249,49 @@
       :ar (nth lit 0) :ag (nth lit 1) :ab (nth lit 2))))
 
 ;; A clip slot's launch square: track color (or selected blue) with a dark ▶
-;; at rest; solid black with a bright green ▶ while playing. `active` binds
-;; `#'cell.active` so launching or switching scenes repaints without
-;; re-rendering the mixer.
+;; at rest; solid black with a bright green ▶ while playing; dark with an
+;; amber chop-bar + ▸ (|▸) while sounded by slice events. `active` and
+;; `slicing` bind `#'cell.active` / `#'cell.slicing` so playback updates
+;; repaint on the GPU without re-rendering the mixer.
 (defwidget clip-slot-launch-bg
   :width 1 :height 1
-  :state (active sel cr cg cb)
+  :state (active slicing sel cr cg cb)
   :shader
-  (let ((bg (if (> active 0.5)
+  (let ((on (> active 0.5))
+        (sl (> slicing 0.5))
+        (amber (rgba 1.0 0.68 0.16 1.0))
+        (bg (if on
               (rgba 0.0 0.0 0.0 1.0)
-              (if (> sel 0.5)
-                :fx-panel-header-selected-bg
-                (rgba cr cg cb 1.0))))
-        (fg (if (> active 0.5)
+              (if sl
+                (rgba 0.07 0.05 0.02 1.0)
+                (if (> sel 0.5)
+                  :fx-panel-header-selected-bg
+                  (rgba cr cg cb 1.0)))))
+        (fg (if on
               (rgba 0.45 1.0 0.35 1.0)
-              (rgba 0.0 0.0 0.0 0.75)))
+              (if sl
+                amber
+                (rgba 0.0 0.0 0.0 0.75))))
         (s (* height 0.46))
-        (p1x (* -0.62 s)) (p1y (* -0.82 s))
-        (p2x (* -0.62 s)) (p2y (* 0.82 s))
-        (p3x (* 0.90 s))  (p3y 0.0)
+        (tx (if (and sl (not on)) (* 0.24 s) 0.0))
+        (p1x (+ tx (* -0.62 s))) (p1y (* -0.82 s))
+        (p2x (+ tx (* -0.62 s))) (p2y (* 0.82 s))
+        (p3x (+ tx (* 0.90 s)))  (p3y 0.0)
         (d1 (/ (- (* (- p2x p1x) (- y p1y)) (* (- p2y p1y) (- x p1x))) (max (* 1.64 s) 0.001)))
         (d2 (/ (- (* (- p3x p2x) (- y p2y)) (* (- p3y p2y) (- x p2x))) (max (* 1.727 s) 0.001)))
         (d3 (/ (- (* (- p1x p3x) (- y p3y)) (* (- p1y p3y) (- x p3x))) (max (* 1.727 s) 0.001)))
-        (tri (max (max d1 d2) d3)))
+        (tri (max (max d1 d2) d3))
+        (cut-x (if on (* -1.02 s) (* -0.78 s)))
+        (cut-bar (sdf/translate cut-x 0.0 (sdf/rounded-rect (* 0.14 s) (* 0.78 s) (* 0.05 s))))
+        (cut-col (if sl amber (rgba 0.0 0.0 0.0 0.0))))
     (sdf/layer
       (sdf/fill (sdf/rounded-rect width height 0.0) (material :color bg))
-      (sdf/fill tri (material :color fg)))))
+      (sdf/fill tri (material :color fg))
+      (sdf/fill cut-bar (material :color cut-col)))))
 
 (defwidget clip-slot-launch-queued-bg
   :width 1 :height 1
-  :state (active sel cr cg cb)
+  :state (active slicing sel cr cg cb)
   :animates true
   :shader
   (let ((pulse (+ 0.5 (* 0.5 (cos (* itime 5.4)))))
@@ -1628,7 +1641,7 @@
 (def clip-slot-row (t key launch-key name-key k frame-bg active queued frame-selected launch-sel title
     drag-type drag-payload drop-props
     on-launch on-select on-open on-right-click
-    &optional (notes nil) (preview false))
+    &optional (notes nil) (preview false) (slicing 0))
   (let ((h (* audio-slot-height k))
       (c (clip-pad-rgb t.color 1.0 0.0))
       (colour (audio-slot-rgba t 1 1)))
@@ -1650,6 +1663,7 @@
               :corner-radius 16
               :background (if queued "clip-slot-launch-queued-bg" "clip-slot-launch-bg")
               :active active
+              :slicing slicing
               :sel launch-sel
               :cr (nth c 0) :cg (nth c 1) :cb (nth c 2)
               :style mixer-slot-style
@@ -1770,7 +1784,10 @@
       (lambda (event)
         (if picking
           (cancel-group-resample-pick!)
-          (open-audio-clip-menu event t row clip))))))
+          (open-audio-clip-menu event t row clip)))
+      nil
+      false
+      (if cell #'cell.slicing 0))))
 
 (def mixer-slot-style
   (ui/style :hover (dict :brightness 1.18 :transition (dict :brightness 0.06 :ease :smoothstep))))
