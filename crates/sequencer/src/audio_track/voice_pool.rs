@@ -75,18 +75,19 @@ pub struct VoiceStrip {
     pub level: f32,
     /// How long the last level change takes, in milliseconds.
     pub fade_ms: f32,
-    /// Bumped by every change, so the App starts each fade once.
-    pub revision: u64,
+    /// Bumped by every level change, so the App starts each fade once
+    /// without a mute toggle disturbing an active ramp.
+    pub level_revision: u64,
 }
 
 impl VoiceStrip {
-    fn new(key: &str) -> Self {
+    pub fn new(key: &str) -> Self {
         Self {
             key: key.to_string(),
             mute: false,
             level: crate::mixer_volume::default_fader(),
             fade_ms: 0.0,
-            revision: 0,
+            level_revision: 0,
         }
     }
 }
@@ -302,10 +303,18 @@ impl VoicePool {
                         .cloned()
                         .unwrap_or_else(|| Voice::new(*config));
                     voice.config = *config;
-                    // A voice of a combo that is gone is free again.
+                    // A voice of a combo that is gone is free again; any pending
+                    // handover from a deleted combo also ends immediately.
+                    if voice.handover.as_ref().is_some_and(|((combo, _), _)| !live.contains(combo)) {
+                        voice.handover = None;
+                    }
                     if voice.owner.as_ref().is_some_and(|(combo, _)| !live.contains(combo)) {
                         voice.owner = None;
                         voice.held = false;
+                        voice.start_sample = 0;
+                        voice.end_sample = None;
+                        voice.cut_pending = false;
+                        voice.handover = None;
                     }
                     voice
                 })
@@ -465,7 +474,8 @@ impl VoicePool {
     }
 
     /// Set the strip of `(combo, key)`: `None` keeps a value. `fade_ms` is
-    /// how long a level change takes.
+    /// how long a level change takes (ignored when `level` is `None`, so
+    /// muting does not cancel an active fade).
     pub fn set_strip(
         &self,
         combo: u64,
@@ -475,8 +485,7 @@ impl VoicePool {
         fade_ms: f32,
     ) -> Result<VoiceStrip, ClaimError> {
         let mut state = self.state.lock().unwrap();
-        state.strip_revision += 1;
-        let revision = state.strip_revision;
+        let next_revision = state.strip_revision + 1;
         let combo = state
             .combos
             .iter_mut()
@@ -493,12 +502,18 @@ impl VoicePool {
         if let Some(mute) = mute {
             strip.mute = mute;
         }
+        let mut level_changed = false;
         if let Some(level) = level.filter(|level| level.is_finite()) {
             strip.level = level.clamp(0.0, 1.0);
+            strip.fade_ms = if fade_ms.is_finite() { fade_ms.max(0.0) } else { 0.0 };
+            strip.level_revision = next_revision;
+            level_changed = true;
         }
-        strip.fade_ms = if fade_ms.is_finite() { fade_ms.max(0.0) } else { 0.0 };
-        strip.revision = revision;
-        Ok(strip.clone())
+        let out = strip.clone();
+        if level_changed {
+            state.strip_revision = next_revision;
+        }
+        Ok(out)
     }
 
     /// The strip of `(combo, key)`: its default when never set.
@@ -533,6 +548,11 @@ impl VoicePool {
     pub fn combo_named(&self, name: &str) -> Option<u64> {
         let state = self.state.lock().unwrap();
         state.combos.iter().find(|combo| combo.config.name == name).map(|combo| combo.config.id)
+    }
+
+    /// Whether combo `id` exists.
+    pub fn has_combo(&self, id: u64) -> bool {
+        self.state.lock().unwrap().combos.iter().any(|combo| combo.config.id == id)
     }
 
     pub fn snapshot(&self, rendered: u64, activity: impl Fn(usize) -> VoiceActivity) -> PoolSnapshot {
@@ -753,9 +773,13 @@ mod tests {
         assert_eq!(default.level, crate::mixer_volume::default_fader());
         let muted = rig.pool.set_strip(1, "vocals", Some(true), None, 0.0).unwrap();
         assert!(muted.mute);
+        assert_eq!(muted.level_revision, 0, "muting alone does not bump the level revision");
         let faded = rig.pool.set_strip(1, "vocals", None, Some(0.25), 400.0).unwrap();
         assert!(faded.mute && faded.level == 0.25 && faded.fade_ms == 400.0);
-        assert!(faded.revision > muted.revision);
+        assert!(faded.level_revision > muted.level_revision);
+        let unmuted = rig.pool.set_strip(1, "vocals", Some(false), None, 0.0).unwrap();
+        assert!(!unmuted.mute && unmuted.fade_ms == 400.0 && unmuted.level_revision == faded.level_revision);
+        rig.pool.set_strip(1, "vocals", Some(true), None, 0.0).unwrap();
         assert!(rig.pool.set_strip(7, "vocals", Some(true), None, 0.0).is_err());
 
         // Tracks moved (a track was inserted above the pool): assignments
@@ -773,5 +797,29 @@ mod tests {
         let snapshot = rig.pool.snapshot(0, rig.activity());
         assert!(snapshot.voices.iter().all(|voice| voice.owner.is_none()));
         assert!(snapshot.combo(1).is_none());
+    }
+
+    #[test]
+    fn removing_a_combo_clears_pending_handover_and_cut_state() {
+        let rig = Rig::new(1, StealPolicy::Oldest);
+        let tracks = [PoolVoiceConfig { track: 10, track_id: 100 }];
+        // Combo 1 plays, then combo 2 claims the voice for a future sample,
+        // leaving a handover pointing at combo 1. Removing combo 1 must clear
+        // that handover immediately so combo 2 takes ownership at once.
+        rig.claim(1, "drums", 1000, Some(3000), 0).unwrap();
+        rig.claim(2, "vocals", 5000, Some(6000), 0).unwrap();
+        assert_eq!(rig.pool.snapshot(0, rig.activity()).voices[0].owner, Some((1, "drums".to_string())));
+        rig.pool.configure(&tracks, &combos()[1..], StealPolicy::Oldest);
+        assert_eq!(rig.pool.snapshot(0, rig.activity()).voices[0].owner, Some((2, "vocals".to_string())));
+
+        // Combo 1 steals and holds a voice (leaving cut_pending = true) and is
+        // then removed before emitting a slice: combo 2's next claim must not
+        // inherit a spurious cut.
+        let rig = Rig::new(1, StealPolicy::Oldest);
+        rig.claim(2, "bass", 0, None, 0).unwrap();
+        rig.pool.hold(1, "pad", 100, rig.activity()).unwrap();
+        rig.pool.configure(&tracks, &combos()[1..], StealPolicy::Oldest);
+        let next = rig.claim(2, "lead", 200, Some(400), 200).unwrap();
+        assert!(!next.cut, "removed combo's pending cut must not carry over");
     }
 }

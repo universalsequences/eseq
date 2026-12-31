@@ -62,11 +62,11 @@ fn snapshot_of(state: &crate::sequencer::SequencerState) -> PoolSnapshot {
 
 fn combo_arg(state: &crate::sequencer::SequencerState, name: &str, args: &[EValue]) -> Result<u64, String> {
     let combo = args.first().ok_or_else(|| format!("{name}: expected a combo"))?;
+    let pool = &state.audio_player_slots().pool;
     match combo_ref(combo).map_err(|error| format!("{name}: combo {error}"))? {
-        ComboRef::Id(id) => Ok(id),
-        ComboRef::Name(combo) => state
-            .audio_player_slots()
-            .pool
+        ComboRef::Id(id) if pool.has_combo(id) => Ok(id),
+        ComboRef::Id(id) => Err(format!("{name}: there is no combo {id} (combo-ensure)")),
+        ComboRef::Name(combo) => pool
             .combo_named(&combo)
             .ok_or_else(|| format!("{name}: there is no combo \"{combo}\" (combo-ensure)")),
     }
@@ -230,7 +230,11 @@ pub fn register_voice_pool_natives(runtime: &mut Runtime, state: Arc<crate::sequ
             .ok_or_else(|| "combo-voice: expected a voice".to_string())
             .and_then(|key| voice_key_of(key).map_err(|error| format!("combo-voice: the voice {error}")))?;
         let snapshot = snapshot_of(&s);
-        let strip = s.audio_player_slots().pool.strip(combo, &key);
+        let strip = snapshot
+            .combo(combo)
+            .and_then(|combo| combo.strips.iter().find(|strip| strip.key == key))
+            .cloned()
+            .unwrap_or_else(|| VoiceStrip::new(&key));
         let voice = snapshot.voice_of(combo, &key);
         let mut entries = strip_entries(&strip, voice);
         entries.push(("held", EValue::Bool(voice.is_some_and(|voice| voice.held))));

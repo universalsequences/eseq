@@ -185,7 +185,11 @@ App control pass                 App::sync_voice_pool     route + strip
   claims, which is normally ahead of the slice by the scheduler's
   lookahead; a voice that changes combo with less notice plays its first
   milliseconds into its previous combo's bus. Voices go back to their own
-  chop and combo first, so that is the exception.
+  chop and combo first, so that is the exception. Note that
+  `combo-voice-set!`, `combo-hold`, and `combo-release` mutate the shared
+  table immediately when called—so when invoked from a generator `:tick`,
+  they take effect at lookahead evaluation time rather than being
+  sample-scheduled to the tick's beat.
 - **Export.** An export fixes its delay compensation before the first
   block and rejects a route it did not plan for. `prepare_bounce_routing`
   therefore plans every pool track into every combo bus, as it does for

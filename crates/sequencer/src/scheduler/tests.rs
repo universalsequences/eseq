@@ -4821,6 +4821,75 @@
         });
     }
 
+    #[test]
+    fn zero_span_slice_does_not_steal_a_pool_voice() {
+        use crate::audio_track::voice_pool::{ComboConfig, PoolVoiceConfig, StealPolicy};
+        run_with_scheduler_stack(|| {
+            let effects = || (0..3).map(|_| default_empty_effect_chain()).collect::<Vec<_>>();
+            let state = Arc::new(SequencerState::new(3, effects()));
+            let slots = state.audio_player_slots();
+            slots.set_track_slots([(1, 0), (2, 1)]);
+            slots.board.add_pending(1, 5, "samples/stem.wav", "Verse", None);
+            slots.board.edit(5, |clip| clip.loop_end = 48_000);
+            slots.board.replace_source_infos(std::collections::HashMap::from([(
+                "samples/stem.wav".to_string(),
+                (48_000, 48_000),
+            )]));
+            slots.pool.configure(
+                &[PoolVoiceConfig { track: 2, track_id: 20 }],
+                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4 }],
+                StealPolicy::Oldest,
+            );
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(); 3],
+                vec![EffectDescriptor::builtin_sampler(); 3],
+                0,
+                0,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "combo"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do
+                             (seq-emit-slice :track 1 :clip 5 :combo "verse" :voice :drums :len 24000)
+                             (seq-emit-slice :track 1 :clip 5 :combo "verse" :voice :silent :at 0.1 :offset 48000))))"#,
+                )
+                .expect("register combo generator");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler.generator_runtime.sync_definitions(&scratch.sequencer_defs(), 0.0);
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<32>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                24_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let pool = slots.pool.snapshot(0, |track| slots.slice_activity(track));
+            assert_eq!(pool.stolen, 0, "an inaudible zero-span slice must not steal a busy voice");
+            assert_eq!(pool.voice_of(1, "drums").map(|voice| voice.track), Some(2));
+        });
+    }
+
     /// docs/jaki-plock-spec.md §3 fixture: track 0 is a sampler (speed
     /// p-locked to 0.5 on every step) through a Filter in fx slot 1 (mode
     /// p-locked to 1). A `:4` generator emits, each beat, one hit carrying

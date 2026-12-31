@@ -6804,6 +6804,65 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
     }
 
     #[test]
+    fn chop_hit_passes_combo_and_voice_including_zero() {
+        let state = Arc::new(SequencerState::new(3, (0..3).map(|_| default_empty_effect_chain()).collect()));
+        let mut runtime = ScratchControlRuntime::new(
+            Arc::clone(&state),
+            fallback_effect_descriptors(3),
+            fallback_instrument_descriptors(3),
+            0,
+            0,
+        );
+        runtime
+            .eval(
+                r#"(import eseq.chop)
+                   (def-sequencer "chops"
+                     :resolution :4
+                     :requires (eseq.chop)
+                     :tick (let ((base (eseq.chop/chop 2 7 0 4800))
+                                 (tagged (eseq.chop/chop-with (eseq.chop/chop 2 7 0 4800) :combo "verse" :voice :vocals)))
+                             (do
+                               (eseq.chop/chop-hit base :combo "verse" :voice 0)
+                               (eseq.chop/chop-hit tagged :at 0.25)
+                               (eseq.chop/chop-hit tagged :at 0.5 :voice 0)
+                               (eseq.chop/chop-hit base :at 0.75))))"#,
+            )
+            .expect("def-sequencer with chop-hit");
+        let definition = runtime.sequencer_defs()[0].clone();
+        let result = runtime
+            .invoke_sequencer_tick(
+                0,
+                crate::generator::GeneratorTickInput {
+                    id: definition.id,
+                    resolution_beats: 1.0,
+                    samples_per_quarter: 24_000.0,
+                    random_state: 1,
+                    ..Default::default()
+                },
+            )
+            .expect("tick");
+        let voices: Vec<_> = result.slices.into_iter().map(|slice| slice.voice).collect();
+        assert_eq!(
+            voices,
+            vec![
+                Some(crate::generator::SliceVoiceTarget {
+                    combo: crate::generator::ComboRef::Name("verse".to_string()),
+                    key: "0".to_string(),
+                }),
+                Some(crate::generator::SliceVoiceTarget {
+                    combo: crate::generator::ComboRef::Name("verse".to_string()),
+                    key: "vocals".to_string(),
+                }),
+                Some(crate::generator::SliceVoiceTarget {
+                    combo: crate::generator::ComboRef::Name("verse".to_string()),
+                    key: "0".to_string(),
+                }),
+                None,
+            ]
+        );
+    }
+
+    #[test]
     fn def_sequencer_drives_generator_runtime_end_to_end() {
         let state = Arc::new(SequencerState::new(1, vec![default_empty_effect_chain()]));
         let mut runtime = ScratchControlRuntime::new(

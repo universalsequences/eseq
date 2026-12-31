@@ -250,11 +250,11 @@ impl App {
             for strip in &combo.strips {
                 let key = (combo.id, strip.key.clone());
                 let ramp = match self.voice_pool_runtime.ramps.get(&key).copied() {
-                    Some(ramp) if ramp.revision == strip.revision => ramp,
+                    Some(ramp) if ramp.revision == strip.level_revision => ramp,
                     previous => {
                         let from = previous.map_or_else(crate::mixer_volume::default_fader, |ramp| ramp.level_at(rendered));
                         let ramp = StripRamp {
-                            revision: strip.revision,
+                            revision: strip.level_revision,
                             from,
                             to: strip.level,
                             start_sample: rendered,
@@ -363,14 +363,19 @@ mod tests {
         assert_eq!(params(voices[1]).output(), TrackOutput::Mix);
         assert!(!params(voices[1]).is_muted());
 
-        // A fade runs linearly over rendered samples (48 kHz: 1 s).
+        // A fade runs linearly over rendered samples (48 kHz: 1 s), and
+        // toggling mute mid-fade does not cancel or snap the ramp.
         slots.pool.set_strip(verse, "vocals", Some(false), Some(0.75), 1000.0).unwrap();
         app.sync_voice_pool(10_000);
         assert!(!params(voices[0]).is_muted());
         assert_eq!(params(voices[0]).get_volume(), 0.25);
+        slots.pool.set_strip(verse, "vocals", Some(true), None, 0.0).unwrap();
         app.sync_voice_pool(34_000);
-        assert!((params(voices[0]).get_volume() - 0.5).abs() < 1e-4);
+        assert!(params(voices[0]).is_muted());
+        assert!((params(voices[0]).get_volume() - 0.5).abs() < 1e-4, "mute must not snap active fade");
+        slots.pool.set_strip(verse, "vocals", Some(false), None, 0.0).unwrap();
         app.sync_voice_pool(58_000);
+        assert!(!params(voices[0]).is_muted());
         assert_eq!(params(voices[0]).get_volume(), 0.75);
         app.sync_voice_pool(90_000);
         assert_eq!(params(voices[0]).get_volume(), 0.75);

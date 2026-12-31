@@ -453,7 +453,7 @@ pub(super) fn render_slices<'a>(
             .map(|(_, wait)| *wait)
             .min()
             .unwrap_or(u64::MAX);
-        if cut_in != u64::MAX && voice.wait >= cut_in {
+        if cut_in != u64::MAX && (voice.wait > cut_in || (voice.wait == cut_in && voice.age == 0)) {
             // It had not started by the cut: it never does.
             voice.active = false;
             continue;
@@ -858,6 +858,36 @@ mod tests {
         player.render(&[hard(5000, 0.0, 100.0)], 2048, 256, true);
         assert_eq!(player.left[5050], 1.25);
         assert_eq!(player.left[5200], 0.25);
+    }
+
+    #[test]
+    fn a_block_aligned_cutting_slice_still_ramps_out_sounding_voices() {
+        let constant = AudioSessionPlayback {
+            sources: vec![SessionSource {
+                pcm: Arc::new(SourcePcm { samples: vec![1.0; RATE as usize * 2].into_boxed_slice(), sample_rate: RATE }),
+                ..ramp_playback(7, 1, RATE).sources.remove(0)
+            }],
+            launch: None,
+        };
+        let mut player = Player::new(constant);
+        let long = hard(0, 0.0, 40_000.0);
+        // Frame 0 of block 4 (1024 % 256 == 0): cut_in == 0 for both the
+        // already-sounding voice (age > 0, wait == 0) and the unstarted
+        // orphan (age == 0, wait == 0).
+        let orphan = hard(1024, 0.0, 30_000.0);
+        let thief = SliceStart { cut: true, gain: 0.25, ..hard(1024, 0.0, 20_000.0) };
+        player.render(&[long, orphan, thief], 4096, 256, true);
+        let out = &player.left;
+        assert!(out[..1024].iter().all(|sample| *sample == 1.0), "untouched until the cut");
+        let ramp = DECLICK_FRAMES as usize;
+        assert!(
+            out[1024] > 1.0 && out[1024] <= 1.25,
+            "the sounding voice must ramp out under the cut instead of hard-clicking: {}",
+            out[1024]
+        );
+        assert!(out[1024..1024 + ramp].windows(2).all(|pair| pair[1] <= pair[0]), "falls");
+        assert!(out[1024 + ramp + 2..].iter().all(|sample| *sample == 0.25), "only the new slice remains");
+        assert_eq!(player.state.sounding(), 1);
     }
 
     #[test]

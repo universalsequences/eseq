@@ -59,6 +59,11 @@ fn lisp_builds_a_pool_and_a_combo_and_the_track_lists_leave_the_voices_out() {
         );
     }
     assert_eq!(num(h.eval(r#"(combo-release "verse")"#)), 2.0);
+    // Unknown combo ids and names both fail cleanly (returning false + status error).
+    assert_eq!(h.eval("(combo-voice 999 :vocals)"), Value::Bool(false));
+    assert_eq!(h.eval(r#"(combo-voice "missing" :vocals)"#), Value::Bool(false));
+    assert_eq!(h.eval("(combo-release 999)"), Value::Bool(false));
+    assert_eq!(h.eval(r#"(combo-release "missing")"#), Value::Bool(false));
 
     // Asking again changes nothing; removing the combo takes its bus.
     h.eval(r#"(host-command "voice-pool-ensure" (dict :size 2))"#);

@@ -106,7 +106,7 @@
           (p (+ pitch (chop-num (get c :pitch) 0)))
           (g (* gain (chop-num (get c :gain) 1)))
           (cb (if combo combo (get c :combo)))
-          (v (if cb (if voice voice (get c :voice)) nil)))
+          (v (if cb (if (not (= voice nil)) voice (get c :voice)) nil)))
       (if (number? dur)
         (seq-emit-slice :track c.track :clip c.clip :at at :offset c.offset :len c.len
                         :dur dur :rate r :pitch p :gain g :fade fade :combo cb :voice v)

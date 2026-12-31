@@ -3435,12 +3435,23 @@ fn resolve_slice(
     // When the slice is over, where that can be told: its `:dur`, else its
     // span at its rate once the source is decoded. The pool frees a
     // one-shot's voice for anything that starts after it.
-    let span_frames = slots.board.source_info(&source).and_then(|(source_rate, frames)| {
-        let limit = if start.limit_frame > 0.0 { start.limit_frame.min(frames as f64) } else { frames as f64 };
-        let span = if start.frames > 0.0 { start.frames.min(limit - start.start_frame) } else { limit - start.start_frame };
+    let span_frames = slots.board.source_info(&source).map(|(source_rate, frames)| {
+        let total = frames as f64;
+        let lo = start.start_frame.clamp(0.0, total);
+        let limit = if start.limit_frame > 0.0 { start.limit_frame.min(total) } else { total };
+        let hi = if start.frames > 0.0 { (lo + start.frames).min(limit) } else { limit };
         let step = f64::from(start.rate.abs()) * f64::from(source_rate.max(1)) / host_rate.max(1.0);
-        (span > 0.0 && step > 1e-6).then(|| (span / step).ceil() as u64)
+        if !(hi - lo >= 1.0) || !step.is_finite() || step < 1e-6 {
+            0
+        } else {
+            ((hi - lo) / step).ceil() as u64
+        }
     });
+    // A decoded slice with zero playable span will be dropped by `voice_for`;
+    // skip claiming (or stealing) a pool voice for silence.
+    if span_frames == Some(0) {
+        return Ok((slice.track, start));
+    }
     let host_frames = match (span_frames, start.max_host_frames) {
         (Some(span), 0) => Some(span),
         (Some(span), cap) => Some(span.min(cap)),

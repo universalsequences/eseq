@@ -14,7 +14,7 @@
 
 use crate::*;
 
-pub(super) const COMMANDS: &[&str] = &["voice-pool-ensure", "combo-ensure", "combo-remove"];
+pub(crate) const COMMANDS: &[&str] = &["voice-pool-ensure", "combo-ensure", "combo-remove"];
 
 pub(super) fn handle(name: &str, payload: Value, app: &mut app::App, editor: &mut Editor, ctx: &mut LoopCtx<'_>) {
     let before = (app.tracks.len(), app.buses.len());
