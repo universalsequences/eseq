@@ -14,7 +14,8 @@
   "kinds": [
     {
       "name": "spores",
-      "module": "alez.spores.kind"
+      "module": "alez.spores.kind",
+      "needs_ui": true
     }
   ]
 }

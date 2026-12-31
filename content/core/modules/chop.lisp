@@ -27,18 +27,23 @@
 
 (module eseq.chop)
 
-(export chop clip-chop chop-sub chop-split chop-cuts chop-nth chop-with chop-hit)
+(export chop clip-chop chop-sub chop-split chop-cuts chop-nth chop-wrap chop-with chop-hit)
 
 ;; The span of `len` frames starting `offset` frames into `clip` on `track`.
 (def chop (track clip offset len)
   (dict :track track :clip clip :offset offset :len len))
 
-;; All of a clip, from its start to its end (its loop end): nil when `track`
-;; holds no such clip.
+;; All of a clip, from its start to its end: its loop end, or for a clip
+;; with none (a :loop end of 0) the end of its source. nil when `track`
+;; holds no such clip, or when its length is not known yet: a clip with no
+;; loop end whose source is still decoding (audio-clip-preload loads it).
 (def clip-chop (track clip)
-  (let ((hit (first (filter (lambda (x) (= x.id clip)) (audio-clips track)))))
-    (if hit
-      (chop track clip 0 (max 1 (- (nth hit.loop 1) hit.start)))
+  (let ((hit (first (filter (lambda (x) (= x.id clip)) (audio-clips track))))
+        (end (if hit
+               (if (> (nth hit.loop 1) hit.start) (nth hit.loop 1) (get hit :frames))
+               nil)))
+    (if (and (number? end) (> end hit.start))
+      (chop track clip 0 (- end hit.start))
       nil)))
 
 ;; `c` with some of its keys replaced: (chop-with c :pitch -12 :gain 0.5).
@@ -66,11 +71,15 @@
     (map (lambda (i) (chop-sub c (nth starts i) (- (nth ends i) (nth starts i))))
          (range 0 (len starts)))))
 
-;; Chop `i` of a bank, wrapping around it; nil for an empty bank.
+;; `i` wrapped into 0..n-1, for any integer `i` (-1 is n-1).
+(def chop-wrap (i n)
+  (mod (+ (mod (round i) n) n) n))
+
+;; Chop `i` of a bank, wrapping around it both ways; nil for an empty bank.
 (def chop-nth (chops i)
   (if (or (not chops) (empty? chops))
     nil
-    (nth chops (mod (round i) (len chops)))))
+    (nth chops (chop-wrap i (len chops)))))
 
 (def chop-num (v d) (if (number? v) v d))
 

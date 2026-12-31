@@ -28,10 +28,10 @@
 (def hit-step (h step steps)
   (let ((pick (get h :pick)))
     (if (= pick "hold")
-      (mod (round (hit-num (get h :held) 0)) steps)
+      (eseq.chop/chop-wrap (hit-num (get h :held) 0) steps)
       (if (= pick "random")
         (min (- steps 1) (floor (* (gen-rand) steps)))
-        (mod step steps)))))
+        (eseq.chop/chop-wrap step steps)))))
 
 (def hit-card! (h step)
   (let ((chops (get h :chops))
@@ -41,16 +41,16 @@
         (steps (max 1 (round (* 4 (hit-num (get h :beats) 16)))))
         (pitch (hit-num (get h :pitch) 0)))
     (if (and (= (get h :on) true) (list? chops) (not (empty? chops))
-             (= (mod step every) 0)
+             (= (eseq.chop/chop-wrap step every) 0)
              (or (>= chance 1) (< (gen-rand) chance)))
-      (let ((s (hit-step h step steps))
-            ;; A repitched slice reads its source faster or slower: it takes
-            ;; that much more or less of it to fill the same time.
-            (rate (pow 2 (/ pitch 12))))
+      (let ((s (hit-step h step steps)))
         (for-each
           (lambda (c)
-            (let ((per (/ c.len steps)))
-              (eseq.chop/chop-hit (eseq.chop/chop-sub c (* s per) (* len-steps per rate))
+            ;; From the chosen sixteenth to the section's end: :dur cuts the
+            ;; hit at its musical length whatever the source's tempo or
+            ;; the transpose, so it never runs out of source early.
+            (let ((from (* s (/ c.len steps))))
+              (eseq.chop/chop-hit (eseq.chop/chop-sub c from (- c.len from))
                                   :dur (* len-steps 0.25) :pitch pitch)))
           chops))
       nil)))

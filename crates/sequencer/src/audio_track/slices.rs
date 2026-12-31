@@ -35,7 +35,8 @@ pub struct SliceStart {
     /// Source frames in the span; 0: up to `limit_frame`.
     pub frames: f64,
     /// Source frame the span may not pass (the clip's end); 0, or past the
-    /// source: the source's end.
+    /// source: the source's end. A span that starts at or past it plays
+    /// nothing.
     pub limit_frame: f64,
     /// The longest it may sound, in host frames (a `:dur`); 0: the span.
     pub max_host_frames: u64,
@@ -147,12 +148,21 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
         return None;
     }
     let lo = start.start_frame.clamp(0.0, total);
-    let limit = if start.limit_frame > lo && start.limit_frame <= total { start.limit_frame } else { total };
+    // A slice that starts at or past its clip's end plays nothing: it never
+    // runs on into the rest of the source.
+    let limit = if start.limit_frame > 0.0 { start.limit_frame.min(total) } else { total };
     let hi = if start.frames > 0.0 { (lo + start.frames).min(limit) } else { limit };
     if !(hi - lo >= 1.0) {
         return None;
     }
-    let span = ((hi - lo) / step.abs()).ceil() as u64;
+    // Forwards it reads `lo, lo + step, …` below `hi`; backwards
+    // `hi - 1, hi - 1 - |step|, …` down to `lo` and no further, so a slow
+    // reverse never steps out of its span (or below frame 0).
+    let span = if step > 0.0 {
+        ((hi - lo) / step).ceil() as u64
+    } else {
+        ((hi - 1.0 - lo) / -step).floor() as u64 + 1
+    };
     let length = if start.max_host_frames > 0 { span.min(start.max_host_frames) } else { span };
     // A slice handed over late keeps its place on the timeline: it joins
     // where it would have been, under its fade-in.
@@ -488,6 +498,29 @@ mod tests {
         player.render(&[capped, to_limit], 2000, 256, true);
         assert_eq!((player.left[299], player.left[300]), (300.0, 0.0));
         assert_eq!((player.left[1000], player.left[1499], player.left[1500]), (2001.0, 2500.0, 0.0));
+
+        // Starting at or past the clip's end plays nothing, with or without
+        // a length: the rest of the source is not the clip's.
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        let at_end = SliceStart { limit_frame: 2500.0, ..hard(0, 2500.0, 0.0) };
+        let past_end = SliceStart { limit_frame: 2500.0, ..hard(0, 3000.0, 400.0) };
+        player.render(&[at_end, past_end], 600, 256, true);
+        assert!(player.left.iter().all(|sample| *sample == 0.0), "nothing past the clip's end");
+        assert_eq!(player.report.started(), 0);
+    }
+
+    #[test]
+    fn a_slow_reverse_stays_inside_its_span() {
+        // Half speed backwards over frames 0..100: 100, 99.5, … down to
+        // frame 0 (value 1) and never below it.
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.render(&[SliceStart { rate: -0.5, ..hard(0, 0.0, 100.0) }], 300, 256, true);
+        assert_eq!(player.left[..3], [100.0, 99.5, 99.0]);
+        assert_eq!((player.left[198], player.left[199]), (1.0, 0.0));
+        // Inside the source it stops at its own start, not a frame before.
+        let mut player = Player::new(ramp_playback(7, RATE as usize, RATE));
+        player.render(&[SliceStart { rate: -0.5, ..hard(0, 100.0, 100.0) }], 300, 256, true);
+        assert_eq!((player.left[198], player.left[199]), (101.0, 0.0));
     }
 
     #[test]

@@ -394,6 +394,18 @@ namespace). Attaching to the project loads the module, then
 stays loaded for the session, like any failed attach); undeclared
 `def-kind`s are appended to the status as warnings.
 
+Built: `"needs_ui": true` on a kind entry (`PackageKind::needs_ui`) says its
+module cannot load without the editor (it imports view code). A kind that
+plays (`:generator` / `:sequencer`) must also be known where there is no
+editor: the scheduler's scratch runtime and the export worker. For a
+`needs_ui` kind those do not import the module; they evaluate the kind's
+`def-kind` form cut down to its playing slots (`:generator` / `:sequencer`,
+`:document`, `:routes`; `lisp_host::headless_kind_source`). Those slots must
+therefore stand on their own: a generator's `:tick` reaches modules only
+through its `:requires`, none of which may need the editor. A kind the UI
+runtime already registered keeps that full definition. First user:
+`alez/spores:spores` (docs/audio-slice-events-spec.md §6).
+
 ### 8.2 Tree
 
 ```

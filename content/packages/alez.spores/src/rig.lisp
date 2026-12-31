@@ -34,7 +34,7 @@
 
 (export track-roles track-count slot-track card-group-name
         fx-quadrants quadrant-names gain-macro-key fx-macro-key
-        rig-tracks rig-track rig-track-index rig-bus rig-ready? owned-row
+        rig-tracks rig-track rig-track-index rig-bus rig-ready? rig-tracks-ready? owned-row
         start! advance! stage-label gain-macro fx-macro set-gain! set-fx! set-fx-all!
         device-of bus-device set-param! set-param-live! chain-of)
 
@@ -239,6 +239,10 @@
 ;; counts frames spent waiting on one stage.
 
 (def rig-ready? (self) (= self.rig-stage 5))
+
+;; The rig's tracks exist and are grouped (their indices are final); their
+;; effects and the orb's mapping may still be building.
+(def rig-tracks-ready? (self) (and (>= self.rig-stage 3) (not (= (rig-track self 0) nil))))
 
 (def stage-label (self)
   (cond ((= self.rig-stage 5) "ready")

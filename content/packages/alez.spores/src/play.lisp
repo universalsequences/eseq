@@ -189,9 +189,21 @@
         (when (not (= spores-ui.vocals v)) (set! spores-ui.vocals v))
         (when (not (= spores-ui.synths sy)) (set! spores-ui.synths sy)))))
 
+;; Whether the instance's Hit projection (`self.hits`) can be stale after a
+;; session edit: a card is in Hit mode, or one still is in the projection.
+(def hits-in-play? (self s)
+  (or (not (empty? self.hits))
+      (and (map? s) (list? (get s :cards))
+           (not (empty? (filter |c| (and (map? c) (map? (get c :hit)) (= (get (get c :hit) :on) true))
+                                (get s :cards)))))))
+
+;; The tick re-projects the hits (sync-hits!), and it sleeps while nothing
+;; moves: an edit made while stopped wakes it, so Play never starts on the
+;; section or transpose from before the edit.
 (def set-session! (self s)
   (do (set! self.session s)
       (set! hits-dirty true)
+      (when (hits-in-play? self s) (instance-tick-wake self))
       (sync-ui-session! s)))
 
 (def bump-wave-rev! ()
@@ -686,12 +698,14 @@
   (let ((b (audio-clip-clock-beat))) (if (number? b) (max 0 (round (* 4 b))) 0)))
 
 ;; Set one of a card's Hit settings. Turning Hit on or off stops or
-;; relaunches its loops (play-slot!).
+;; relaunches its loops (play-slot!); the other settings only change what
+;; the generator fires.
 (def set-hit! (self card key value)
   (let ((c (card-of self card))
         (h (merge (hit-of c) key value))
-        (h2 (if (and (= key :pick) (= value "hold")) (merge h :held (hit-now-step)) h)))
-    (do (refresh-card! self (merge c :hit h2) nil)
+        (h2 (if (and (= key :pick) (= value "hold")) (merge h :held (hit-now-step)) h))
+        (c2 (merge c :hit h2)))
+    (do (if (= key :on) (refresh-card! self c2 nil) (put-card! self c2))
         (sync-hits! self))))
 
 (def toggle-hit! (self card)
@@ -728,13 +742,21 @@
 ;; Project the cards in Hit mode into the instance's document (`self.hits`),
 ;; which its generator reads. Written only when it changed: a document edit
 ;; is a project edit.
-;; Waits for the rig's tracks: a hit names the track it plays on.
+;; Waits for the rig's tracks to be in place: a hit names the track it plays
+;; on. (Not for the whole rig: the tracks' effects and the orb's mapping
+;; come later and move no track.)
 (def sync-hits! (self)
-  (when (rig/rig-track self 0)
+  (when (rig/rig-tracks-ready? self)
     (let ((want (map |card| (hit-entry self (card-of self card))
                      (filter |card| (hit-on? (card-of self card)) ss/cards))))
       (do (set! hits-dirty false)
           (when (not (= self.hits want)) (set! self.hits want))))))
+
+;; Load the audio of a slot's section clips (a launch would; a hit does not).
+(def preload-slot-clips! (self c slot)
+  (for-each |p| (let ((hit (first (filter |x| (= x.id (nth p 1)) (audio-clips (nth p 0))))))
+                  (when (and hit (string? hit.source)) (audio-clip-preload hit.source)))
+            (slot-clips self c slot)))
 
 ;; ── Launching ─────────────────────────────────────────────────────────────
 
@@ -823,8 +845,10 @@
     (when (and o song)
       (if (hit-on? c)
         ;; Hit mode: the section's clips stay in their slots for the
-        ;; generator to cut from, and nothing loops.
+        ;; generator to cut from, and nothing loops. No launch decodes the
+        ;; stems, so they are loaded here: the first hit sounds.
         (do (populate-slot-clips! self c slot)
+            (preload-slot-clips! self c slot)
             (stop-slot! self c slot :now))
       (do
         (populate-slot-clips! self c slot)
@@ -2173,6 +2197,21 @@
           (if (string? (get o :song-hash)) (get o :song-hash) "")
           (if (get o :source-card) (get o :source-card) (ss/type-card (get o :type))))))
 
+;; A card's Hit mode as a saved row: (on every len chance pick held).
+(def encode-hit (c)
+  (let ((h (hit-of c)))
+    (list (if h.on 1 0) h.every h.len h.chance h.pick h.held)))
+
+(def decode-hit (row)
+  (if (and (list? row) (>= (len row) 6))
+    (hit-of (dict :hit (dict :on (decode-bool (nth row 0) false)
+                             :every (ss/num-or (nth row 1) 4)
+                             :len (ss/num-or (nth row 2) 2)
+                             :chance (ss/num-or (nth row 3) 1)
+                             :pick (if (string? (nth row 4)) (nth row 4) "follow")
+                             :held (ss/num-or (nth row 5) 0))))
+    (hit-of nil)))
+
 (def encode-card (c)
   (list (get c :card)
         (map encode-option (normalize-options-4 (get c :options)))
@@ -2189,7 +2228,8 @@
         (if (decode-bool (get c :quantize) true) 1 0)
         (if (decode-bool (get c :mute) false) 1 0)
         (card-warp-mode c)
-        (card-base-slot c)))
+        (card-base-slot c)
+        (encode-hit c)))
 
 (def encode-song (s)
   (list (if (string? (get s :hash)) (get s :hash) "")
@@ -2239,7 +2279,8 @@
         :quantize (decode-bool (nth row 12) true)
         :mute (decode-bool (nth row 13) false)
         :warp-mode (if (>= (len row) 15) (normalize-warp-mode (nth row 14)) :complex)
-        :base-slot (if (>= (len row) 16) (ss/num-or (nth row 15) 0) 0)))
+        :base-slot (if (>= (len row) 16) (ss/num-or (nth row 15) 0) 0)
+        :hit (decode-hit (if (>= (len row) 17) (nth row 16) nil))))
 
 (def decode-v1-song (row)
   (dict :hash (if (string? (nth row 0)) (nth row 0) "")
@@ -2297,7 +2338,8 @@
             :gain (ss/num-or (get raw :gain) 1)
             :quantize (decode-bool (get raw :quantize) true)
             :mute (decode-bool (get raw :mute) false)
-            :warp-mode (normalize-warp-mode (get raw :warp-mode))))))
+            :warp-mode (normalize-warp-mode (get raw :warp-mode))
+            :hit (hit-of raw)))))
 
 (def normalize-song (s)
   (if (map? s)

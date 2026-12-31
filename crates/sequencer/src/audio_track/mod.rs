@@ -1498,7 +1498,8 @@ impl AudioSlotRegistry {
     /// Which slot each audio track plays through: `(track, slot)` pairs;
     /// every other track has none.
     pub fn set_track_slots(&self, players: impl IntoIterator<Item = (usize, usize)>) {
-        let mut next = vec![0u32; self.track_slots.len()];
+        // Called every UI frame: no allocation.
+        let mut next = [0u32; crate::sequencer::MAX_TRACKS];
         for (track, slot) in players {
             if let Some(entry) = next.get_mut(track) {
                 *entry = slot as u32 + 1;

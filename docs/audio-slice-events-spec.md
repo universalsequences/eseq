@@ -115,10 +115,18 @@ region player node               SliceVoice          (starts on sample_time)
   the clip of a slice that missed its source, which
   `App::sync_audio_clips` turns into a decode request.
 
-- **Export**: the export worker loads the source of every audio track clip
+- **Export**: the export worker makes every audio track clip playable
   before its first block (`App::load_audio_clip_sources`) when the project
-  has a sequencer that could fire one, so slices are in the bounce from
-  sample 0 (`bounce::worker::musical_tests::a_slice_sequencer_plays_its_clip_slices_in_the_export`).
+  has a sequencer that could fire one: its source and slice sources decoded
+  and its edit stack rendered, so slices are in the bounce from sample 0 and
+  a sculpted clip sounds sculpted. Edits that do not finish rendering fail
+  the export rather than bounce unedited
+  (`bounce::worker::musical_tests::a_slice_sequencer_plays_its_clip_slices_in_the_export`,
+  `a_sliced_clip_with_edits_exports_its_edited_audio`).
+- **Bounds**: a slice stays inside its clip. `:offset` at or past the clip's
+  end plays nothing, with or without `:len`; a clip with no end of its own
+  (`:loop` end 0) ends with its source. A reverse slice reads from its last
+  frame down to its first and no further, at any rate.
 
 ## 4. Not in this step
 
@@ -147,11 +155,12 @@ Being data, a chop saves in a kind's `:document` and reads back in its
 | Function | Result |
 |---|---|
 | `(chop track clip offset len)` | A chop. |
-| `(clip-chop track clip)` | All of a clip, start to end; nil for a clip the track does not hold. Reads the clip, so it runs in the UI. |
+| `(clip-chop track clip)` | All of a clip, start to end: its loop end, or its source's end for a clip with none (`:loop` end 0; `audio-clips`' `:frames`). nil for a clip the track does not hold, or one with no loop end whose source is not decoded yet (`audio-clip-preload`). Reads the clip, so it runs in the UI. |
 | `(chop-sub c from len)` | The part of `c` from `from` frames in, kept inside `c`. |
 | `(chop-split c n)` | `c` cut into `n` equal chops. |
 | `(chop-cuts c cuts)` | `c` cut at ascending frame positions (onsets). |
-| `(chop-nth chops i)` | Chop `i` of a bank, wrapping; nil for an empty bank. |
+| `(chop-nth chops i)` | Chop `i` of a bank, wrapping both ways (-1 is the last); nil for an empty bank. |
+| `(chop-wrap i n)` | `i` wrapped into 0..n-1 for any integer. |
 | `(chop-with c :pitch -12 …)` | `c` with keys replaced. |
 | `(chop-hit c :at :dur :rate :pitch :gain :fade)` | Fires `c` from a `:tick` (`seq-emit-slice`). A nil chop fires nothing. |
 
@@ -187,16 +196,32 @@ fires short slices of it instead:
 | from | follow (the part the loop would be on now), hold (the part it was on when picked), random | follow |
 
 - The settings live on the session card (`:hit`, `alez.spores.play/hit-of`)
-  and save with it.
+  and save with it (`encode-card` row 16; a session saved before Hit mode
+  loads with every card looping).
 - `play/sync-hits!` projects the cards in Hit mode into the instance's
   document field `hits`: the settings, the selected slot's section as one
   chop per stem track (`clip-chop` of the section's clip), how many beats
   that section lasts (its warp markers' slope) and the slot's transpose.
-  It runs when the session changed and writes only a changed value.
+  It runs when the session changed and writes only a changed value. The
+  kind's tick does it, and a session edit wakes the tick while a card is in
+  Hit mode, so an edit made while stopped is in place before Play. It waits
+  for the rig's tracks to be grouped (`rig/rig-tracks-ready?`), not for the
+  whole rig.
+- Entering Hit mode loads the section's stems (`audio-clip-preload`): no
+  launch does, and the first hit should sound.
 - The kind's `:generator` (`alez.spores.hits/hit-tick`, every sixteenth)
-  cuts each chop at the chosen sixteenth and fires it with `chop-hit`.
+  fires each chop from the chosen sixteenth to the section's end with
+  `chop-hit`, cut at its musical length by `:dur`: a hit lasts its length
+  whatever the source's tempo or the transpose.
+- **Export and headless playback**: `alez.spores.kind` needs the editor, so
+  the manifest marks the kind `"needs_ui": true` (docs/instance-kinds-spec.md
+  §8.1). The scheduler's runtime and the export worker then skip the import
+  and register the kind from its `def-kind` form's playing slots
+  (`:generator`, `:document`, `:routes`), which reach only
+  `alez.spores.hits`. A Spores project exports, hits included
+  (`a_spores_instance_in_hit_mode_plays_its_hits_in_the_export`).
 - Slices play on the card's own rig tracks, so its fader, mute, crossfade
   and FX apply. They are varispeed: at the source's own tempo and, with a
-  transpose, repitched. A hit is cut at its musical length (`:dur`).
+  transpose, repitched.
 - Section picks keep working: the next hits come from the new section.
   Sections do not auto-advance in Hit mode (nothing loops to its end).

@@ -282,3 +282,53 @@ fn in_phase_bar_launch_anchors_to_the_current_bar_even_during_bar_one() {
     assert_eq!(launch.quantize, sequencer::quantized_launch::LaunchQuantize::Bar);
     assert_eq!(launch.issued_beat, Some(1.5));
 }
+
+/// docs/audio-slice-events-spec.md §5: `clip-chop` is the whole clip. A
+/// clip with no loop end of its own (`:loop (0 0)`: to the source's end)
+/// takes its length from the decoded source (`audio-clips`' `:frames`), and
+/// is nil until that is known rather than a one-frame chop.
+#[test]
+fn clip_chop_spans_a_clip_with_or_without_a_loop_end() {
+    let mut h = Harness::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "loop.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    let id = num(h.clips_eval(&format!(r#"(audio-clip-ensure {t} "{wav}")"#))) as u64;
+    let chop = |h: &mut Harness| {
+        let value = h.clips_eval(&format!(
+            "(import eseq.chop)
+             (let ((c (eseq.chop/clip-chop {t} {id})))
+               (if c (str (list c.track c.clip c.offset c.len)) \"none\"))"
+        ));
+        match value {
+            Value::String(text) => text,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(chop(&mut h), "none", "length unknown until the source is decoded");
+    h.clips_eval(&format!(r#"(audio-clip-preload "{wav}")"#));
+    for _ in 0..2_000 {
+        h.app.sync_audio_track_playback();
+        if h.app.audio_clip_source_info(&wav).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.app.sync_audio_track_playback();
+    assert_eq!(
+        h.clips_eval(&format!("(let ((c (first (audio-clips {t})))) (list c.frames c.sample-rate))")),
+        h.clips_eval("(list 48000 48000)")
+    );
+    assert_eq!(chop(&mut h), format!("({t} {id} 0 48000)"));
+    // The documented bank: sixteen equal pads, not sixteen one-frame ones.
+    let pads = h.clips_eval(&format!(
+        "(let ((pads (eseq.chop/chop-split (eseq.chop/clip-chop {t} {id}) 16)))
+           (str (list (len pads) (get (nth pads 1) :offset) (get (nth pads 15) :len)
+                      (get (eseq.chop/chop-nth pads -1) :offset) (get (eseq.chop/chop-nth pads 17) :offset))))"
+    ));
+    assert_eq!(pads, Value::String("(16 3000 3000 45000 3000)".into()), "and the bank wraps both ways");
+    // An explicit start and loop end need no source.
+    h.clips_eval(&format!("(audio-clip-set! {t} {id} :start 1000 :loop (list 1000 9000))"));
+    assert_eq!(chop(&mut h), format!("({t} {id} 0 8000)"));
+}

@@ -115,7 +115,7 @@ pub use eseq::kinds::{
     INSTANCE_DOCUMENT_NATIVE, INSTANCE_DOCUMENT_SLOT_PREFIX,
     kind_name_of, kind_package_of, kind_registry_version,
     kinds_defined_in_module, package_name_for_module, parse_def_kind, register_def_kind_native,
-    kind_is_registered, kind_may_play, register_kind, registered_kind, registered_kinds, scheduler_may_skip_import,
+    kind_is_registered, kind_may_play, headless_kind_modules, headless_kind_source, register_kind, registered_kind, registered_kinds, scheduler_may_skip_import,
     unregister_module_kinds, without_imports,
     InstanceView, InstanceViewChange, desired_instance_views, instance_key_scope,
     instance_sidebar_buffer_name, singleton_instance,

@@ -1118,8 +1118,10 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
         "Audio track `track`'s clips: a list of {:id :source :name :scene \
          :sample-bpm (nil: the project tempo) :warp (\"beats\" \"complex\" \
          \"repitch\" \"off\") :transpose :gain-db :start :loop (start end) \
-         :looping :anchor} (frames are source frames). An `audio-clip-set!` \
-         reads back at once.",
+         :looping :anchor :frames :sample-rate} (frames are source frames; \
+         a :loop end of 0 is the source's end). :frames and :sample-rate are \
+         the source's length and rate, nil until it is decoded \
+         (audio-clip-preload). An `audio-clip-set!` reads back at once.",
         move |args, _ctx| {
             let track = arg_track("audio-clips", &args)?;
             let clips = s
@@ -1127,7 +1129,16 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
                 .board
                 .clips(track)
                 .into_iter()
-                .map(|entry| cell(clip_value(&entry.clip)))
+                .map(|entry| {
+                    let mut value = clip_value(&entry.clip);
+                    if let Value::Map(map) = &mut value {
+                        let info = s.audio_player_slots().board.source_info(&entry.source);
+                        let number = |n: Option<f64>| cell(n.map_or(Value::Nil, Value::Number));
+                        map.insert("frames".into(), number(info.map(|(_, frames)| frames as f64)));
+                        map.insert("sample-rate".into(), number(info.map(|(rate, _)| f64::from(rate))));
+                    }
+                    cell(value)
+                })
                 .collect();
             Ok(Value::List(clips))
         },

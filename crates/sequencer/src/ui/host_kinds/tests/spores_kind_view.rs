@@ -264,6 +264,34 @@ fn the_spores_tab_lays_out_the_orb_over_three_stem_cards_and_the_library_sidebar
     assert_laid_out(find_debug(&layout, "spores-quantize").expect("quantize"), "quantize");
     assert_laid_out(find_debug(&layout, "spores-hit-exp-Vocals").expect("expanded hit pill"), "expanded hit pill");
 
+    // In Hit mode its four settings follow the Hit pill on one row, each
+    // inside the editor and clear of the next.
+    h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+    render(&mut h);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let editor = find_debug(&layout, "spores-expanded").unwrap().rect;
+    let mut right = {
+        let r = find_debug(&layout, "spores-hit-exp-Vocals").expect("hit pill, on").rect;
+        r.col + r.width
+    };
+    // The row under it still fits: the waveform gives up the height.
+    let quantize = find_debug(&layout, "spores-quantize").unwrap().rect;
+    assert!(quantize.row + quantize.height <= editor.row + editor.height + 0.01, "quantize row inside the editor: {quantize:?} in {editor:?}");
+    for setting in ["every", "length", "chance", "from"] {
+        let node = find_debug(&layout, &format!("spores-hit-{setting}-Vocals")).unwrap_or_else(|| panic!("{setting} pill"));
+        assert_laid_out(node, setting);
+        let r = node.rect;
+        assert!(r.col >= right - 0.01, "{setting} starts after its neighbour: {r:?} vs {right}");
+        assert!(
+            r.col + r.width <= editor.col + editor.width + 0.01 && r.row >= editor.row && r.row + r.height <= editor.row + editor.height + 0.01,
+            "{setting} sits inside the editor: {r:?} in {editor:?}"
+        );
+        right = r.col + r.width;
+    }
+    h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+    render(&mut h);
+
     // The library sidebar uses native theme tokens, a native search input,
     // and a native tree widget with finite, nonzero measured geometry.
     let _calls = stub_library(&mut h);
@@ -1109,7 +1137,23 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
     h.eval(&format!("(alez.spores.play/toggle-original! (instance-ref {id}) :rhythm)"));
     h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 3)"));
     h.eval(&format!("(alez.spores.play/toggle-loop! (instance-ref {id}) :synths)"));
+    h.eval(&format!(
+        "(let ((s (instance-ref {id})))
+           (do (alez.spores.play/toggle-hit! s :vocals)
+               (alez.spores.play/set-hit! s :vocals :every 2)
+               (alez.spores.play/set-hit! s :vocals :chance 0.5)
+               (alez.spores.play/set-hit! s :vocals :pick \"random\")))"
+    ));
     render(&mut h);
+    let hit_of = |h: &mut Harness, card: &str| {
+        eval_str(
+            h,
+            &format!(
+                "(let ((x (alez.spores.play/hit-of (alez.spores.play/card-of (instance-ref {id}) :{card}))))
+                   (str (list x.on x.every x.len x.chance x.pick x.held)))"
+            ),
+        )
+    };
 
     // 1. Print views state exactly as project save does, wipe live session, and restore quoted.
     let printed = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
@@ -1138,6 +1182,9 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
         ),
     );
     assert_eq!(summary, "2 (\"aaa\" \"bbb\") 1 0.35 true 3 true true", "v1 round-trip: {summary}");
+    // A card's Hit mode saves with it.
+    assert_eq!(hit_of(&mut h, "vocals"), "(true 2 2 0.5 \"random\" 0)");
+    assert_eq!(hit_of(&mut h, "rhythm"), "(false 4 2 1 \"follow\" 0)");
 
     // 2. Legacy raw-dict `{:base ...}` recovery (projects saved before v1 encoding).
     let legacy = format!(
@@ -1169,6 +1216,7 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
         "2 (\"Song A\" \"Song B\") :alt 1 2 1 2 true -2 true false true",
         "legacy raw-dict recovery: {legacy_summary}"
     );
+    assert_eq!(hit_of(&mut h, "vocals"), "(false 4 2 1 \"follow\" 0)", "an older session has no card in Hit mode");
 }
 
 #[test]
@@ -1878,16 +1926,26 @@ fn a_card_in_hit_mode_stops_its_loop_and_the_generator_fires_slices_of_its_secti
     assert_eq!(entry, format!("(true 4 2 1 \"follow\" 20 (({ti} {clip} 0 10000)))"));
     assert!(calls.borrow().is_empty(), "a card in Hit mode launches no loop: {:?}", calls.borrow());
 
-    // Two bars of the generator: an eighth of the section every beat, each
-    // the part the loop would be on (500 frames a beat, 125 a sixteenth).
+    // Two bars of the generator: an eighth (`:dur` 0.5) every beat, each
+    // from the part the loop would be on (500 frames a beat) with the rest
+    // of the section behind it, so a slow source never runs out early.
     let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 2).unwrap();
     assert_eq!(run.failure, None);
     assert!(run.hits.is_empty(), "slices, not notes: {:?}", run.hits);
     let fired: Vec<(f64, usize, u64, f64, Option<f64>, Option<f32>)> =
         run.slices.iter().map(|s| (s.beat, s.track, s.clip, s.offset, s.frames, s.duration)).collect();
     let expected: Vec<_> =
-        (0..8).map(|beat| (beat as f64, ti, clip, 500.0 * beat as f64, Some(250.0), Some(0.5))).collect();
+        (0..8).map(|beat| (beat as f64, ti, clip, 500.0 * beat as f64, Some(10_000.0 - 500.0 * beat as f64), Some(0.5))).collect();
     assert_eq!(fired, expected);
+
+    // An edit made while stopped (the tick asleep) reaches the generator
+    // before Play: the session wakes the tick, which re-projects.
+    h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 3)"));
+    run_until(&mut h, 3, |_| false);
+    assert_eq!(eval_str(&mut h, &format!("(let ((s (instance-ref {id}))) (str (get (first s.hits) :pitch)))")), "3");
+    h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 0)"));
+    run_until(&mut h, 3, |_| false);
+    assert_eq!(eval_str(&mut h, &format!("(let ((s (instance-ref {id}))) (str (get (first s.hits) :pitch)))")), "0");
 
     // Its settings step through their choices: every sixteenth, held on
     // one spot.

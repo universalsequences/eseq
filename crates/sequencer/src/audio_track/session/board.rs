@@ -74,6 +74,8 @@ pub struct AudioClipBoard {
     next_clip: AtomicU64,
     tracks: Box<[TrackBoard]>,
     index: Mutex<Vec<ClipIndexEntry>>,
+    /// Each decoded source's (sample rate, frames), by source.
+    source_infos: Mutex<std::collections::HashMap<String, (u32, usize)>>,
 }
 
 impl Default for AudioClipBoard {
@@ -83,6 +85,7 @@ impl Default for AudioClipBoard {
             next_clip: AtomicU64::new(1),
             tracks: (0..MAX_TRACKS).map(|_| TrackBoard::default()).collect(),
             index: Mutex::new(Vec::new()),
+            source_infos: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -206,6 +209,16 @@ impl AudioClipBoard {
             .iter()
             .find(|entry| entry.track == track && entry.id == id)
             .map(|entry| read(&entry.clip))
+    }
+
+    /// The App's decoded sources, as (sample rate, frames) by source.
+    pub fn replace_source_infos(&self, infos: std::collections::HashMap<String, (u32, usize)>) {
+        *self.source_infos.lock().unwrap() = infos;
+    }
+
+    /// `source`'s sample rate and length in frames, once it is decoded.
+    pub fn source_info(&self, source: &str) -> Option<(u32, usize)> {
+        self.source_infos.lock().unwrap().get(source).copied()
     }
 
     /// A native made clip `id`: index it at once (pending).

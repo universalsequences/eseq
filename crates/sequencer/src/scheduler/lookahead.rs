@@ -412,6 +412,17 @@ pub(crate) fn build_scheduler_scratch_runtime(
     // needs editor natives this runtime lacks; its import failing would
     // fail the whole scratch, and an offline render with it. It gives the
     // scheduler nothing, so leave it to the UI runtime.
+    // A kind whose module needs the editor but which plays (alez/spores'
+    // Hit generator) registers from its `def-kind` form's playing slots
+    // alone: the live UI already holds the full definition; a headless
+    // render has only this.
+    for module in lisp_host::headless_kind_modules(user_source) {
+        if let Some(stub) = lisp_host::headless_kind_source(&module) {
+            if let Err(err) = runtime.eval(&stub) {
+                errors.push(format!("kind module {module}: {err}"));
+            }
+        }
+    }
     let user_source = &lisp_host::without_imports(user_source, lisp_host::scheduler_may_skip_import);
     if !user_source.trim().is_empty() {
         match runtime.eval_source_at_path(crate::paths::project_scratch_source_path(), user_source)
@@ -3392,7 +3403,9 @@ fn resolve_slice(
                 clip: slice.clip,
                 start_frame,
                 frames: slice.source_frames.unwrap_or(0.0),
-                limit_frame: if end > start_frame { end } else { 0.0 },
+                // 0 only for a clip with no end of its own (`loop_end` 0:
+                // the source's end): a start past the clip's end plays nothing.
+                limit_frame: end.max(0.0),
                 max_host_frames: emission.max_host_frames,
                 rate: slice.rate * 2f32.powf(clip.transpose / 12.0),
                 gain: slice.gain * 10f32.powf(clip.gain_db / 20.0),

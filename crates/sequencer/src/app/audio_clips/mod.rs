@@ -236,6 +236,10 @@ pub struct AudioClipRuntime {
     boarded: Vec<usize>,
     /// (store revision, track generation) the board's index was built at.
     indexed: Option<(u64, u64)>,
+    /// How many decodes have landed, and the count the board's source
+    /// lengths were last published at.
+    sources_landed: u64,
+    source_infos_published: Option<u64>,
     /// Freshly decoded sources' mixdowns, to queue for analysis; then the
     /// sources queued, and what analysis found.
     to_analyze: Vec<(String, Arc<Vec<f32>>, u32)>,
@@ -286,6 +290,8 @@ impl Default for AudioClipRuntime {
             view_revision: 0,
             boarded: Vec::new(),
             indexed: None,
+            sources_landed: 0,
+            source_infos_published: None,
             clipboard: None,
             capture: None,
             to_analyze: Vec::new(),
@@ -401,6 +407,7 @@ impl AudioClipRuntime {
                     self.to_analyze.push((decoded.source.clone(), Arc::new(mono), pcm.sample_rate));
                 }
                 self.pcm.insert(decoded.source, Arc::new(pcm));
+                self.sources_landed += 1;
             }
             Err(error) => {
                 self.failed_sources.insert(decoded.source);
@@ -956,24 +963,34 @@ impl App {
         self.audio_clips.request_decode(source);
     }
 
-    /// Load the source of every audio track clip and publish them, waiting
-    /// for the decodes (the export worker, where no frame loop lands them
-    /// later): a sequencer's slices sound from the first block
-    /// (docs/audio-slice-events-spec.md).
-    pub(crate) fn load_audio_clip_sources(&mut self) {
-        let sources: Vec<String> = (0..self.graph.track_node_ids.len())
+    /// Make every audio track clip playable and publish it, waiting for
+    /// what the frame loop would otherwise land later (the export worker
+    /// has none): each clip's source and slice sources decoded and its edit
+    /// stack rendered, so a sequencer's slices sound from the first block
+    /// and an edited clip sounds edited (docs/audio-slice-events-spec.md).
+    /// A source that cannot be read is left to the clip-error report; edits
+    /// that do not finish rendering are an error, never silently dropped.
+    pub(crate) fn load_audio_clip_sources(&mut self) -> Result<(), String> {
+        let clips: Vec<AudioClip> = (0..self.graph.track_node_ids.len())
             .filter_map(|track| self.audio_clip_track_id(track))
             .flat_map(|track_id| self.audio_clips.store.clips(track_id))
-            .map(|clip| clip.source.clone())
+            .cloned()
             .collect();
-        if sources.is_empty() {
-            return;
+        if clips.is_empty() {
+            return Ok(());
         }
-        for source in &sources {
-            self.audio_clips.request_decode(source);
+        for clip in &clips {
+            for source in std::iter::once(clip.source.as_str()).chain(clip.slice_sources()) {
+                self.audio_clips.request_decode(source);
+            }
         }
         self.wait_for_audio_clip_decodes();
+        for clip in &clips {
+            self.ensure_audio_clip_ready_for_dry_render(clip)
+                .map_err(|error| format!("audio clip {:?}: {error}", clip.name))?;
+        }
         self.sync_audio_clips();
+        Ok(())
     }
 
     /// `track`'s latest launch.
@@ -1150,6 +1167,14 @@ impl App {
                 })
                 .collect();
             board.replace_index(entries);
+        }
+        // What `audio-clips` reports as each clip's :frames: its source's
+        // length, once decoded.
+        if self.audio_clips.source_infos_published != Some(self.audio_clips.sources_landed) {
+            self.audio_clips.source_infos_published = Some(self.audio_clips.sources_landed);
+            board.replace_source_infos(
+                self.audio_clips.pcm.iter().map(|(source, pcm)| (source.clone(), (pcm.sample_rate, pcm.frames()))).collect(),
+            );
         }
         self.observe_clip_capture();
     }

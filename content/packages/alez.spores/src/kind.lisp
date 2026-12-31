@@ -427,6 +427,8 @@
               (when (and (>= overlay-timer 2.5) (not (= self.overlay "")))
                 (set! self.overlay ""))))
         (or building springing playing (= self.press 1) fx-building (= self.mode :push)
+            ;; Stay up until a pending Hit projection is written.
+            (and (play/hits-dirty?) (rig/rig-tracks-ready? self))
             (not (empty? (keys-held)))
             (not (empty? wave-pending))
             (< overlay-timer 3))))))
@@ -1226,10 +1228,10 @@
     (hit-pill self c :suffix "exp")
     (if (play/hit-on? c)
       (h-stack :gap 0.45 :align :center
-        (hit-setting self c :every play/hit-everies "every" 7.2)
-        (hit-setting self c :len play/hit-lengths "length" 7.6)
-        (hit-setting self c :chance play/hit-chances "chance" 7.6)
-        (hit-setting self c :pick play/hit-picks "from" 7.6))
+        (hit-setting self c :every play/hit-everies "every" 8.6)
+        (hit-setting self c :len play/hit-lengths "length" 9.2)
+        (hit-setting self c :chance play/hit-chances "chance" 9.2)
+        (hit-setting self c :pick play/hit-picks "from" 9.2))
       (label "fire short slices of this section on a pattern" :font-size card-font :color ink-faint :bg :transparent :width 30))))
 
 (def stem-card (self card)
@@ -1312,7 +1314,7 @@
               (label (section-text self (play/ui-card-of card)) :font-size card-font :color (card-color card) :bg :transparent :width 11 :h-align :end :truncate true))
             (button "×" :debug-name "spores-expanded-close" :width 2.0 :height 1.2 :font-size card-font
               :on-click |e| (set! self.expanded nil)))
-          (box :width :fill :flex 1 :corner-radius 10 :background-color well-bg
+          (box :width :fill :height 0 :flex 1 :corner-radius 10 :background-color well-bg
             :border-width 1 :border-color border-subtle :padding 0.1
             (card-wave self c :fill))
           (hit-row self c)
