@@ -223,6 +223,11 @@ impl AudioClipBoard {
             .map(|entry| entry.id)
     }
 
+    /// Read every clip of every track under the index lock.
+    pub fn with_index<R>(&self, read: impl FnOnce(&[ClipIndexEntry]) -> R) -> R {
+        read(&self.index.lock().unwrap())
+    }
+
     /// Read clip `id` of `track` under the index lock, without cloning it
     /// (the scheduler resolves every slice it schedules this way).
     pub fn with_clip<R>(&self, track: usize, id: u64, read: impl FnOnce(&AudioClip) -> R) -> Option<R> {

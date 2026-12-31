@@ -1981,9 +1981,9 @@ pub struct ProjectInstances {
 
 /// The project's slice voice pool: hidden audio tracks handed out to the
 /// chops of combos, and the combos with their submix buses. Which voice
-/// plays what, and the voices' strip settings, are playback state and not
-/// saved.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// plays what is playback state and not saved. Each combo's strips, and the
+/// chops and combos saved as values (docs/combo-values-spec.md), are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProjectVoicePool {
     /// The pool's audio tracks (stable `TrackId`s), in voice order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1996,21 +1996,46 @@ pub struct ProjectVoicePool {
     /// "quietest" to steal the quietest one-shot; anything else, the oldest.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub steal: String,
+    /// The chops and combos saved as values, and their names.
+    #[serde(default, skip_serializing_if = "crate::combo_values::ComboLibrary::is_empty")]
+    pub values: crate::combo_values::ComboLibrary,
 }
 
 impl ProjectVoicePool {
     pub fn is_empty(&self) -> bool {
-        self.voices.is_empty() && self.combos.is_empty() && self.next_combo_id == 0 && self.steal.is_empty()
+        self.voices.is_empty()
+            && self.combos.is_empty()
+            && self.next_combo_id == 0
+            && self.steal.is_empty()
+            && self.values.is_empty()
     }
 }
 
 /// A combo: chops that play together through one submix bus.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProjectCombo {
     pub id: u64,
     pub name: String,
     /// The `BusId` of its submix bus.
     pub bus: u64,
+    /// The strips set on its chops (`combo-voice-set!` from the UI, a
+    /// recall), by voice key. A chop with none has the default strip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strips: Vec<ProjectComboStrip>,
+    /// The saved value it was last recalled from or saved as: a reference
+    /// (a name, or `#hash`), never a copy of the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// The saved strip of one chop of a combo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectComboStrip {
+    pub voice: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+    /// Fader position 0..1.
+    pub level: f32,
 }
 
 /// Tracks (stable `TrackId`s) and buses (`BusId`s) one instance owns.

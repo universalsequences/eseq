@@ -35,7 +35,7 @@ bus; routing a voice into it is the track's output.
 | Combo | An id, a name and a submix bus. | `ProjectInstances::voice_pool.combos`, saved |
 | Voice key | Which chop of the combo a slice is: a keyword, string or whole number, compared as text (`:vocals`, "vocals"; 3, "3"). | In the `seq-emit-slice` call |
 | Assignment | Which pool track plays which `(combo, key)`. | The shared table, playback state |
-| Strip | Mute, level and fade of one `(combo, key)`. | The shared table, playback state |
+| Strip | Mute, level and fade of one `(combo, key)`. | The shared table, playback state; set from the UI, also saved (docs/combo-values-spec.md) |
 
 The shared table is `audio_track::voice_pool::VoicePool`, in the
 `AudioSlotRegistry` next to the clip board. It is locked only on control
@@ -240,7 +240,9 @@ stem's clips are not kept.
 - Spores does not use the pool yet: Hit mode still fires on the rig's
   tracks (docs/audio-slice-events-spec.md §6).
 - Strips are playback state: not saved, not undoable, not automatable. A
-  package that wants them back after a reload sets them again.
+  package that wants them back after a reload sets them again. (Step 3
+  saves the ones set from the UI and makes them undo steps:
+  docs/combo-values-spec.md §3. A `:tick`'s stay playback state.)
 - `combo-release` does not cut what sounds; fade or mute the strip, or stop
   emitting.
 - A session launch or arrangement region on a pool track is not prevented:

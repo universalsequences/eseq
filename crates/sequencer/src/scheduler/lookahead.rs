@@ -3469,6 +3469,34 @@ fn resolve_slice(
             |track| slots.slice_activity(track),
         )
         .map_err(|error| format!("seq-emit-slice: {error}"))?;
+    // What the chop plays now, for "save what's playing"
+    // (docs/combo-values-spec.md §4): the span as emitted, to the clip's
+    // end (or its source's) when the slice names no length.
+    let end_frame = if start.limit_frame > 0.0 {
+        start.limit_frame
+    } else {
+        slots.board.source_info(&source).map_or(0.0, |(_, frames)| frames as f64)
+    };
+    let frames = match slice.source_frames {
+        Some(frames) if end_frame > 0.0 => frames.min(end_frame - start.start_frame),
+        Some(frames) => frames,
+        None => end_frame - start.start_frame,
+    };
+    slots.pool.note_played(
+        combo,
+        &voice.key,
+        start.sample_time,
+        state.audio_rendered_sample(),
+        crate::audio_track::voice_pool::PlayedChop {
+            track: slice.track,
+            clip: slice.clip,
+            source,
+            start_frame: start.start_frame,
+            frames: frames.max(0.0),
+            rate: slice.rate,
+            gain: slice.gain,
+        },
+    );
     // The voice reads the clip from the slot of the track that owns it.
     start.source_slot = if claim.track == slice.track { 0 } else { slots.track_source_slot(slice.track) };
     start.cut = claim.cut;
