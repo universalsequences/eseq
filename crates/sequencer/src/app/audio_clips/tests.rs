@@ -1364,3 +1364,57 @@ fn a_lisp_slice_sequencer_plays_clip_slices_on_an_audio_track_to_the_sample() {
     let report = rig.app().audio_players.slice_report(slot).unwrap();
     assert!(report.started() >= 4 && report.dropped() == 0, "{} started, {} dropped", report.started(), report.dropped());
 }
+
+/// docs/audio-slice-events-spec.md §5: `eseq.chop` in a sequencer. A clip
+/// cut in four with `chop-split` plays one chop a beat, each a sixteenth
+/// long (`:dur`), and the bank wraps.
+#[test]
+fn a_sequencer_walks_a_bank_of_chops_with_the_chop_helpers() {
+    let (mut rig, track) = audio_rig();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_stereo_tone_wav(dir.path(), "stem.wav", 48_000 * 4, 0.5);
+    let app = rig.app();
+    let clip = app.audio_clip_create(track, &wav, "Stem", None, None).unwrap();
+    app.state.set_scratch_source(format!(
+        r#"(import eseq.chop)
+           (def-sequencer "chops"
+             :resolution :4
+             :requires (eseq.chop)
+             :tick (let ((pads (eseq.chop/chop-split (eseq.chop/chop {track} {} 0 192000) 4)))
+                     (eseq.chop/chop-hit (eseq.chop/chop-nth pads (gen-tick)) :dur 0.25 :fade 0)))"#,
+        clip.0
+    ));
+    app.audio_clip_preload(&wav);
+    app.audio_clips.wait_for_decodes();
+    app.sync_audio_clips();
+    app.state.transport.playing.store(true, Ordering::Relaxed);
+    app.state.publish_scheduler_snapshot();
+    rig.render();
+
+    const BEAT: usize = 24_000;
+    let engine = rig.engine();
+    let block = engine.block_size;
+    let frames = (BEAT * 5).div_ceil(block) * block;
+    let mut session = crate::audio::offline::OfflineAudioSession::new(engine, frames as u64).unwrap();
+    let mut output = vec![0.0f32; block * 2];
+    let mut left = Vec::with_capacity(frames);
+    for start in (0..frames).step_by(block) {
+        session.render_block(start as u64, &mut output).unwrap();
+        left.extend(output.chunks_exact(2).map(|frame| frame[0]));
+    }
+    drop(session);
+    // A sixteenth (6 000 frames) on every beat, and nothing between.
+    for beat in 0..5 {
+        let hit = &left[beat * BEAT..beat * BEAT + 6_000];
+        assert!(hit.iter().all(|sample| *sample != 0.0), "beat {beat} sounds for a sixteenth");
+        assert!(left[beat * BEAT + 6_000..(beat + 1) * BEAT].iter().all(|sample| *sample == 0.0), "beat {beat} then rests");
+    }
+    // Chop n starts a second (48 000 frames) further into the rising stem,
+    // and the fifth beat wraps to the first chop.
+    let level = |frame: usize| 0.2 + 0.8 * frame as f32 / (48_000.0 * 4.0);
+    for beat in 1..4 {
+        let ratio = left[beat * BEAT] / left[0];
+        assert!((ratio - level(48_000 * beat) / level(0)).abs() < 1e-3, "chop {beat}: {ratio}");
+    }
+    assert!((left[4 * BEAT] / left[0] - 1.0).abs() < 1e-3, "the bank wraps");
+}

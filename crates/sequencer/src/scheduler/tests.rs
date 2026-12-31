@@ -4585,7 +4585,7 @@
     /// docs/audio-slice-events-spec.md §3: slices emitted from a generator
     /// tick are resolved against their clip and reach the event queue
     /// stamped with the exact sample they start on. One the track cannot
-    /// play parks its generator with an error.
+    /// play is dropped and reported once; its generator runs on.
     #[test]
     fn sequenced_slices_reach_the_queue_resolved_and_sample_stamped() {
         run_with_scheduler_stack(|| {
@@ -4622,7 +4622,9 @@
                          :tick (lambda () (seq-emit-slice :track 0 :clip 5)))
                        (__register-sequencer "stale"
                          :resolution :4
-                         :tick (lambda () (seq-emit-slice :track 1 :clip 99)))"#,
+                         :tick (lambda ()
+                           (do (seq-emit-slice :track 1 :clip 99)
+                               (seq-emit-slice :track 1 :clip 5 :at 0.5 :fade 0))))"#,
                 )
                 .expect("register slice generators");
 
@@ -4663,7 +4665,9 @@
                     slices.push((track, slice));
                 }
             }
-            assert_eq!(slices.len(), 2, "{slices:?}");
+            // "stale" still plays the slice it could: only the bad one drops.
+            assert_eq!(slices.len(), 3, "{slices:?}");
+            assert_eq!(slices[2].1.sample_time, 12_000);
             let (track, first) = slices[0];
             assert_eq!(track, 1);
             assert_eq!(first.sample_time, 0);
@@ -4693,7 +4697,8 @@
                     ("stale".to_string(), "seq-emit-slice: track 1 has no clip 99".to_string()),
                 ]
             );
-            assert_eq!(scheduler.parked_generators.len(), 2);
+            assert!(scheduler.parked_generators.is_empty(), "a bad slice does not stop its generator");
+            assert_eq!(scheduler.slice_errors_reported.len(), 2);
         });
     }
 

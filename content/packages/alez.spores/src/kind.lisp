@@ -410,6 +410,7 @@
               (play/start-all! self)))
         (when (rig/rig-ready? self)
           (play/sync-repitch-bpm! self))
+        (when (play/hits-dirty?) (play/sync-hits! self))
         (set! fx-building (fx/tick-fx! self dt))
         (let ((sig (push-signature self)))
           (when (not (= self.push-live sig)) (set! self.push-live sig)))
@@ -1002,6 +1003,15 @@
       :step 1 :drag :relative :drag-step 12 :drag-snap 12 :drag-snap-origin auto :unit " st"
       :on-change |v| (set-to (round v)))))
 
+;; Hit mode: the card fires short slices of its section instead of looping it.
+(def hit-pill (self c &key (suffix nil))
+  (pill "Hit" (play/hit-on? c) (card-color c.card)
+        |e| (do (play/toggle-hit! self c.card)
+                (overlay! self (str (ss/card-label c.card) (if (play/hit-on? (play/card-of self c.card)) " · hit" " · loop")))
+                (instance-tick-wake self))
+        :width 3.0
+        :debug (str "spores-hit-" (if suffix (str suffix "-") "") (ss/card-label c.card))))
+
 (def card-title-row (self c)
   (let ((pressed (= self.pressed-card c.card))
         (open (= self.expanded c.card)))
@@ -1010,6 +1020,7 @@
       (label (ss/card-label c.card) :font-size card-font :bold true
         :color (if pressed (card-color c.card) ink) :bg :transparent :width 6.8)
       (box :flex 1)
+      (hit-pill self c)
       (transpose-control self c)
       (box :key (str "spores-card-menu-" c.card)
         :debug-name (str "spores-card-menu-" (ss/card-label c.card))
@@ -1202,6 +1213,25 @@
        (get (if self.push self.push (dict)) :latched)))
 
 
+;; Its settings: click to step through the choices.
+(def hit-setting (self c key choices title width)
+  (let ((h (play/hit-of c)))
+    (pill (str title " " (play/hit-label key (get h key))) false (card-color c.card)
+          |e| (play/cycle-hit! self c.card key choices)
+          :width width
+          :debug (str "spores-hit-" title "-" (ss/card-label c.card)))))
+
+(def hit-row (self c)
+  (h-stack :gap 0.45 :align :center :width :fill :height 1.3
+    (hit-pill self c :suffix "exp")
+    (if (play/hit-on? c)
+      (h-stack :gap 0.45 :align :center
+        (hit-setting self c :every play/hit-everies "every" 7.2)
+        (hit-setting self c :len play/hit-lengths "length" 7.6)
+        (hit-setting self c :chance play/hit-chances "chance" 7.6)
+        (hit-setting self c :pick play/hit-picks "from" 7.6))
+      (label "fire short slices of this section on a pattern" :font-size card-font :color ink-faint :bg :transparent :width 30))))
+
 (def stem-card (self card)
   (let ((c (play/ui-card-of card))
         (open (= self.expanded card))
@@ -1285,6 +1315,7 @@
           (box :width :fill :flex 1 :corner-radius 10 :background-color well-bg
             :border-width 1 :border-color border-subtle :padding 0.1
             (card-wave self c :fill))
+          (hit-row self c)
           (h-stack :gap 0.45 :align :center :width :fill :height 1.3
             (warp-pills self c)
             (warp-mode-pills self c)
@@ -1909,7 +1940,12 @@
       (sdf/fill (sdf/translate 0.52 0.48 (sdf/rounded-rect 0.36 0.4 0.08)) ink))))
 
 (def-kind spores
-  :document ()
+  ;; Hit mode (docs/audio-slice-events-spec.md §6): the generator fires
+  ;; slices of each card listed in `hits`, which play/sync-hits! writes.
+  :generator (:resolution :16
+              :requires (alez.spores.hits)
+              :tick (alez.spores.hits/hit-tick self))
+  :document ((hits (list)))
   :state ((orb-x 0) (orb-y 0) (press-x 0) (press-y 0) (press 0)
           (grab-x 0) (grab-y 0) (pin-x 0) (pin-y 0) (pin 0) (vel-x 0) (vel-y 0)
           (session :any :default nil)

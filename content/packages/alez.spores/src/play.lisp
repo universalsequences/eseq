@@ -21,6 +21,8 @@
 ;;   (dict :card :rhythm :options (…) :alt -1 :active :base :xfade 0
 ;;         :base-sec n :alt-sec n :base-loop nil :alt-loop nil
 ;;         :transpose 0 :gain 1 :quantize true :mute false)
+;; :hit, when a card has one, is its Hit mode (hit-of): (dict :on :every
+;; :len :chance :pick :held).
 ;; :alt is the option the alt slot plays (-1: none); :base-loop / :alt-loop
 ;; holds a narrowed custom loop (start len) in seconds when toggled on.
 
@@ -29,6 +31,7 @@
 (import eseq.kinds :refer (transport))
 (import alez.spores.session :as ss)
 (import alez.spores.rig :as rig)
+(import eseq.chop :as chop)
 
 (export empty-session song-of card-of card-index card-slot card-base-slot
         slot-active? occupied-slots first-other-slot option-song ui-option-song
@@ -44,7 +47,8 @@
         add-song! add-song-to-card! move-slot! remove-card-slot! remove-song! set-base!
         choose-option! shuffle! set-section! section-at-time! step-section!
         set-tape-speed! tape-of toggle-loop! set-loop! card-loop-lengths card-loop-index card-loop-label toggle-playhead-loop! loop-at-playhead! set-card-loop-length! stars refresh-stars! star-record starred? toggle-star! recall-star! star-card set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
-        start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections! slot-semitones slot-warp slot-clips
+        hit-of hit-on? set-hit! toggle-hit! cycle-hit! hit-everies hit-lengths hit-chances hit-picks hit-label sync-hits!
+        hits-dirty? start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections! slot-semitones slot-warp slot-clips
         card-tick-state
         analysis-cache load-song)
 
@@ -109,6 +113,10 @@
           (vocals :any :default nil)
           (synths :any :default nil)
           (wave-rev 0)))
+
+;; Whether the session moved since `sync-hits!` last projected the cards in
+;; Hit mode into the instance's document.
+(def hits-dirty true)
 
 ;; Non-reactive mirrors of `self.session :clips` as O(1) hash maps so hot
 ;; 60 Hz ticks (`tick-positions!`, `tick-sections!`) and read-only view helpers
@@ -183,6 +191,7 @@
 
 (def set-session! (self s)
   (do (set! self.session s)
+      (set! hits-dirty true)
       (sync-ui-session! s)))
 
 (def bump-wave-rev! ()
@@ -641,6 +650,92 @@
                         (populate-track-clips! self role-idx t.index song hash doc secs orig wm)))
                 (slot-track-offsets c.card)))))
 
+;; ── Hit mode ──────────────────────────────────────────────────────────────
+
+;; A card in Hit mode stops looping its section and fires short slices of it
+;; instead (docs/audio-slice-events-spec.md §6): every :every sixteenths,
+;; with probability :chance, :len sixteenths long. :pick is which part:
+;; "follow" (what the loop would be playing now), "hold" (the part it was on
+;; when Hold was picked, :held) or "random".
+(def hit-everies (list 1 2 4 8 16))
+(def hit-lengths (list 0.5 1 2 4))
+(def hit-chances (list 1 0.75 0.5 0.25))
+(def hit-picks (list "follow" "hold" "random"))
+
+(def hit-of (c)
+  (let ((h (if (map? c) (get c :hit) nil))
+        (g |k d| (let ((v (if (map? h) (get h k) nil))) (if (= v nil) d v))))
+    (dict :on (= (g :on false) true) :every (g :every 4) :len (g :len 2)
+          :chance (g :chance 1) :pick (g :pick "follow") :held (g :held 0))))
+
+(def hit-on? (c) (get (hit-of c) :on))
+
+;; Whether the session moved since the last sync-hits! (the kind's tick
+;; re-projects then).
+(def hits-dirty? () hits-dirty)
+
+;; What a card's Hit controls read: "1/4", "1/8", "75%", "follow".
+(def hit-label (key v)
+  (cond ((= key :every) (cond ((= v 1) "1/16") ((= v 2) "1/8") ((= v 4) "1/4") ((= v 8) "1/2") (else "bar")))
+        ((= key :len) (cond ((= v 0.5) "1/32") ((= v 1) "1/16") ((= v 2) "1/8") (else "1/4")))
+        ((= key :chance) (str (round (* 100 v)) "%"))
+        (else (str v))))
+
+;; The sixteenth of the song the transport is on (what "hold" captures).
+(def hit-now-step ()
+  (let ((b (audio-clip-clock-beat))) (if (number? b) (max 0 (round (* 4 b))) 0)))
+
+;; Set one of a card's Hit settings. Turning Hit on or off stops or
+;; relaunches its loops (play-slot!).
+(def set-hit! (self card key value)
+  (let ((c (card-of self card))
+        (h (merge (hit-of c) key value))
+        (h2 (if (and (= key :pick) (= value "hold")) (merge h :held (hit-now-step)) h)))
+    (do (refresh-card! self (merge c :hit h2) nil)
+        (sync-hits! self))))
+
+(def toggle-hit! (self card)
+  (set-hit! self card :on (not (hit-on? (card-of self card)))))
+
+;; Step a setting to the next of its choices, wrapping.
+(def cycle-hit! (self card key choices)
+  (let ((cur (get (hit-of (card-of self card)) key))
+        (at (reduce |acc i| (if (= (nth choices i) cur) i acc) -1 (range 0 (len choices)))))
+    (set-hit! self card key (nth choices (mod (+ at 1) (len choices))))))
+
+;; How many beats `frames` source frames of clip `clip` last: its warp
+;; markers' slope, or four bars for a clip without them.
+(def hit-clip-beats (ti clip frames)
+  (let ((ms (clip-markers ti clip)))
+    (if (>= (len ms) 2)
+      (let ((a (first ms)) (b (nth ms (- (len ms) 1)))
+            (span (- (nth b 0) (nth a 0))))
+        (if (> span 0) (max 0.25 (* frames (/ (- (nth b 1) (nth a 1)) span))) 16))
+      16)))
+
+;; What the generator needs to fire a card's hits (alez.spores.hits): its
+;; settings, and its selected slot's section as one chop per stem track.
+(def hit-entry (self c)
+  (let ((h (hit-of c))
+        (chops (filter |x| (not (= x nil))
+                 (map |p| (chop/clip-chop (nth p 0) (nth p 1)) (slot-clips self c c.active))))
+        (lead (first chops)))
+    (merge h
+      :pitch (slot-semitones self c c.active)
+      :beats (if lead (hit-clip-beats lead.track lead.clip lead.len) 16)
+      :chops chops)))
+
+;; Project the cards in Hit mode into the instance's document (`self.hits`),
+;; which its generator reads. Written only when it changed: a document edit
+;; is a project edit.
+;; Waits for the rig's tracks: a hit names the track it plays on.
+(def sync-hits! (self)
+  (when (rig/rig-track self 0)
+    (let ((want (map |card| (hit-entry self (card-of self card))
+                     (filter |card| (hit-on? (card-of self card)) ss/cards))))
+      (do (set! hits-dirty false)
+          (when (not (= self.hits want)) (set! self.hits want))))))
+
 ;; ── Launching ─────────────────────────────────────────────────────────────
 
 ;; What each track was last launched with, ((track-index clip-id token) …): a
@@ -726,6 +821,11 @@
         (quant (if q q :bar))
         (in-phase (or force-in-phase (and (= q nil) (not (waits-for-bar? c))))))
     (when (and o song)
+      (if (hit-on? c)
+        ;; Hit mode: the section's clips stay in their slots for the
+        ;; generator to cut from, and nothing loops.
+        (do (populate-slot-clips! self c slot)
+            (stop-slot! self c slot :now))
       (do
         (populate-slot-clips! self c slot)
         (let ((beat (if (number? from-beat) from-beat (audio-clip-clock-beat))))
@@ -746,7 +846,7 @@
                                (when (or st.clip st.armed-clip st.pending)
                                  (do (audio-clip-stop t.index :quantize quant)
                                      (forget-launch! t.index)))))))
-                    (slot-track-offsets c.card)))))))
+                    (slot-track-offsets c.card))))))))
 
 ;; The speed (pitch) each slot's tracks play at: the card's transpose plus,
 ;; for a song other than the base, the key match (getTransposeDiff).
@@ -1993,10 +2093,11 @@
 ;; Transport edges: Play starts every track's current clip from the top on
 ;; its own; the edge only brings gains and pitch up to date.
 (def on-play-edge! (self playing)
+  (do (set! hits-dirty true)
   (when playing
     (for-each |card| (let ((c (card-of self card)))
                        (do (apply-gains! self c) (apply-pitch! self c)))
-              ss/cards)))
+              ss/cards))))
 
 ;; When Loop is off, queue the next segment on the bar as the active segment
 ;; enters its final bar so playback flows naturally from segment to segment.

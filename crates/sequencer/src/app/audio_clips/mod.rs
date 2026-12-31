@@ -956,6 +956,26 @@ impl App {
         self.audio_clips.request_decode(source);
     }
 
+    /// Load the source of every audio track clip and publish them, waiting
+    /// for the decodes (the export worker, where no frame loop lands them
+    /// later): a sequencer's slices sound from the first block
+    /// (docs/audio-slice-events-spec.md).
+    pub(crate) fn load_audio_clip_sources(&mut self) {
+        let sources: Vec<String> = (0..self.graph.track_node_ids.len())
+            .filter_map(|track| self.audio_clip_track_id(track))
+            .flat_map(|track_id| self.audio_clips.store.clips(track_id))
+            .map(|clip| clip.source.clone())
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        for source in &sources {
+            self.audio_clips.request_decode(source);
+        }
+        self.wait_for_audio_clip_decodes();
+        self.sync_audio_clips();
+    }
+
     /// `track`'s latest launch.
     pub fn audio_clip_current_launch(&self, track: usize) -> Option<SessionLaunch> {
         self.audio_clip_track_id(track).and_then(|id| self.audio_clips.launches.get(&id).copied())

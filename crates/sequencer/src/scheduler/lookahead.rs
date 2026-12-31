@@ -49,6 +49,11 @@ pub(super) struct SchedulerLookaheadState {
     /// `:before-steps` generators already told a graph gate overrides it;
     /// cleared with `parked_generators` when definitions re-sync.
     pub(super) gate_conflicts_reported: std::collections::HashSet<u64>,
+    /// Generators already told one of their clip slices names a track or
+    /// clip that cannot play it (docs/audio-slice-events-spec.md §2): the
+    /// slice is dropped, the generator runs on. Cleared with
+    /// `parked_generators`.
+    pub(super) slice_errors_reported: std::collections::HashSet<u64>,
     /// Last line emitted by the ESEQ_DEBUG_SCENE_SLOTS trace, so the seam
     /// reports changes rather than one line per chunk boundary.
     pub(super) last_scene_slot_debug: Option<(usize, usize, usize, String)>,
@@ -244,6 +249,7 @@ impl SchedulerLookaheadState {
             song: None,
             roll: RollState::new(),
             parked_generators: std::collections::HashSet::new(),
+            slice_errors_reported: std::collections::HashSet::new(),
             generator_owner_racks: std::collections::HashMap::new(),
             generator_before_steps: std::collections::HashSet::new(),
             gate_conflicts_reported: std::collections::HashSet::new(),
@@ -523,6 +529,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
     let mut debug_accum_invocations = scheduler.debug_accum_invocations;
     let song_playback = &mut scheduler.song;
     let parked_generators = &mut scheduler.parked_generators;
+    let slice_errors_reported = &mut scheduler.slice_errors_reported;
     let generator_owner_racks = &scheduler.generator_owner_racks;
     let generator_before_steps = &scheduler.generator_before_steps;
     let gate_conflicts_reported = &mut scheduler.gate_conflicts_reported;
@@ -1591,6 +1598,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 recent_track_events,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -2954,6 +2962,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 recent_track_events,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3147,6 +3156,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 recent_track_events,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3447,6 +3457,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
     graph_runtimes: &mut [crate::graph::GraphRuntime],
     recent_track_events: &[Vec<crate::lisp_host::GeneratorTrackEvent>],
     parked_generators: &mut std::collections::HashSet<u64>,
+    slice_errors_reported: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
     state: &SequencerState,
@@ -3517,6 +3528,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
                 process_runtime,
                 graph_runtimes,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3555,6 +3567,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     process_runtime: &mut crate::process::ProcessRuntime,
     graph_runtimes: &mut [crate::graph::GraphRuntime],
     parked_generators: &mut std::collections::HashSet<u64>,
+    slice_errors_reported: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
     state: &SequencerState,
@@ -3674,7 +3687,9 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
         // Clip slices ride the event queue to their track's region player,
         // which starts each on its own sample
         // (docs/audio-slice-events-spec.md). One the track cannot play is
-        // the generator's error, like a failed tick.
+        // dropped and reported once: a clip can go between the edit that
+        // removed it and the sequencer hearing of it, and the rest of what
+        // the generator plays is still wanted.
         let mut slice_queue_full = false;
         for emission in generator_slice_emissions.drain(..) {
             if parked_generators.contains(&emission.generator_id) {
@@ -3694,8 +3709,9 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                     }
                 }
                 Err(error) => {
-                    tick_failures.push((emission.generator_id, error));
-                    parked_generators.insert(emission.generator_id);
+                    if slice_errors_reported.insert(emission.generator_id) {
+                        tick_failures.push((emission.generator_id, error));
+                    }
                 }
             }
         }

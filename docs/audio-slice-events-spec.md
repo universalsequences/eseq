@@ -1,6 +1,6 @@
 # Audio slice events — spec
 
-Status: rev 1 (2026-12-30). Step 1 of the Spores redesign ("Spores: from
+Status: rev 2 (2026-12-30). Step 1 of the Spores redesign ("Spores: from
 mashups to plunderphonics"). Builds on docs/audio-session-clips-spec.md (the
 region player's session voice, the clip board) and the generator path of
 docs/jaki-mixer-control-routes-spec.md (`seq-emit-control`).
@@ -77,8 +77,10 @@ A slice sequencer in full:
 
 Errors: a malformed call follows the `seq-emit` contract (it reports and
 emits nothing). A slice whose `:track` is not an audio track, or does not
-hold `:clip`, is the generator's error: it is reported once and the generator
-parks until its definitions re-sync, like a failed tick.
+hold `:clip`, is dropped and reported once per generator until its
+definitions re-sync. The generator keeps running: a clip can be deleted
+between the edit and the sequencer hearing of it, and the rest of what it
+plays is still wanted.
 
 ## 3. Engine
 
@@ -113,20 +115,88 @@ region player node               SliceVoice          (starts on sample_time)
   the clip of a slice that missed its source, which
   `App::sync_audio_clips` turns into a decode request.
 
+- **Export**: the export worker loads the source of every audio track clip
+  before its first block (`App::load_audio_clip_sources`) when the project
+  has a sequencer that could fire one, so slices are in the bounce from
+  sample 0 (`bounce::worker::musical_tests::a_slice_sequencer_plays_its_clip_slices_in_the_export`).
+
 ## 4. Not in this step
 
 - Slice events are not recorded into the arrangement (session launches are;
   `app/audio_clips/capture.rs`).
-- Arrangement export does not play slices. The export worker never runs
-  `App::sync_audio_clips`, so it publishes neither clip sources nor the
-  track-to-slot map; there a slice's generator reports "not an audio track"
-  and parks, which also drops that generator's notes from the export. An
-  offline render on a synced `App` (`OfflineAudioSession`, as the
-  end-to-end test drives it) does play them.
 - No time-stretch per slice: tempo-locking a slice is the sequencer's
   arithmetic on `:rate`, or a later warp mode.
 - No per-slice pan, choke groups or voice-pool size setting.
 - Processes and accumulators do not act on slice index, offset or length
   yet; a `:tick` computes them.
-- No chop, combo or submix primitives; a slice still names a clip id on a
-  track the package built.
+- No combo or submix primitives. A chop (§5) still names a clip id on a
+  track the package built, not a content hash.
+
+## 5. Chops (`eseq.chop`)
+
+`content/core/modules/chop.lisp`: the first piece of the DSL. A chop is
+plain data, a span of one clip on one audio track:
+
+```lisp
+(dict :track t :clip id :offset frames :len frames)   ; + optional :rate :pitch :gain
+```
+
+Being data, a chop saves in a kind's `:document` and reads back in its
+`:generator`, and a list of chops is a bank of pads.
+
+| Function | Result |
+|---|---|
+| `(chop track clip offset len)` | A chop. |
+| `(clip-chop track clip)` | All of a clip, start to end; nil for a clip the track does not hold. Reads the clip, so it runs in the UI. |
+| `(chop-sub c from len)` | The part of `c` from `from` frames in, kept inside `c`. |
+| `(chop-split c n)` | `c` cut into `n` equal chops. |
+| `(chop-cuts c cuts)` | `c` cut at ascending frame positions (onsets). |
+| `(chop-nth chops i)` | Chop `i` of a bank, wrapping; nil for an empty bank. |
+| `(chop-with c :pitch -12 …)` | `c` with keys replaced. |
+| `(chop-hit c :at :dur :rate :pitch :gain :fade)` | Fires `c` from a `:tick` (`seq-emit-slice`). A nil chop fires nothing. |
+
+All but `clip-chop` are pure and run in a tick. A tick sees the module
+through `:requires`, by qualified names:
+
+```lisp
+;; In a view or command: the clip, cut in sixteen.
+(set! self.pads (chop-split (clip-chop track clip) 16))
+
+;; The kind's generator: one pad a sixteenth, walking the bank.
+:generator (:resolution :16 :requires (eseq.chop)
+            :tick (eseq.chop/chop-hit (eseq.chop/chop-nth self.pads (gen-tick)) :dur 0.25))
+```
+
+A `def-sequencer` evaluated as scratch source imports it itself
+(`(import eseq.chop)` above the definition).
+
+`simulate_instance` (the agent's tick check) lists the slices a tick fired
+next to its notes.
+
+## 6. Spores: Hit mode
+
+The first play mode beyond Loop. Each card has a **Hit** pill; the expanded
+card adds its settings. A card in Hit mode stops looping its section and
+fires short slices of it instead:
+
+| Setting | Choices | Default |
+|---|---|---|
+| every | 1/16, 1/8, 1/4, 1/2, bar | 1/4 |
+| length | 1/32, 1/16, 1/8, 1/4 | 1/8 |
+| chance | 100, 75, 50, 25 % | 100 % |
+| from | follow (the part the loop would be on now), hold (the part it was on when picked), random | follow |
+
+- The settings live on the session card (`:hit`, `alez.spores.play/hit-of`)
+  and save with it.
+- `play/sync-hits!` projects the cards in Hit mode into the instance's
+  document field `hits`: the settings, the selected slot's section as one
+  chop per stem track (`clip-chop` of the section's clip), how many beats
+  that section lasts (its warp markers' slope) and the slot's transpose.
+  It runs when the session changed and writes only a changed value.
+- The kind's `:generator` (`alez.spores.hits/hit-tick`, every sixteenth)
+  cuts each chop at the chosen sixteenth and fires it with `chop-hit`.
+- Slices play on the card's own rig tracks, so its fader, mute, crossfade
+  and FX apply. They are varispeed: at the source's own tempo and, with a
+  transpose, repitched. A hit is cut at its musical length (`:dur`).
+- Section picks keep working: the next hits come from the new section.
+  Sections do not auto-advance in Hit mode (nothing loops to its end).

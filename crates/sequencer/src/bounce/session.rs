@@ -227,6 +227,12 @@ impl PreparedExport {
         app.sample_analysis.require_complete().map_err(io::Error::other)?;
         app.publish_all_sampler_analysis_runtime();
         publish_instance_sequencers(&app, &engine.state)?;
+        // A sequencer may fire slices of any audio track clip
+        // (`seq-emit-slice`): their sources must be resident before the
+        // first block, and nothing here loads them later.
+        if !engine.state.published_sequencers().is_empty() || !engine.state.scratch_source().trim().is_empty() {
+            app.load_audio_clip_sources();
+        }
         // Each block is scheduled before its controls run, so what a control
         // pass schedules (automation, recorded pushes) must reach the end of
         // the block after it.

@@ -3678,7 +3678,7 @@ pub(in crate::lisp_host) fn build_seq_emit_control(
 /// Parse `seq-emit-slice` args into an [`EmittedSlice`]
 /// (docs/audio-slice-events-spec.md). Shape-level validation only: whether
 /// `:track` is an audio track holding `:clip` is checked when the scheduler
-/// resolves the slice, where it parks the generator with one loud error.
+/// resolves the slice, where one it cannot play is dropped and reported once.
 pub(in crate::lisp_host) fn build_seq_emit_slice(
     args: &[EValue],
 ) -> Result<crate::generator::EmittedSlice, String> {

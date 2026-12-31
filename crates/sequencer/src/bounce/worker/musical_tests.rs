@@ -525,6 +525,58 @@ fn audio_region_export(with_scene: bool) {
     assert!(peak(after) < 1e-6, "silence past the source's end: {}", peak(after));
 }
 
+/// docs/audio-slice-events-spec.md §3: a sequencer's clip slices are part of
+/// the export. The worker loads the sources of the audio tracks' clips, so
+/// each slice sounds on its beat's sample for exactly its length.
+#[test]
+fn a_slice_sequencer_plays_its_clip_slices_in_the_export() {
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+    let engine = &owner.0;
+    let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+        engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+    app.graph_controller().add_empty_track().unwrap();
+    let track = app.add_audio_track().unwrap();
+    app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+    let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+    // Every beat: a tenth of a second of the stem, cut hard.
+    app.state.set_scratch_source(format!(
+        "(def-sequencer \"chops\" :resolution :4 \
+           :tick (seq-emit-slice :track {track} :clip {} :len 4800 :fade 0))\n",
+        clip.0
+    ));
+    let project = app.capture_project("slice-export").unwrap();
+    drop(app);
+    drop(owner);
+
+    let audio = render(folder.path(), "slices", &project, None, 0.0);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (index, frame) in audio.chunks_exact(2).enumerate() {
+        if peak(frame) == 0.0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end)) if *end == index => *end = index + 1,
+            _ => runs.push((index, index + 1)),
+        }
+    }
+    let expected: Vec<(usize, usize)> =
+        (0..4).map(|beat| (beat * FRAMES_PER_BEAT, beat * FRAMES_PER_BEAT + 4_800)).collect();
+    assert_eq!(runs, expected);
+}
+
 /// eseq-a921, through the real audio callback: an effect parameter locked
 /// on the second of two regions changes only that region's audio. A render
 /// without the lock matches it up to the locked region's start.
