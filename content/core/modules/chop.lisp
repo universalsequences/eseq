@@ -93,14 +93,22 @@
 ;; sixteenth long is :dur 0.25), :rate / :pitch / :gain multiply or add to
 ;; the chop's own, :fade is milliseconds or (in out). A nil chop fires
 ;; nothing, so an empty bank is silent rather than an error.
-(def chop-hit (c &key (at 0) (dur nil) (rate 1) (pitch 0) (gain 1) (fade 2))
+;;
+;; :combo (an id or a name; or the chop's own :combo) plays it on a voice of
+;; the project's voice pool, routed into that combo's submix bus, instead of
+;; on the chop's track (docs/voice-pool-spec.md). :voice (or the chop's own
+;; :voice) names which of the combo's chops it is, and so which mixer strip
+;; it has: (chop-hit c :combo "verse" :voice :vocals).
+(def chop-hit (c &key (at 0) (dur nil) (rate 1) (pitch 0) (gain 1) (fade 2) (combo nil) (voice nil))
   (if (not c)
     false
     (let ((r (* rate (chop-num (get c :rate) 1)))
           (p (+ pitch (chop-num (get c :pitch) 0)))
-          (g (* gain (chop-num (get c :gain) 1))))
+          (g (* gain (chop-num (get c :gain) 1)))
+          (cb (if combo combo (get c :combo)))
+          (v (if cb (if (not (= voice nil)) voice (get c :voice)) nil)))
       (if (number? dur)
         (seq-emit-slice :track c.track :clip c.clip :at at :offset c.offset :len c.len
-                        :dur dur :rate r :pitch p :gain g :fade fade)
+                        :dur dur :rate r :pitch p :gain g :fade fade :combo cb :voice v)
         (seq-emit-slice :track c.track :clip c.clip :at at :offset c.offset :len c.len
-                        :rate r :pitch p :gain g :fade fade)))))
+                        :rate r :pitch p :gain g :fade fade :combo cb :voice v)))))

@@ -1307,6 +1307,12 @@ fn apply_capture_host_commands(
             }
             continue;
         }
+        if crate::host_commands::voice_pool::COMMANDS.contains(&name.as_str()) {
+            crate::host_commands::voice_pool::apply_voice_pool_command(&name, &payload, app)
+                .map_err(|error| format!("capture setup {name} failed: {error}"))?;
+            applied = true;
+            continue;
+        }
         // The rack kinds' setters (`set-pad`, `set-rack-clip`, `set-groove`,
         // `set-pool-groove`), so a fixture lays a rack out and tags pads as
         // the views do (`(set! p.note …)`, `(set! p.role …)`).

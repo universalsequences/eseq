@@ -265,6 +265,24 @@ pub struct EmittedSlice {
     pub gain: f32,
     pub fade_in_seconds: f32,
     pub fade_out_seconds: f32,
+    /// `:combo` / `:voice`: play it on a pool voice of a combo instead of
+    /// on `track`, which then only names the clip's owner
+    /// (docs/voice-pool-spec.md).
+    pub voice: Option<SliceVoiceTarget>,
+}
+
+/// Where a pooled slice plays: a chop (`key`) of a combo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SliceVoiceTarget {
+    pub combo: ComboRef,
+    pub key: String,
+}
+
+/// A combo by id (`combo-id`, `combos`) or by name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ComboRef {
+    Id(u64),
+    Name(String),
 }
 
 /// A slice resolved to the sample it starts on; the scheduler resolves its

@@ -233,6 +233,10 @@ impl PreparedExport {
         if !engine.state.published_sequencers().is_empty() || !engine.state.scratch_source().trim().is_empty() {
             app.load_audio_clip_sources().map_err(io::Error::other)?;
         }
+        // The first block is scheduled before its control pass runs: the
+        // voice pool must be published before a slice can claim a voice
+        // (docs/voice-pool-spec.md §4).
+        app.sync_voice_pool(0);
         // Each block is scheduled before its controls run, so what a control
         // pass schedules (automation, recorded pushes) must reach the end of
         // the block after it.

@@ -1418,3 +1418,110 @@ fn a_sequencer_walks_a_bank_of_chops_with_the_chop_helpers() {
     }
     assert!((left[4 * BEAT] / left[0] - 1.0).abs() < 1e-3, "the bank wraps");
 }
+
+/// Swapping stems in and out does not grow memory: a clip's decoded source
+/// is freed when its last clip is deleted, by the cache, by the track's
+/// player and by a pool voice that played it (docs/voice-pool-spec.md).
+/// Before, a deleted clip's source stayed decoded until the next project
+/// load, so each of these rounds would have added a stem.
+#[test]
+fn swapping_stems_in_and_out_keeps_decoded_audio_flat() {
+    let (mut rig, track) = audio_rig();
+    let dir = tempfile::tempdir().unwrap();
+    let app = rig.app();
+    app.voice_pool_ensure_recorded(2, None, None).unwrap();
+    let combo = app.combo_ensure_recorded("verse", None).unwrap();
+    app.state.transport.playing.store(true, Ordering::Relaxed);
+    app.state.publish_scheduler_snapshot();
+    const FRAMES: usize = 48_000;
+    let stem_bytes = FRAMES * 2 * std::mem::size_of::<f32>();
+    let mut dropped = Vec::new();
+    let mut peak = (0usize, 0usize);
+    for round in 0..8 {
+        let wav = write_stereo_tone_wav(dir.path(), &format!("stem-{round}.wav"), FRAMES, 0.25);
+        let app = rig.app();
+        let clip = app.audio_clip_create(track, &wav, "Stem", None, None).unwrap();
+        app.audio_clip_launch(track, Some(clip), super::ClipLaunchOptions::default()).unwrap();
+        app.audio_clips.wait_for_decodes();
+        app.sync_audio_clips();
+        let slot = app.graph.track_node_ids[track].audio_player.unwrap().slot;
+        assert_eq!(app.audio_players.published_session(slot).unwrap().sources.len(), 1, "round {round}: playing");
+        // A chop of it claims a pool voice, held like a looping card's.
+        let slots = app.state.audio_player_slots();
+        slots.pool.hold(combo, "stem", 0, |track| slots.slice_activity(track)).unwrap();
+        let resident = app.audio_clip_resident_audio();
+        peak = (peak.0.max(resident.0), peak.1.max(resident.1));
+        dropped.push(std::sync::Arc::downgrade(app.audio_clips.pcm.get(&wav).unwrap()));
+
+        // The stem is swapped out: its voice goes back to the pool and its
+        // clip is deleted.
+        slots.pool.release(combo, None);
+        app.audio_clip_delete(track, clip).unwrap();
+        app.sync_audio_clips();
+        assert_eq!(app.audio_clip_resident_audio(), (0, 0), "round {round}: nothing decoded is kept");
+        // The player's old snapshot goes once the audio thread is past it.
+        rig.render();
+        let engine = rig.engine();
+        let block = engine.block_size;
+        // Each offline session counts rendered samples from zero: render
+        // further than the last round did, past the retire stamp.
+        let blocks = round + 2;
+        let mut session = crate::audio::offline::OfflineAudioSession::new(engine, (block * blocks) as u64).unwrap();
+        let mut output = vec![0.0f32; block * 2];
+        for index in 0..blocks {
+            session.render_block((index * block) as u64, &mut output).unwrap();
+        }
+        drop(session);
+        rig.app().sync_audio_clips();
+        assert!(dropped[round].upgrade().is_none(), "round {round}: the stem's audio is freed");
+    }
+    assert_eq!(peak, (1, stem_bytes), "never more than the one stem in play");
+}
+
+#[test]
+fn app_publishes_follow_chain_and_remaps_explicit_follow_on_track_copy() {
+    use crate::app::audio_clips::ClipLaunchOptions;
+    use crate::sequencer::ClipFollowAction;
+
+    let mut rig = Rig::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_stereo_tone_wav(dir.path(), "seg.wav", 48_000, 0.25);
+    let app = rig.app();
+    let track = app.add_audio_track().unwrap();
+    let a = app.audio_clip_create(track, &wav, "Seg 0", Some(0), None).unwrap();
+    let b = app.audio_clip_create(track, &wav, "Seg 1", Some(1), None).unwrap();
+    app.audio_clip_edit(track, a, |c| {
+        c.looping = false;
+        c.follow = ClipFollowAction::Clip(b);
+    })
+    .unwrap();
+    app.audio_clip_edit(track, b, |c| {
+        c.looping = false;
+        c.follow = ClipFollowAction::Clip(a);
+    })
+    .unwrap();
+    app.audio_clip_launch(track, Some(a), ClipLaunchOptions::now()).unwrap();
+    app.wait_for_audio_clip_decodes();
+    app.sync_audio_clips();
+
+    let slot = app.graph.track_node_ids[track].audio_player.unwrap().slot;
+    let published = app.audio_players.published_session(slot).expect("published session");
+    let launch = published.launch.expect("launch");
+    assert_eq!(launch.clip, a.0);
+    assert!(!launch.looping);
+    assert_eq!(launch.follow_clip, b.0);
+    assert_eq!(published.follow_clips.len(), 2);
+    let follow_a = published.follow_clips.iter().find(|c| c.clip == a.0).unwrap();
+    let follow_b = published.follow_clips.iter().find(|c| c.clip == b.0).unwrap();
+    assert_eq!(follow_a.follow_clip, b.0);
+    assert_eq!(follow_b.follow_clip, a.0);
+
+    // Duplicating the track remaps explicit Clip(id) follow targets to the new track's ids.
+    let copy_track = app.add_audio_track().unwrap();
+    app.audio_clips_copy_track(track, copy_track).unwrap();
+    let copy_id = app.audio_clip_track_id(copy_track).unwrap();
+    let copied = app.audio_clip_store().clips(copy_id);
+    assert_eq!(copied.len(), 2);
+    assert_eq!(copied[0].follow, ClipFollowAction::Clip(copied[1].id));
+    assert_eq!(copied[1].follow, ClipFollowAction::Clip(copied[0].id));
+}

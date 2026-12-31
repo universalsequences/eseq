@@ -302,6 +302,7 @@ pub(crate) mod f {
     pub(crate) const TRACK_PAN: FieldKey = (TRACK, "pan");
     pub(crate) const TRACK_SOLOED: FieldKey = (TRACK, "soloed");
     pub(crate) const TRACK_COLLAPSED: FieldKey = (TRACK, "collapsed");
+    pub(crate) const TRACK_POOL_VOICE: FieldKey = (TRACK, "pool-voice");
     pub(crate) const TRACK_PLAYHEAD: FieldKey = (TRACK, "playhead");
     pub(crate) const TRACK_TRIGGERED: FieldKey = (TRACK, "triggered");
     pub(crate) const TRACK_PLAYHEAD_PAGE: FieldKey = (TRACK, "playhead-page");
@@ -1501,6 +1502,8 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRACK_PAN, ":number", Live),
     (f::TRACK_SOLOED, ":bool", Live),
     (f::TRACK_COLLAPSED, ":bool", Live),
+    // A hidden track of the slice voice pool (docs/voice-pool-spec.md).
+    (f::TRACK_POOL_VOICE, ":bool", Live),
     (f::TRACK_PLAYHEAD, ":int", Live),
     (f::TRACK_TRIGGERED, ":bool", Live),
     (f::TRACK_PLAYHEAD_PAGE, ":int", Live),

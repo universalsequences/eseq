@@ -1,0 +1,244 @@
+/*!
+The slice voice pool from Lisp (docs/voice-pool-spec.md §3).
+
+These natives read and drive the shared pool table
+(`audio_track::voice_pool::VoicePool`) directly, so they answer at call time
+and work the same in the UI VM and in a generator `:tick`. They change
+playback state only: which chop holds a voice, and each chop's strip. The
+pool's tracks and the combos themselves are project structure, edited by the
+`voice-pool-ensure` / `combo-ensure` / `combo-remove` host commands.
+*/
+
+use super::super::*;
+use super::sequencer_natives::{combo_ref, voice_key_of};
+use crate::audio_track::voice_pool::{PoolSnapshot, VoiceStatus, VoiceStrip};
+use crate::generator::ComboRef;
+
+pub const VOICE_POOL_SIGNATURE: &str = "(voice-pool)";
+pub const VOICE_POOL_DOCS: &str =
+    "The project's slice voice pool: {:size n :free n :steal \"oldest\"|\"quietest\" :stolen n :refused n :voices (...)}. Each voice is {:track index :combo id-or-nil :voice key-or-nil :held bool :busy bool}: the chop it plays or last played (a free voice stays routed to its last combo's bus). :stolen counts voices taken from a sounding one-shot, :refused slices dropped because every voice was held. Set the pool up with (host-command \"voice-pool-ensure\" (dict :size n :owner instance-id :steal \"quietest\")).";
+pub const COMBOS_SIGNATURE: &str = "(combos)";
+pub const COMBOS_DOCS: &str =
+    "The project's combos: ({:id n :name s :bus bus-id :voices (...)} ...). A combo is a set of chops that play together through one submix bus; :voices lists the strips set so far, each {:voice key :mute bool :level fader :fade ms :track index-or-nil}. Create one with (host-command \"combo-ensure\" (dict :name s :owner instance-id)); its bus is an ordinary bus, so effects, sends, its fader and mute apply to the whole combo.";
+pub const COMBO_ID_SIGNATURE: &str = "(combo-id name)";
+pub const COMBO_ID_DOCS: &str =
+    "The id of the combo named `name`, or nil while there is none (combo-ensure is applied on the next frame).";
+pub const COMBO_HOLD_SIGNATURE: &str = "(combo-hold combo voice ...)";
+pub const COMBO_HOLD_DOCS: &str =
+    "Start a combo: claim a pool voice for each chop named (keywords, strings or numbers; a list works too) and hold it until combo-release. A held voice is never stolen, so a looping chop keeps its strip; a chop that is not held claims its voice when a slice of it plays and gives it back when it ends. `combo` is an id or a name. Returns the voices' track indices in order, nil for a chop no voice was left for (every voice held).";
+pub const COMBO_RELEASE_SIGNATURE: &str = "(combo-release combo voice ...)";
+pub const COMBO_RELEASE_DOCS: &str =
+    "Stop holding the named chops' voices, or every voice of the combo with none named. What sounds rings out; each voice returns to the pool once it is silent. Returns how many were released.";
+pub const COMBO_VOICE_SET_SIGNATURE: &str = "(combo-voice-set! combo voice :mute bool :level fader :fade ms)";
+pub const COMBO_VOICE_SET_DOCS: &str =
+    "Set the mixer strip of one chop of a combo, for example (combo-voice-set! c :vocals :mute true) to mute the vocals inside one combo, or (combo-voice-set! c :drums :level 0 :fade 2000) to fade the drums out over two seconds. :level is a fader position 0..1 like a track's volume (default: unity); :fade is how long the level change takes in milliseconds (default 0). The strip belongs to the chop: whichever pool track plays it takes the setting on, and it stays set while the chop has no voice. Applied on the app's next control pass (a frame; a block in an export).";
+pub const COMBO_VOICE_SET_KEYWORDS: &[&str] = &[":mute", ":level", ":fade"];
+pub const COMBO_VOICE_SIGNATURE: &str = "(combo-voice combo voice)";
+pub const COMBO_VOICE_DOCS: &str =
+    "One chop of a combo: {:voice key :mute bool :level fader :fade ms :track index-or-nil :held bool :busy bool}. :track is the pool track playing it now.";
+
+fn map_of(entries: Vec<(&str, EValue)>) -> EValue {
+    EValue::Map(entries.into_iter().map(|(key, value)| (key.to_string(), lisp_value(value))).collect())
+}
+
+fn track_value(voice: Option<&VoiceStatus>) -> EValue {
+    voice.map_or(EValue::Nil, |voice| EValue::Number(voice.track as f64))
+}
+
+fn strip_entries(strip: &VoiceStrip, voice: Option<&VoiceStatus>) -> Vec<(&'static str, EValue)> {
+    vec![
+        ("voice", EValue::String(strip.key.clone())),
+        ("mute", EValue::Bool(strip.mute)),
+        ("level", EValue::Number(f64::from(strip.level))),
+        ("fade", EValue::Number(f64::from(strip.fade_ms))),
+        ("track", track_value(voice)),
+    ]
+}
+
+fn snapshot_of(state: &crate::sequencer::SequencerState) -> PoolSnapshot {
+    let slots = state.audio_player_slots();
+    slots.pool.snapshot(state.audio_rendered_sample(), |track| slots.slice_activity(track))
+}
+
+fn combo_arg(state: &crate::sequencer::SequencerState, name: &str, args: &[EValue]) -> Result<u64, String> {
+    let combo = args.first().ok_or_else(|| format!("{name}: expected a combo"))?;
+    let pool = &state.audio_player_slots().pool;
+    match combo_ref(combo).map_err(|error| format!("{name}: combo {error}"))? {
+        ComboRef::Id(id) if pool.has_combo(id) => Ok(id),
+        ComboRef::Id(id) => Err(format!("{name}: there is no combo {id} (combo-ensure)")),
+        ComboRef::Name(combo) => pool
+            .combo_named(&combo)
+            .ok_or_else(|| format!("{name}: there is no combo \"{combo}\" (combo-ensure)")),
+    }
+}
+
+/// Voice keys from the arguments after the combo: each a key, or a list of
+/// keys.
+fn key_args(name: &str, args: &[EValue]) -> Result<Vec<String>, String> {
+    let mut keys = Vec::new();
+    for arg in args {
+        match arg {
+            EValue::List(items) => {
+                for item in items {
+                    keys.push(voice_key_of(&item.borrow()).map_err(|error| format!("{name}: a voice {error}"))?);
+                }
+            }
+            other => keys.push(voice_key_of(other).map_err(|error| format!("{name}: a voice {error}"))?),
+        }
+    }
+    Ok(keys)
+}
+
+/// Register the pool natives on `runtime` (the UI VM and every scheduler
+/// VM: a generator `:tick` may hold, release and set strips too).
+pub fn register_voice_pool_natives(runtime: &mut Runtime, state: Arc<crate::sequencer::SequencerState>) {
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs("voice-pool", VOICE_POOL_SIGNATURE, VOICE_POOL_DOCS, move |_args, _ctx| {
+        let snapshot = snapshot_of(&s);
+        let voices = snapshot
+            .voices
+            .iter()
+            .map(|voice| {
+                let (combo, key) = match &voice.owner {
+                    Some((combo, key)) => (EValue::Number(*combo as f64), EValue::String(key.clone())),
+                    None => (EValue::Nil, EValue::Nil),
+                };
+                map_of(vec![
+                    ("track", EValue::Number(voice.track as f64)),
+                    ("combo", combo),
+                    ("voice", key),
+                    ("held", EValue::Bool(voice.held)),
+                    ("busy", EValue::Bool(voice.busy)),
+                ])
+            })
+            .collect();
+        Ok(map_of(vec![
+            ("size", EValue::Number(snapshot.voices.len() as f64)),
+            ("free", EValue::Number(snapshot.voices.iter().filter(|voice| !voice.busy).count() as f64)),
+            ("steal", EValue::String(snapshot.steal.name().to_string())),
+            ("stolen", EValue::Number(snapshot.stolen as f64)),
+            ("refused", EValue::Number(snapshot.refused as f64)),
+            ("voices", lisp_list(voices)),
+        ]))
+    });
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs("combos", COMBOS_SIGNATURE, COMBOS_DOCS, move |_args, _ctx| {
+        let snapshot = snapshot_of(&s);
+        let combos = snapshot
+            .combos
+            .iter()
+            .map(|combo| {
+                let strips = combo
+                    .strips
+                    .iter()
+                    .map(|strip| map_of(strip_entries(strip, snapshot.voice_of(combo.id, &strip.key))))
+                    .collect();
+                map_of(vec![
+                    ("id", EValue::Number(combo.id as f64)),
+                    ("name", EValue::String(combo.name.clone())),
+                    ("bus", EValue::Number(combo.bus as f64)),
+                    ("voices", lisp_list(strips)),
+                ])
+            })
+            .collect();
+        Ok(lisp_list(combos))
+    });
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs("combo-id", COMBO_ID_SIGNATURE, COMBO_ID_DOCS, move |args, _ctx| {
+        let [EValue::String(name) | EValue::Keyword(name) | EValue::Symbol(name)] = args.as_slice() else {
+            return Err("combo-id: expected a combo name".to_string());
+        };
+        let id = s.audio_player_slots().pool.combo_named(name.trim_start_matches(':'));
+        Ok(id.map_or(EValue::Nil, |id| EValue::Number(id as f64)))
+    });
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs("combo-hold", COMBO_HOLD_SIGNATURE, COMBO_HOLD_DOCS, move |args, _ctx| {
+        let combo = combo_arg(&s, "combo-hold", &args)?;
+        let slots = s.audio_player_slots();
+        let rendered = s.audio_rendered_sample();
+        let tracks = key_args("combo-hold", &args[1..])?
+            .iter()
+            .map(|key| match slots.pool.hold(combo, key, rendered, |track| slots.slice_activity(track)) {
+                Ok(claim) => Ok(EValue::Number(claim.track as f64)),
+                Err(crate::audio_track::voice_pool::ClaimError::Exhausted) => Ok(EValue::Nil),
+                Err(error) => Err(format!("combo-hold: {error}")),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(lisp_list(tracks))
+    });
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "combo-release",
+        COMBO_RELEASE_SIGNATURE,
+        COMBO_RELEASE_DOCS,
+        move |args, _ctx| {
+            let combo = combo_arg(&s, "combo-release", &args)?;
+            let pool = &s.audio_player_slots().pool;
+            let keys = key_args("combo-release", &args[1..])?;
+            let released = if keys.is_empty() {
+                pool.release(combo, None)
+            } else {
+                keys.iter().map(|key| pool.release(combo, Some(key))).sum()
+            };
+            Ok(EValue::Number(released as f64))
+        },
+    );
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs_and_keywords(
+        "combo-voice-set!",
+        COMBO_VOICE_SET_SIGNATURE,
+        COMBO_VOICE_SET_DOCS,
+        COMBO_VOICE_SET_KEYWORDS.iter().copied(),
+        move |args, _ctx| {
+            let combo = combo_arg(&s, "combo-voice-set!", &args)?;
+            let key = args
+                .get(1)
+                .ok_or_else(|| "combo-voice-set!: expected a voice".to_string())
+                .and_then(|key| voice_key_of(key).map_err(|error| format!("combo-voice-set!: the voice {error}")))?;
+            let (mut mute, mut level, mut fade) = (None, None, 0.0f32);
+            let mut rest = args[2..].chunks(2);
+            for pair in &mut rest {
+                let [EValue::Keyword(name) | EValue::Symbol(name) | EValue::String(name), value] = pair else {
+                    return Err("combo-voice-set!: expected keyword/value pairs".to_string());
+                };
+                match (name.trim_start_matches(':'), value) {
+                    ("mute", value) => mute = Some(!eseqlisp::vm::is_falsey(value)),
+                    ("level", EValue::Number(value)) if value.is_finite() => level = Some(*value as f32),
+                    ("fade", EValue::Number(value)) if value.is_finite() => fade = *value as f32,
+                    ("level" | "fade", _) => return Err(format!("combo-voice-set! :{name} expects a number")),
+                    (other, _) => return Err(format!("combo-voice-set! unknown key :{other}")),
+                }
+            }
+            s.audio_player_slots()
+                .pool
+                .set_strip(combo, &key, mute, level, fade)
+                .map_err(|error| format!("combo-voice-set!: {error}"))?;
+            Ok(EValue::Bool(true))
+        },
+    );
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs("combo-voice", COMBO_VOICE_SIGNATURE, COMBO_VOICE_DOCS, move |args, _ctx| {
+        let combo = combo_arg(&s, "combo-voice", &args)?;
+        let key = args
+            .get(1)
+            .ok_or_else(|| "combo-voice: expected a voice".to_string())
+            .and_then(|key| voice_key_of(key).map_err(|error| format!("combo-voice: the voice {error}")))?;
+        let snapshot = snapshot_of(&s);
+        let strip = snapshot
+            .combo(combo)
+            .and_then(|combo| combo.strips.iter().find(|strip| strip.key == key))
+            .cloned()
+            .unwrap_or_else(|| VoiceStrip::new(&key));
+        let voice = snapshot.voice_of(combo, &key);
+        let mut entries = strip_entries(&strip, voice);
+        entries.push(("held", EValue::Bool(voice.is_some_and(|voice| voice.held))));
+        entries.push(("busy", EValue::Bool(voice.is_some())));
+        Ok(map_of(entries))
+    });
+}

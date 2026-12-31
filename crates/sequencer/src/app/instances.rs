@@ -2596,6 +2596,7 @@ mod tests {
             revision: 0,
             generation: 0,
             owned: Default::default(),
+            voice_pool: Default::default(),
         };
         let json = serde_json::to_value(&instances).unwrap();
         assert_eq!(

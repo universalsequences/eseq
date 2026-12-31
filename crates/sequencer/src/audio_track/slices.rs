@@ -132,6 +132,14 @@ pub struct SliceStart {
     pub gain: f32,
     pub fade_in_seconds: f32,
     pub fade_out_seconds: f32,
+    /// Whose clip it is, as that track's slot plus one; 0: the track that
+    /// plays it. A pool voice plays other tracks' clips
+    /// (docs/voice-pool-spec.md): it reads the source the owner's slot
+    /// published instead of holding a copy.
+    pub source_slot: u32,
+    /// Release everything else sounding on the track as this starts (a
+    /// stolen pool voice).
+    pub cut: bool,
 }
 
 impl Default for SliceStart {
@@ -149,6 +157,8 @@ impl Default for SliceStart {
             gain: 1.0,
             fade_in_seconds: DEFAULT_SLICE_FADE_SECONDS,
             fade_out_seconds: DEFAULT_SLICE_FADE_SECONDS,
+            source_slot: 0,
+            cut: false,
         }
     }
 }
@@ -160,6 +170,10 @@ pub const DEFAULT_SLICE_FADE_SECONDS: f32 = 0.002;
 struct SliceVoice {
     active: bool,
     clip: u64,
+    /// `SliceStart::source_slot`.
+    source_slot: u32,
+    /// `SliceStart::cut`, until its first frame.
+    cut: bool,
     /// Host frames until its first frame.
     wait: u64,
     /// Source frame the next host frame reads.
@@ -217,6 +231,10 @@ pub struct SliceReport {
     missing: AtomicU64,
     /// Active sounding slice voices as of the end of the last rendered block.
     heads: SliceHeadsCell,
+    /// Voices sounding or waiting for their sample after the last block.
+    sounding: AtomicU32,
+    /// Peak of the slices' output in the last block (f32 bits).
+    level: AtomicU32,
 }
 
 impl SliceReport {
@@ -234,6 +252,14 @@ impl SliceReport {
     /// The clip a slice last missed its source for, once.
     pub fn take_missing(&self) -> Option<u64> {
         Some(self.missing.swap(0, Ordering::Relaxed)).filter(|clip| *clip != 0)
+    }
+
+    /// Voices sounding or waiting for their sample after the last rendered
+    /// block, and the peak the slices reached in it: how the voice pool
+    /// tells a finished one-shot from a sounding one, and a quiet one from a
+    /// loud one.
+    pub fn activity(&self) -> (u32, f32) {
+        (self.sounding.load(Ordering::Relaxed), f32::from_bits(self.level.load(Ordering::Relaxed)))
     }
 
     /// Currently sounding slice voices (newest first).
@@ -292,6 +318,8 @@ fn voice_for(start: &SliceStart, total: f64, source_rate: f64, host_rate: f64, b
     Some(SliceVoice {
         active: true,
         clip: start.clip,
+        source_slot: start.source_slot,
+        cut: start.cut,
         wait: if immediate { 0 } else { start.sample_time.saturating_sub(block_start) },
         position: origin + step * late as f64,
         start_frame: span_lo,
@@ -355,13 +383,15 @@ fn claim_slot(state: &mut SliceState) -> usize {
 
 /// Start the slices handed over for this block and add every voice to it.
 /// `playing` false (the transport stopped) discards what was handed over
-/// and ramps out what sounds.
+/// and ramps out what sounds. `playback(0)` is the track's own session
+/// clips, `playback(n)` those of slot `n - 1` (a pool voice playing another
+/// track's clip).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_slices(
+pub(super) fn render_slices<'a>(
     state: &mut SliceState,
     queue: &ArrayQueue<SliceStart>,
     report: &SliceReport,
-    playback: Option<&AudioSessionPlayback>,
+    playback: impl Fn(u32) -> Option<&'a AudioSessionPlayback>,
     playing: bool,
     block_start: u64,
     host_rate: f32,
@@ -372,7 +402,7 @@ pub(super) fn render_slices(
         if !playing && !start.audition {
             continue;
         }
-        let Some(source) = playback.and_then(|playback| playback.source(start.clip)) else {
+        let Some(source) = playback(start.source_slot).and_then(|playback| playback.source(start.clip)) else {
             report.missing.store(start.clip, Ordering::Relaxed);
             report.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -396,8 +426,36 @@ pub(super) fn render_slices(
         report.started.fetch_add(1, Ordering::Relaxed);
     }
     let release_step = (1.0 / DECLICK_FRAMES) as f32;
+    // A cutting voice (a stolen pool voice's first slice) releases whatever
+    // started before it, from the frame it starts on.
+    let mut cuts: [(u64, u64); 4] = [(0, 0); 4];
+    let mut cut_count = 0;
+    for voice in &mut state.voices {
+        if voice.active && voice.cut {
+            // Its own first frame is in this block: the cut is done after it.
+            voice.cut = voice.wait >= left.len() as u64;
+            if cut_count < cuts.len() {
+                cuts[cut_count] = (voice.serial, voice.wait);
+                cut_count += 1;
+            }
+        }
+    }
+    let mut sounding = 0u32;
+    let mut peak = 0.0f32;
     for voice in &mut state.voices {
         if !voice.active {
+            continue;
+        }
+        // Frames until an older voice is cut (u64::MAX: it is not).
+        let mut cut_in = cuts[..cut_count]
+            .iter()
+            .filter(|(serial, _)| *serial > voice.serial)
+            .map(|(_, wait)| *wait)
+            .min()
+            .unwrap_or(u64::MAX);
+        if cut_in != u64::MAX && (voice.wait > cut_in || (voice.wait == cut_in && voice.age == 0)) {
+            // It had not started by the cut: it never does.
+            voice.active = false;
             continue;
         }
         if !playing && !voice.audition {
@@ -407,12 +465,20 @@ pub(super) fn render_slices(
             }
             voice.releasing = true;
         }
-        let Some(source) = playback.and_then(|playback| playback.source(voice.clip)) else {
+        let Some(source) = playback(voice.source_slot).and_then(|playback| playback.source(voice.clip)) else {
             voice.active = false;
             continue;
         };
         let samples = &source.pcm.samples[..];
         for (left, right) in left.iter_mut().zip(right.iter_mut()) {
+            if cut_in != u64::MAX {
+                if cut_in == 0 {
+                    voice.releasing = true;
+                    cut_in = u64::MAX;
+                } else {
+                    cut_in -= 1;
+                }
+            }
             if voice.wait > 0 {
                 voice.wait -= 1;
                 continue;
@@ -429,8 +495,10 @@ pub(super) fn render_slices(
                 voice.release -= release_step;
             }
             let (l, r) = read_stereo(samples, voice.position);
-            *left += l * gain;
-            *right += r * gain;
+            let (l, r) = (l * gain, r * gain);
+            peak = peak.max(l.abs()).max(r.abs());
+            *left += l;
+            *right += r;
             voice.position += voice.step;
             voice.age += 1;
             voice.remaining -= 1;
@@ -439,7 +507,12 @@ pub(super) fn render_slices(
                 break;
             }
         }
+        if voice.active {
+            sounding += 1;
+        }
     }
+    report.sounding.store(sounding, Ordering::Relaxed);
+    report.level.store(peak.to_bits(), Ordering::Relaxed);
     publish_active_heads(state, report);
 }
 
@@ -509,6 +582,7 @@ mod tests {
                 edit_rev: 0,
                 live_overlay: None,
             }],
+            follow_clips: Vec::new(),
         }
     }
 
@@ -517,6 +591,8 @@ mod tests {
         queue: ArrayQueue<SliceStart>,
         report: SliceReport,
         playback: AudioSessionPlayback,
+        /// Other slots' session clips, by slot.
+        others: Vec<AudioSessionPlayback>,
         rendered: u64,
         left: Vec<f32>,
         right: Vec<f32>,
@@ -529,6 +605,7 @@ mod tests {
                 queue: ArrayQueue::new(SLICE_QUEUE_CAPACITY),
                 report: SliceReport::default(),
                 playback,
+                others: Vec::new(),
                 rendered: 0,
                 left: Vec::new(),
                 right: Vec::new(),
@@ -550,7 +627,10 @@ mod tests {
                     &mut self.state,
                     &self.queue,
                     &self.report,
-                    Some(&self.playback),
+                    |slot| match slot {
+                        0 => Some(&self.playback),
+                        slot => self.others.get(slot as usize - 1),
+                    },
                     playing,
                     self.rendered,
                     RATE as f32,
@@ -606,6 +686,7 @@ mod tests {
                 ..ramp_playback(7, 1, RATE).sources.remove(0)
             }],
             launch: None,
+            follow_clips: Vec::new(),
         };
         // 1 ms fades (48 frames) on a 480-frame slice.
         let mut player = Player::new(constant(RATE as usize));
@@ -720,6 +801,97 @@ mod tests {
         assert!(tail[0] > 0.0, "still sounding into the ramp");
         assert!(tail[DECLICK_FRAMES as usize + 1..].iter().all(|sample| *sample == 0.0), "silent after the ramp");
         assert_eq!(player.report.started(), 1);
+    }
+
+    #[test]
+    fn a_voice_plays_another_slots_clip_and_reports_its_activity() {
+        // The track holds no clip of its own: clip 7 is slot 2's.
+        let mut player = Player::new(AudioSessionPlayback::default());
+        player.others = vec![
+            AudioSessionPlayback::default(),
+            AudioSessionPlayback::default(),
+            ramp_playback(7, RATE as usize, RATE),
+        ];
+        let foreign = SliceStart { source_slot: 3, gain: 0.5, ..hard(100, 1000.0, 400.0) };
+        player.render(&[foreign], 256, 256, true);
+        assert_eq!(player.left[100], 500.5);
+        assert_eq!(player.report.started(), 1);
+        let (sounding, level) = player.report.activity();
+        assert_eq!(sounding, 1);
+        assert_eq!(level, 0.5 * 1156.0, "the block's peak: frame 1155 at half gain");
+        player.render(&[], 512, 256, true);
+        assert_eq!(player.left[499], 0.5 * 1400.0);
+        assert_eq!(player.left[500], 0.0);
+        assert_eq!(player.report.activity(), (0, 0.0), "over: the voice pool may hand the track on");
+
+        // Without the owner's slot the clip is missing, and says so.
+        player.others.truncate(2);
+        player.render(&[SliceStart { sample_time: 800, ..foreign }], 256, 256, true);
+        assert_eq!(player.report.take_missing(), Some(7));
+        // A slot that does not exist is no source either.
+        player.render(&[SliceStart { sample_time: 1100, source_slot: 9, ..foreign }], 256, 256, true);
+        assert_eq!(player.report.dropped(), 2);
+    }
+
+    #[test]
+    fn a_cutting_slice_releases_what_sounds_from_its_own_first_frame() {
+        let constant = AudioSessionPlayback {
+            sources: vec![SessionSource {
+                pcm: Arc::new(SourcePcm { samples: vec![1.0; RATE as usize * 2].into_boxed_slice(), sample_rate: RATE }),
+                ..ramp_playback(7, 1, RATE).sources.remove(0)
+            }],
+            launch: None,
+            follow_clips: Vec::new(),
+        };
+        let mut player = Player::new(constant);
+        let long = hard(0, 0.0, 40_000.0);
+        // A stolen voice's first slice, mid-block, at a quarter of the level.
+        let thief = SliceStart { cut: true, gain: 0.25, ..hard(1000, 0.0, 20_000.0) };
+        // Scheduled before the steal for a later sample: it never starts.
+        let orphan = hard(1000, 0.0, 30_000.0);
+        player.render(&[long, orphan, thief], 4096, 256, true);
+        let out = &player.left;
+        assert!(out[..1000].iter().all(|sample| *sample == 1.0), "untouched until the cut");
+        let ramp = DECLICK_FRAMES as usize;
+        assert!(out[1000] > 1.0 && out[1000] <= 1.25, "the old voice ramps out under the new: {}", out[1000]);
+        assert!(out[1000..1000 + ramp].windows(2).all(|pair| pair[1] <= pair[0]), "falls");
+        assert!(out[1000 + ramp + 2..].iter().all(|sample| *sample == 0.25), "only the new slice remains");
+        assert_eq!(player.state.sounding(), 1);
+        // A later slice of the same chop adds to it: nothing is cut twice.
+        player.render(&[hard(5000, 0.0, 100.0)], 2048, 256, true);
+        assert_eq!(player.left[5050], 1.25);
+        assert_eq!(player.left[5200], 0.25);
+    }
+
+    #[test]
+    fn a_block_aligned_cutting_slice_still_ramps_out_sounding_voices() {
+        let constant = AudioSessionPlayback {
+            sources: vec![SessionSource {
+                pcm: Arc::new(SourcePcm { samples: vec![1.0; RATE as usize * 2].into_boxed_slice(), sample_rate: RATE }),
+                ..ramp_playback(7, 1, RATE).sources.remove(0)
+            }],
+            launch: None,
+            follow_clips: Vec::new(),
+        };
+        let mut player = Player::new(constant);
+        let long = hard(0, 0.0, 40_000.0);
+        // Frame 0 of block 4 (1024 % 256 == 0): cut_in == 0 for both the
+        // already-sounding voice (age > 0, wait == 0) and the unstarted
+        // orphan (age == 0, wait == 0).
+        let orphan = hard(1024, 0.0, 30_000.0);
+        let thief = SliceStart { cut: true, gain: 0.25, ..hard(1024, 0.0, 20_000.0) };
+        player.render(&[long, orphan, thief], 4096, 256, true);
+        let out = &player.left;
+        assert!(out[..1024].iter().all(|sample| *sample == 1.0), "untouched until the cut");
+        let ramp = DECLICK_FRAMES as usize;
+        assert!(
+            out[1024] > 1.0 && out[1024] <= 1.25,
+            "the sounding voice must ramp out under the cut instead of hard-clicking: {}",
+            out[1024]
+        );
+        assert!(out[1024..1024 + ramp].windows(2).all(|pair| pair[1] <= pair[0]), "falls");
+        assert!(out[1024 + ramp + 2..].iter().all(|sample| *sample == 0.25), "only the new slice remains");
+        assert_eq!(player.state.sounding(), 1);
     }
 
     #[test]

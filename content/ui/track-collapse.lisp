@@ -17,8 +17,9 @@
   (let ((t (track i)))
     (and t t.collapsed)))
 
+;; A voice pool's tracks are never listed (docs/voice-pool-spec.md).
 (def visible-track-indices ()
-  (map (lambda (t) t.index) (filter (lambda (t) (not t.collapsed)) (tracks))))
+  (map (lambda (t) t.index) (filter (lambda (t) (not (or t.collapsed t.pool-voice))) (tracks))))
 
 ;; Whether a track playing instrument type `kind` (track.instrument-type)
 ;; takes a dropped sound or instrument in place of its own.
