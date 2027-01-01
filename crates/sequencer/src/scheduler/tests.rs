@@ -4720,7 +4720,7 @@
             slots.board.edit(5, |clip| clip.loop_end = 48_000);
             slots.pool.configure(
                 &[PoolVoiceConfig { track: 2, track_id: 20 }, PoolVoiceConfig { track: 3, track_id: 30 }],
-                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4 }],
+                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4, value: None }],
                 StealPolicy::Oldest,
             );
             let mut scratch = lisp_host::ScratchControlRuntime::new(
@@ -4837,7 +4837,7 @@
             )]));
             slots.pool.configure(
                 &[PoolVoiceConfig { track: 2, track_id: 20 }],
-                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4 }],
+                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4, value: None }],
                 StealPolicy::Oldest,
             );
             let mut scratch = lisp_host::ScratchControlRuntime::new(

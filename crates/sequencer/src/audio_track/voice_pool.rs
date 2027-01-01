@@ -14,7 +14,9 @@
 //! thread; the audio thread only reports each track's slice activity, which
 //! the claim reads to tell a finished one-shot from a sounding one.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use crate::combo_values::{source_identity, ComboLibrary, StoredChop};
 
 /// The most tracks a pool holds.
 pub const MAX_POOL_VOICES: usize = 16;
@@ -63,6 +65,91 @@ pub struct ComboConfig {
     pub name: String,
     /// The submix bus every voice of the combo feeds.
     pub bus: u64,
+    /// The saved value the combo was last recalled from or saved as: a
+    /// reference (docs/combo-values-spec.md).
+    pub value: Option<String>,
+}
+
+/// What a slice of a chop played: the span of the clip it read, and the
+/// slice's own rate and gain (before the clip's transpose and gain).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayedChop {
+    /// The track that holds the clip.
+    pub track: usize,
+    pub clip: u64,
+    pub source: String,
+    /// The source frame the slice started on.
+    pub start_frame: f64,
+    /// Source frames to its end; 0 while that is not known.
+    pub frames: f64,
+    pub rate: f32,
+    pub gain: f32,
+}
+
+/// The last slices of one chop of a combo. The scheduler claims ahead of
+/// the audio, so the newest slice may not have started yet: `current` is
+/// the one before it.
+#[derive(Clone, Debug)]
+struct Played {
+    key: String,
+    current: Option<(u64, PlayedChop)>,
+    next: (u64, PlayedChop),
+}
+
+impl Played {
+    fn at(&self, rendered: u64) -> &PlayedChop {
+        match &self.current {
+            Some((_, current)) if self.next.0 > rendered => current,
+            _ => &self.next.1,
+        }
+    }
+}
+
+/// A strip change made by hand (`combo-voice-set!` in the UI), waiting for
+/// the App to save it with the project as an undo step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StripEdit {
+    pub combo: u64,
+    pub key: String,
+    pub mute: Option<bool>,
+    pub level: Option<f32>,
+}
+
+/// The most strip edits kept for an App that is not draining them.
+const MAX_PENDING_STRIP_EDITS: usize = 1024;
+
+/// A saved chop as the project can play it now: a span of a clip one of its
+/// tracks holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedChop {
+    pub track: usize,
+    pub clip: u64,
+    /// Source frames from the clip's start.
+    pub offset: f64,
+    pub len: f64,
+}
+
+/// Find a clip that plays `chop`: one of its source that starts at or
+/// before the chop and has not ended by its start. The clip the chop was
+/// saved from first, then one that holds the whole span, then any.
+pub fn resolve_chop(board: &super::session::AudioClipBoard, chop: &StoredChop) -> Option<ResolvedChop> {
+    let identity = source_identity(&chop.chop.source);
+    let (start, len) = (chop.chop.start, chop.chop.len);
+    board.with_index(|entries| {
+        entries
+            .iter()
+            .filter(|entry| {
+                let clip_start = entry.clip.start_frame as f64;
+                let end = entry.clip.loop_end as f64;
+                clip_start <= start && (end <= 0.0 || start < end) && source_identity(&entry.source) == identity
+            })
+            .min_by_key(|entry| {
+                let end = entry.clip.loop_end as f64;
+                let whole = end <= 0.0 || start + len <= end;
+                (chop.clip != Some(entry.id), !whole, entry.track, entry.id)
+            })
+            .map(|entry| ResolvedChop { track: entry.track, clip: entry.id, offset: start - entry.clip.start_frame as f64, len })
+    })
 }
 
 /// The mixer strip of one of a combo's voices: it belongs to the
@@ -196,6 +283,8 @@ impl Voice {
 struct Combo {
     config: ComboConfig,
     strips: Vec<VoiceStrip>,
+    /// What each chop last played, for "save what's playing".
+    played: Vec<Played>,
 }
 
 #[derive(Default)]
@@ -207,6 +296,8 @@ struct PoolState {
     strip_revision: u64,
     stolen: u64,
     refused: u64,
+    strip_edits: Vec<StripEdit>,
+    library: Arc<ComboLibrary>,
 }
 
 /// One voice in a [`PoolSnapshot`].
@@ -228,6 +319,8 @@ pub struct ComboStatus {
     pub name: String,
     pub bus: u64,
     pub strips: Vec<VoiceStrip>,
+    /// The saved value it refers to.
+    pub value: Option<String>,
 }
 
 /// The pool as of one moment.
@@ -281,12 +374,12 @@ impl VoicePool {
             state.combos = combos
                 .iter()
                 .map(|config| {
-                    let strips = old
+                    let (strips, played) = old
                         .iter_mut()
                         .find(|combo| combo.config.id == config.id)
-                        .map(|combo| std::mem::take(&mut combo.strips))
+                        .map(|combo| (std::mem::take(&mut combo.strips), std::mem::take(&mut combo.played)))
                         .unwrap_or_default();
-                    Combo { config: config.clone(), strips }
+                    Combo { config: config.clone(), strips, played }
                 })
                 .collect();
         }
@@ -516,6 +609,96 @@ impl VoicePool {
         Ok(out)
     }
 
+    /// The project's saved strips of `combo` changed (an undo, a recall, a
+    /// load): `set` take their saved mute and level at once, `cleared` go
+    /// back to the default strip. Strips the project says nothing new
+    /// about keep what a `:tick` gave them.
+    pub fn publish_strips(&self, combo: u64, set: &[(String, bool, f32)], cleared: &[String]) {
+        let mut state = self.state.lock().unwrap();
+        let mut revision = state.strip_revision;
+        let Some(combo) = state.combos.iter_mut().find(|existing| existing.config.id == combo) else {
+            return;
+        };
+        let default = crate::mixer_volume::default_fader();
+        let targets = set
+            .iter()
+            .map(|(key, mute, level)| (key.as_str(), *mute, level.clamp(0.0, 1.0)))
+            .chain(cleared.iter().map(|key| (key.as_str(), false, default)));
+        for (key, mute, level) in targets {
+            let index = match combo.strips.iter().position(|strip| strip.key == key) {
+                Some(index) => index,
+                None => {
+                    combo.strips.push(VoiceStrip::new(key));
+                    combo.strips.len() - 1
+                }
+            };
+            let strip = &mut combo.strips[index];
+            strip.mute = mute;
+            if (strip.level - level).abs() > 1e-6 {
+                revision += 1;
+                strip.level = level;
+                strip.fade_ms = 0.0;
+                strip.level_revision = revision;
+            }
+        }
+        state.strip_revision = revision;
+    }
+
+    /// Queue a strip change for the App to save with the project.
+    pub fn queue_strip_edit(&self, edit: StripEdit) {
+        let mut state = self.state.lock().unwrap();
+        if state.strip_edits.len() < MAX_PENDING_STRIP_EDITS {
+            state.strip_edits.push(edit);
+        }
+    }
+
+    /// The strip changes queued since the last call, oldest first.
+    pub fn take_strip_edits(&self) -> Vec<StripEdit> {
+        std::mem::take(&mut self.state.lock().unwrap().strip_edits)
+    }
+
+    /// The scheduler scheduled a slice of `(combo, key)` to start on
+    /// `sample`, with `rendered` samples played so far.
+    pub fn note_played(&self, combo: u64, key: &str, sample: u64, rendered: u64, chop: PlayedChop) {
+        let mut state = self.state.lock().unwrap();
+        let Some(combo) = state.combos.iter_mut().find(|existing| existing.config.id == combo) else {
+            return;
+        };
+        match combo.played.iter_mut().find(|played| played.key == key) {
+            Some(played) => {
+                // The slice it replaces has started: that is what sounds
+                // until this one does.
+                if played.next.0 <= rendered || played.current.is_none() {
+                    played.current = Some(played.next.clone());
+                }
+                played.next = (sample, chop);
+            }
+            None => combo.played.push(Played { key: key.to_string(), current: None, next: (sample, chop) }),
+        }
+    }
+
+    /// What each chop of `combo` last played as of `rendered`, in the
+    /// order the chops first played.
+    pub fn played(&self, combo: u64, rendered: u64) -> Vec<(String, PlayedChop)> {
+        let state = self.state.lock().unwrap();
+        state
+            .combos
+            .iter()
+            .find(|existing| existing.config.id == combo)
+            .map(|combo| combo.played.iter().map(|played| (played.key.clone(), played.at(rendered).clone())).collect())
+            .unwrap_or_default()
+    }
+
+    /// Publish the project's saved chops and combos for the Lisp natives.
+    pub fn set_library(&self, library: Arc<ComboLibrary>) {
+        self.state.lock().unwrap().library = library;
+    }
+
+    /// The project's saved chops and combos.
+    pub fn library(&self) -> Arc<ComboLibrary> {
+        Arc::clone(&self.state.lock().unwrap().library)
+    }
+
     /// The strip of `(combo, key)`: its default when never set.
     pub fn strip(&self, combo: u64, key: &str) -> VoiceStrip {
         let state = self.state.lock().unwrap();
@@ -577,6 +760,7 @@ impl VoicePool {
                     name: combo.config.name.clone(),
                     bus: combo.config.bus,
                     strips: combo.strips.clone(),
+                    value: combo.config.value.clone(),
                 })
                 .collect(),
             steal: state.steal,
@@ -624,8 +808,8 @@ mod tests {
 
     fn combos() -> Vec<ComboConfig> {
         vec![
-            ComboConfig { id: 1, name: "a".to_string(), bus: 5 },
-            ComboConfig { id: 2, name: "b".to_string(), bus: 6 },
+            ComboConfig { id: 1, name: "a".to_string(), bus: 5, value: None },
+            ComboConfig { id: 2, name: "b".to_string(), bus: 6, value: None },
         ]
     }
 
@@ -821,5 +1005,65 @@ mod tests {
         rig.pool.configure(&tracks, &combos()[1..], StealPolicy::Oldest);
         let next = rig.claim(2, "lead", 200, Some(400), 200).unwrap();
         assert!(!next.cut, "removed combo's pending cut must not carry over");
+    }
+
+    fn played_chop(start_frame: f64) -> PlayedChop {
+        PlayedChop { track: 1, clip: 5, source: "samples/stem.wav".to_string(), start_frame, frames: 4800.0, rate: 1.0, gain: 1.0 }
+    }
+
+    /// docs/combo-values-spec.md §4: the scheduler notes slices ahead of
+    /// the audio, so what a chop plays "now" is the last slice that has
+    /// started, not the last one scheduled.
+    #[test]
+    fn what_a_chop_plays_is_its_last_slice_that_has_started() {
+        let rig = Rig::new(2, StealPolicy::Oldest);
+        assert!(rig.pool.played(1, 0).is_empty());
+        rig.pool.note_played(1, "drums", 0, 0, played_chop(0.0));
+        rig.pool.note_played(1, "vocals", 0, 0, played_chop(100.0));
+        // Scheduled for sample 24 000 while sample 0 plays.
+        rig.pool.note_played(1, "drums", 24_000, 0, played_chop(4800.0));
+        let at = |rendered: u64| -> Vec<(String, f64)> {
+            rig.pool.played(1, rendered).into_iter().map(|(key, chop)| (key, chop.start_frame)).collect()
+        };
+        assert_eq!(at(1000), vec![("drums".to_string(), 0.0), ("vocals".to_string(), 100.0)]);
+        assert_eq!(at(24_000)[0], ("drums".to_string(), 4800.0));
+        // The next one replaces a slice that has started: that one is
+        // what sounds until the new one does.
+        rig.pool.note_played(1, "drums", 48_000, 30_000, played_chop(9600.0));
+        assert_eq!(at(30_000)[0].1, 4800.0);
+        assert_eq!(at(48_000)[0].1, 9600.0);
+        // Another combo's chops are its own; a combo that goes takes its.
+        assert!(rig.pool.played(2, 0).is_empty());
+        let tracks = [PoolVoiceConfig { track: 10, track_id: 100 }, PoolVoiceConfig { track: 11, track_id: 101 }];
+        rig.pool.configure(&tracks, &combos()[1..], StealPolicy::Oldest);
+        assert!(rig.pool.played(1, 48_000).is_empty());
+    }
+
+    /// The project's saved strips reach the table as a difference: what it
+    /// set, and what it no longer says anything about. A strip only a
+    /// `:tick` set is left alone, and a level that did not change keeps
+    /// its fade.
+    #[test]
+    fn published_strips_set_and_clear_only_what_the_project_changed() {
+        let rig = Rig::new(2, StealPolicy::Oldest);
+        let unity = crate::mixer_volume::default_fader();
+        rig.pool.set_strip(1, "bass", Some(true), None, 0.0).unwrap();
+        let faded = rig.pool.set_strip(1, "drums", None, Some(0.25), 2000.0).unwrap();
+        rig.pool.publish_strips(1, &[("drums".to_string(), false, 0.25), ("vocals".to_string(), true, 0.5)], &[]);
+        let drums = rig.pool.strip(1, "drums");
+        assert_eq!((drums.fade_ms, drums.level_revision), (2000.0, faded.level_revision), "the same level: its fade goes on");
+        let vocals = rig.pool.strip(1, "vocals");
+        assert_eq!((vocals.mute, vocals.level, vocals.fade_ms), (true, 0.5, 0.0));
+        assert!(vocals.level_revision > faded.level_revision);
+        // An undo: the vocals' strip is gone from the project.
+        rig.pool.publish_strips(1, &[], &["vocals".to_string()]);
+        let vocals = rig.pool.strip(1, "vocals");
+        assert_eq!((vocals.mute, vocals.level), (false, unity));
+        assert!(rig.pool.strip(1, "bass").mute, "a tick's strip is not the project's to clear");
+
+        // Strip edits made by hand queue for the App, once.
+        rig.pool.queue_strip_edit(StripEdit { combo: 1, key: "drums".to_string(), mute: Some(true), level: None });
+        assert_eq!(rig.pool.take_strip_edits().len(), 1);
+        assert!(rig.pool.take_strip_edits().is_empty());
     }
 }

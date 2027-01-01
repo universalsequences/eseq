@@ -139,7 +139,9 @@ region player node               SliceVoice          (starts on sample_time)
   yet; a `:tick` computes them.
 - No combo or submix primitives in this step: they are step 2,
   docs/voice-pool-spec.md. A chop (§5) still names a clip id on a track
-  the package built, not a content hash.
+  the package built, not a content hash. (Step 3 saves chops as values
+  named by content hash and resolves them back to a clip:
+  docs/combo-values-spec.md.)
 
 ## 5. Chops (`eseq.chop`)
 
@@ -164,6 +166,7 @@ Being data, a chop saves in a kind's `:document` and reads back in its
 | `(chop-wrap i n)` | `i` wrapped into 0..n-1 for any integer. |
 | `(chop-with c :pitch -12 …)` | `c` with keys replaced. |
 | `(chop-hit c :at :dur :rate :pitch :gain :fade)` | Fires `c` from a `:tick` (`seq-emit-slice`). A nil chop fires nothing. |
+| `(combo-hit value :combo c :at :dur …)` | Fires every chop of a saved combo (`(combo-value ref)`, `(combo-saved combo)`) into combo `c`, each on its own voice (docs/combo-values-spec.md §3). |
 
 All but `clip-chop` are pure and run in a tick. A tick sees the module
 through `:requires`, by qualified names:

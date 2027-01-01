@@ -47,6 +47,13 @@ pub(crate) struct VoicePoolRuntime {
     ramps: HashMap<(u64, String), StripRamp>,
     /// `ProjectInstances::generation` the shared table was built for.
     generation: Option<u64>,
+    /// `ProjectInstances::revision` the table's saved values and strips
+    /// were published for (docs/combo-values-spec.md).
+    values_revision: Option<u64>,
+    /// Each combo's saved strips as the table last got them.
+    pub(super) published_strips: HashMap<u64, Vec<crate::project::ProjectComboStrip>>,
+    /// The last strip edit saved, while it may still grow into a drag.
+    pub(super) strip_drag: Option<super::combo_values::StripDrag>,
 }
 
 impl App {
@@ -177,7 +184,7 @@ impl App {
                 pool.next_combo_id = pool.next_combo_id.max(1);
                 let id = pool.next_combo_id;
                 pool.next_combo_id += 1;
-                pool.combos.push(ProjectCombo { id, name, bus: bus.0 });
+                pool.combos.push(ProjectCombo { id, name, bus: bus.0, strips: Vec::new(), value: None });
                 Ok(id)
             })
         })?;
@@ -213,15 +220,18 @@ impl App {
     /// its strip to its chop's (docs/voice-pool-spec.md §4). Playback
     /// state, so nothing here is an undo entry.
     pub fn sync_voice_pool(&mut self, rendered: u64) {
-        let slots = self.state.audio_player_slots();
+        let state = std::sync::Arc::clone(&self.state);
+        let slots = state.audio_player_slots();
         if self.voice_pool_runtime.generation != Some(self.instances.generation) {
             // Another project: no assignment or strip carries over.
             slots.pool.reset();
-            self.voice_pool_runtime.ramps.clear();
-            self.voice_pool_runtime.generation = Some(self.instances.generation);
+            self.voice_pool_runtime = VoicePoolRuntime { generation: Some(self.instances.generation), ..Default::default() };
         }
+        // Strips set by hand since the last pass become the project's.
+        self.save_pending_strip_edits();
+        let values_changed = self.voice_pool_runtime.values_revision != Some(self.instances.revision);
         let project = &self.instances.voice_pool;
-        if project.voices.is_empty() && project.combos.is_empty() && slots.pool.is_unconfigured() {
+        if !values_changed && project.voices.is_empty() && project.combos.is_empty() && slots.pool.is_unconfigured() {
             return;
         }
         let voices: Vec<PoolVoiceConfig> = self
@@ -234,10 +244,14 @@ impl App {
             .combos
             .iter()
             .filter(|combo| self.buses.iter().any(|bus| bus.id.0 == combo.bus))
-            .map(|combo| ComboConfig { id: combo.id, name: combo.name.clone(), bus: combo.bus })
+            .map(|combo| ComboConfig { id: combo.id, name: combo.name.clone(), bus: combo.bus, value: combo.value.clone() })
             .collect();
         let steal = StealPolicy::parse(&project.steal).unwrap_or_default();
         slots.pool.configure(&voices, &combos, steal);
+        if values_changed {
+            self.voice_pool_runtime.values_revision = Some(self.instances.revision);
+            self.publish_combo_values();
+        }
         if voices.is_empty() {
             return;
         }

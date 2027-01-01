@@ -52,6 +52,7 @@ pub use instances::{
 };
 pub mod mixer_controls;
 pub mod voice_pool;
+pub mod combo_values;
 mod params;
 pub mod project_precompile;
 mod projects;
