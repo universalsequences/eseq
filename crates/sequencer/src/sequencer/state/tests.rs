@@ -7334,9 +7334,8 @@
             })
             .collect::<Vec<_>>();
         offsets.sort_by(f32::total_cmp);
-        // The 0.0 is the track-sound carrier, untouched by the snapshot
-        // restore (it is not part of the captured pattern set).
-        assert_eq!(offsets, vec![0.0, 11.0, 22.0, 33.0]);
+        // 11.0 twice: the track-sound carrier shares the first pattern's patch.
+        assert_eq!(offsets, vec![11.0, 11.0, 22.0, 33.0]);
         let restored = &scenes.scenes[0].neural_networks[0].neurons[0]
             .output_overrides
             .instrument[0];

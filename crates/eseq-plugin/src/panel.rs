@@ -786,6 +786,7 @@ pub const APP_ONLY_HOST_FIELDS: &[&str] = &[
     // Sequencing: playhead, key locks, variants, banks, sound binding.
     "device.playhead", "device.base-note", "device.base-note-display", "device.base-note-locked",
     "device.key-locked-notes", "device.variants", "device.banks", "device.sound-binding",
+    "device.sound-binding-color",
     // Racks and device chains.
     "device.devices", "device.container", "device.delete-target", "device.macros", "device.choke",
     "device.voices", "device.voices-display",
@@ -793,7 +794,10 @@ pub const APP_ONLY_HOST_FIELDS: &[&str] = &[
     "device.modulator-phase", "device.modulator-level",
     // Effect tables and IRs.
     "device.table-name", "device.table-options", "device.table-mode", "device.table-engine",
-    "device.table-data-key", "device.ir-name",
+    "device.table-data-key", "device.ir-name", "device.ir-category", "device.ir-duration",
+    "device.ir-waveform-key", "device.ir-options",
+    // The engine's latency report and the arrangement's automation.
+    "device.latency-samples", "device.latency-ms", "param.automated",
     // Sampler media and analysis.
     "device.sample-buffer", "device.sample-duration", "device.start-time", "device.end-time",
     "device.slices", "device.slice-active", "device.onsets", "device.analysis-status",

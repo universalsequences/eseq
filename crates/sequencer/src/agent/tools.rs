@@ -585,7 +585,7 @@ mod tests {
     fn read_example_loads_source() {
         let tools = AgentToolRegistry::load_default().expect("load tools");
         let result = tools
-            .read_example("prophet-5", ExampleKind::Any)
+            .read_example("PM Flute", ExampleKind::Any)
             .expect("read example");
         assert!(result.content.contains("(param"));
     }

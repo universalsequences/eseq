@@ -1266,7 +1266,7 @@ mod tests {
             &empty_session(),
         );
         assert!(outcome.ok);
-        assert!(outcome.content.contains("korg1"));
+        assert!(outcome.content.contains("PM Flute"), "{}", outcome.content);
     }
 
     #[test]
@@ -1275,7 +1275,7 @@ mod tests {
         let outcome = runtime.execute(
             ToolCall {
                 name: "read_instrument_source".to_string(),
-                arguments: json!({ "name": "korg1" }),
+                arguments: json!({ "name": "PM Flute" }),
             },
             &empty_session(),
         );
