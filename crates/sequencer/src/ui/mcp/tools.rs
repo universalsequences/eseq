@@ -1245,6 +1245,13 @@ mod tests {
     }
 
     #[test]
+    fn every_host_tool_name_is_kept_from_the_apps_lisp_tools() {
+        let reserved = sequencer::agent::harness::live::HEADLESS_HOST_TOOLS;
+        let host: Vec<&str> = HOST_TOOLS.iter().map(|tool| tool.name).collect();
+        assert_eq!(host, reserved, "keep HEADLESS_HOST_TOOLS in step with HOST_TOOLS");
+    }
+
+    #[test]
     fn logs_drop_shader_reload_noise_and_stay_bounded() {
         let log = "[button-shader-watch] compiling\n[lisp-error][map] boom\n";
         assert_eq!(with_log("ok".to_string(), log), "ok\n\nLog:\n[lisp-error][map] boom");

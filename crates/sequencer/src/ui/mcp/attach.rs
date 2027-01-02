@@ -65,6 +65,14 @@ neither are the tools that take an image of the window."
 /// app `pid`'s, or else the only one listening in `dir`.
 fn find(dir: &Path, pid: Option<u32>) -> Result<UnixStream, String> {
     const TURN_ON: &str = "in eseq, turn on `eseq.agent-pane/live-endpoint` (Customize), then start this again";
+    // Only a folder that is this user's alone holds this user's apps: in a
+    // shared temporary directory anyone could have made this one, and be
+    // listening in it.
+    if std::fs::symlink_metadata(dir).is_ok() {
+        crate::private_socket::check_private(dir, "live").map_err(|error| {
+            format!("Not attaching: {} is not a folder only you can use ({error}). Remove it, then turn the endpoint on in eseq again.", dir.display())
+        })?;
+    }
     if let Some(pid) = pid {
         return UnixStream::connect(dir.join(format!("{pid}.sock")))
             .map_err(|error| format!("Cannot reach the live endpoint of eseq {pid} ({error}): is it running? If it is, {TURN_ON}."));
@@ -436,6 +444,19 @@ mod tests {
         assert!(Attached::connect_in(&sockets, Some(pid), PathBuf::new()).is_ok());
         let missing = Attached::connect_in(&sockets, Some(1), PathBuf::new()).err().unwrap();
         assert!(missing.contains("eseq 1"), "{missing}");
+
+        // A folder others can enter may hold anyone's socket: it is refused,
+        // with or without a pid, and so is a link to a folder.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sockets, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for pid in [None, Some(pid)] {
+            let open = Attached::connect_in(&sockets, pid, PathBuf::new()).err().unwrap();
+            assert!(open.contains("Not attaching") && open.contains("private"), "{open}");
+        }
+        std::fs::set_permissions(&sockets, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&sockets, &link).unwrap();
+        assert!(Attached::connect_in(&link, None, PathBuf::new()).err().unwrap().contains("Not attaching"));
 
         // A second app's endpoint beside it.
         let other = sockets.join("1.sock");

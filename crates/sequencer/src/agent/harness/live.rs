@@ -93,6 +93,41 @@ pub enum LiveAction {
     LispTool { name: String, input: Value },
 }
 
+/// The host tools of the headless authoring session (`metal_seq mcp`). A
+/// Lisp agent tool of the running app never takes one of these names, so a
+/// package cannot stand in for `eval` or `define_form`.
+pub const HEADLESS_HOST_TOOLS: &[&str] = &[
+    "guide",
+    "apropos",
+    "describe",
+    "list_modules",
+    "search_source",
+    "outline",
+    "form_source",
+    "create_module",
+    "define_form",
+    "write_module",
+    "eval",
+    "new_instance",
+    "simulate",
+    "capture",
+    "what_draws",
+    "dgen_docs",
+    "dgen_values",
+    "view_state",
+];
+
+/// The live tools that run code in, or rewrite what is open in, the user's
+/// app. An outside client may not use them while the user allows no changes.
+const CHANGING_LIVE_TOOLS: &[&str] = &[TRY_TOOL, KEEP_TOOL, EDIT_DSP_TOOL, EDIT_PATCH_TOOL, EDIT_UI_TOOL];
+
+/// The most outside clients whose mix changes are kept.
+const MAX_OUTSIDE_CLIENTS: usize = 16;
+
+/// How long the pane's agent waits for the app to list its Lisp tools as
+/// its own tools start: the app answers within a frame when it is there.
+const LISP_TOOLS_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The call that lists the app's Lisp agent tools. It is how a caller learns
 /// which other names it can call; no agent is offered it.
 pub const LISP_TOOLS_TOOL: &str = "lisp_tools";
@@ -101,7 +136,7 @@ pub const LISP_TOOLS_TOOL: &str = "lisp_tools";
 /// (`name`, `description`, `input_schema`). They are the app's own
 /// `find_sounds`, `add_sound_track`, … and whatever its packages add.
 pub fn lisp_tools(context: &dyn LiveContext) -> Result<Vec<Value>, String> {
-    let result = ask_as(context.host(), context.cancel(), context.client(), LiveAction::LispTools);
+    let result = ask_within(context.host(), context.cancel(), context.client(), LiveAction::LispTools, LISP_TOOLS_TIMEOUT);
     let text = result.content.iter().find_map(|block| block["text"].as_str()).unwrap_or_default();
     if result.is_error {
         return Err(text.to_string());
@@ -249,6 +284,8 @@ pub struct LiveHost {
     /// What each outside client changed in the mix, net, by its
     /// [`client_key`], in the order they first changed something.
     outside_changes: Mutex<Vec<(String, MixChanges)>>,
+    /// Whether the calls have ever been taken, to be run.
+    served: AtomicBool,
 }
 
 impl LiveHost {
@@ -260,7 +297,19 @@ impl LiveHost {
             renders: Mutex::new(Vec::new()),
             mix_changes: Mutex::new(MixChanges::default()),
             outside_changes: Mutex::new(Vec::new()),
+            served: AtomicBool::new(false),
         }
+    }
+
+    /// Whether anything has ever taken this host's calls to run them: false
+    /// in a process with no app, where a call would only time out.
+    pub fn served(&self) -> bool {
+        self.served.load(Ordering::Relaxed)
+    }
+
+    /// Forget what outside clients changed in the mix.
+    pub(super) fn clear_outside_changes(&self) {
+        lock(&self.outside_changes).clear();
     }
 
     /// The reach, to set in a test of another crate.
@@ -277,6 +326,7 @@ impl LiveHost {
     /// The calls waiting for the app, oldest first, for the UI thread to run
     /// and answer.
     pub fn take_requests(&self) -> Vec<LiveRequest> {
+        self.served.store(true, Ordering::Relaxed);
         std::mem::take(&mut *lock(&self.queue))
     }
 
@@ -297,6 +347,10 @@ impl LiveHost {
         let at = match outside.iter().position(|(name, _)| name == client) {
             Some(at) => at,
             None => {
+                // Client names come from outside: keep only the latest few.
+                if outside.len() >= MAX_OUTSIDE_CLIENTS {
+                    outside.remove(0);
+                }
                 outside.push((client.to_string(), MixChanges::default()));
                 outside.len() - 1
             }
@@ -667,6 +721,12 @@ fn try_tool() -> Value {
 /// Queue live tool `name` for the UI thread and wait for its answer, giving
 /// up when the caller is cancelled or the app does not answer in time.
 pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> ToolResult {
+    if context.client().is_some() && CHANGING_LIVE_TOOLS.contains(&name) && context.host().reach() == "suggest" {
+        return ToolResult::error(
+            "The user has set the agent pane to suggest only, so an attached agent may read and measure but not \
+             run code in their app or edit what is open in it. Tell them what you would change.",
+        );
+    }
     let text = |key: &str| input[key].as_str().filter(|value| !value.trim().is_empty()).map(str::to_string);
     let action = match name {
         KEEP_TOOL => LiveAction::Keep,
@@ -743,11 +803,16 @@ pub fn ask(host: &LiveHost, cancel: &AtomicBool, action: LiveAction) -> ToolResu
 
 /// [`ask`], as outside client `client` (None: the pane's agent).
 pub fn ask_as(host: &LiveHost, cancel: &AtomicBool, client: Option<&str>, action: LiveAction) -> ToolResult {
+    ask_within(host, cancel, client, action, ANSWER_TIMEOUT)
+}
+
+/// [`ask_as`], giving up after `timeout` if the app has not started the call.
+fn ask_within(host: &LiveHost, cancel: &AtomicBool, client: Option<&str>, action: LiveAction, timeout: Duration) -> ToolResult {
     let (reply, answer) = mpsc::channel();
     let state = Arc::new(AtomicU8::new(PENDING));
     let _stop_waiting = StopWaiting(Arc::clone(&state));
     host.push(LiveRequest { action, client: client.map(str::to_string), reply, state: Arc::clone(&state) });
-    wait(&answer, &state, cancel, ANSWER_TIMEOUT, RUNNING_TIMEOUT)
+    wait(&answer, &state, cancel, timeout, RUNNING_TIMEOUT)
 }
 
 /// Wait for the UI thread's answer. Cancelling or `timeout` gives up only
@@ -875,6 +940,58 @@ mod tests {
         assert_eq!(client_key(""), "outside");
         assert_eq!(client_key("../.."), "outside");
         assert!(client_key(&"x".repeat(100)).len() <= 32);
+    }
+
+    #[test]
+    fn an_outside_client_runs_no_code_while_the_user_allows_no_changes() {
+        struct Outside<'a>(&'a LiveHost, AtomicBool);
+        impl LiveContext for Outside<'_> {
+            fn host(&self) -> &LiveHost {
+                self.0
+            }
+            fn cancel(&self) -> &AtomicBool {
+                &self.1
+            }
+            fn renders_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn client(&self) -> Option<&str> {
+                Some("codex")
+            }
+            fn changed(&self) {}
+        }
+        let queue = LiveHost::new();
+        assert!(!queue.served(), "nothing has taken its calls yet");
+        *lock(&queue.reach) = "suggest".to_string();
+        let outside = Outside(&queue, AtomicBool::new(true));
+        for tool in [TRY_TOOL, KEEP_TOOL, EDIT_DSP_TOOL, EDIT_PATCH_TOOL, EDIT_UI_TOOL] {
+            let refused = super::call(&outside, tool, &json!({ "code": "(def a () 1)" }));
+            assert!(refused.is_error && refused.content[0]["text"].as_str().unwrap().contains("suggest only"), "{tool}");
+        }
+        assert!(queue.take_requests().is_empty(), "a refused call is not queued");
+        assert!(queue.served());
+        // Reading is not a change, and the pane's own agent is as before.
+        let _ = super::call(&outside, READ_BUFFER_TOOL, &json!({ "buffer": "*scratch*" }));
+        let _ = call(&queue, &AtomicBool::new(true), TRY_TOOL, &json!({ "code": "(def a () 1)" }));
+        assert_eq!(queue.take_requests().len(), 2);
+        // Above suggest the outside client may try.
+        *lock(&queue.reach) = "mix".to_string();
+        let _ = super::call(&outside, TRY_TOOL, &json!({ "code": "(def a () 1)" }));
+        assert_eq!(queue.take_requests().len(), 1);
+    }
+
+    #[test]
+    fn only_the_latest_outside_clients_changes_are_kept_and_a_new_conversation_forgets_them() {
+        let queue = LiveHost::new();
+        let (input, answer) = (json!({ "track": 4 }), json!({ "on": "track 4 (Kick)", "volume_db": -9.0, "was": -12.0 }));
+        for client in 0..MAX_OUTSIDE_CLIENTS + 3 {
+            queue.record_change(Some(&format!("client-{client}")), super::super::project_tools::SET_VOLUME_TOOL, &input, &answer);
+        }
+        let kept = queue.outside_mix_changes();
+        assert_eq!(kept.len(), MAX_OUTSIDE_CLIENTS);
+        assert_eq!(kept[0].0, "client-3", "the oldest were dropped");
+        queue.clear_outside_changes();
+        assert!(queue.outside_mix_changes().is_empty());
     }
 
     #[test]

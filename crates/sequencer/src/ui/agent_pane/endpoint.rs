@@ -17,7 +17,7 @@ use std::time::Duration;
 use eseqlisp::backend::EventLoopWaker;
 use eseqlisp::vm::Value;
 use eseqlisp::{Editor, HostEvent};
-use sequencer::agent::harness::{call_live_tool, client_key, live_host, LiveContext, LiveHost, SessionConfig};
+use sequencer::agent::harness::{call_live_tool, client_key, live_host, project_tools, LiveContext, LiveHost, SessionConfig};
 use serde_json::{json, Value as Json};
 
 use crate::private_socket;
@@ -42,8 +42,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// This user's folder for live endpoints; the app's is `<pid>.sock` in it.
+/// Off macOS it is in the user's runtime folder when the system gives one
+/// (`XDG_RUNTIME_DIR`), where no other user can make entries; the temporary
+/// directory there is shared by every user.
 pub(crate) fn socket_directory() -> PathBuf {
-    private_socket::directory("eseq-live")
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    socket_directory_in(runtime.filter(|_| cfg!(not(target_os = "macos"))))
+}
+
+fn socket_directory_in(runtime: Option<PathBuf>) -> PathBuf {
+    match runtime.filter(|dir| dir.is_absolute() && dir.is_dir()) {
+        Some(runtime) => runtime.join("eseq-live"),
+        None => private_socket::directory("eseq-live"),
+    }
 }
 
 /// Whoever is on the other end of the socket, as the tools see them.
@@ -105,6 +116,14 @@ fn answer(line: &[u8], caller: &Caller) -> Json {
         input if input.is_object() => input.clone(),
         _ => return fail("`input` is an object".to_string()),
     };
+    if caller.stop.load(Ordering::Relaxed) {
+        return fail("the live endpoint was turned off".to_string());
+    }
+    // A render's files belong to whoever renders: the attached server asks
+    // for a snapshot and renders in its own folder, never in the pane's.
+    if [project_tools::RENDER_MIX_TOOL, project_tools::RENDER_BANDS_TOOL].contains(&tool) {
+        return fail(format!("`{tool}` does not run over the socket: ask for `{}` and render it yourself", project_tools::SNAPSHOT_TOOL));
+    }
     let named = Named { caller, client: client_key(request["client"].as_str().unwrap_or_default()) };
     // Any other name is one of the app's Lisp agent tools, or the app says
     // it is not.
@@ -203,7 +222,11 @@ fn accept(socket: &UnixListener, host: &'static LiveHost, stop: &Arc<AtomicBool>
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(mut stream) = connection else { continue };
+        let Ok(mut stream) = connection else {
+            // Out of descriptors, say: do not spin on the error.
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
         let Ok(held) = stream.try_clone() else { continue };
         let id = next;
         next += 1;
@@ -215,6 +238,13 @@ fn accept(socket: &UnixListener, host: &'static LiveHost, stop: &Arc<AtomicBool>
                 continue;
             }
             open.insert(id, held);
+            // Stopping hangs up on the clients it finds here; one that
+            // arrived as it did is turned away now, under the same lock.
+            if stop.load(Ordering::Relaxed) {
+                open.remove(&id);
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                break;
+            }
         }
         let caller = Caller { host, stop: Arc::clone(stop), renders_dir: renders_dir.to_path_buf() };
         let serving = Arc::clone(clients);
@@ -230,11 +260,14 @@ fn accept(socket: &UnixListener, host: &'static LiveHost, stop: &Arc<AtomicBool>
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
         self.host.set_waker(None);
-        for client in lock(&self.clients).values() {
+        let clients = lock(&self.clients);
+        // Set under the lock, so a client is either found here or sees it.
+        self.stop.store(true, Ordering::Relaxed);
+        for client in clients.values() {
             let _ = client.shutdown(std::net::Shutdown::Both);
         }
+        drop(clients);
         // Wake accept so the listener ends. When the socket's file is gone
         // nothing can reach the listener to wake it, or to use it: leave it.
         let woken = UnixStream::connect(&self.path).is_ok();
@@ -349,6 +382,31 @@ mod tests {
             assert_eq!(response["result"]["is_error"], false);
             assert_eq!(response["result"]["content"][0]["text"], "text of *scratch*");
         }
+    }
+
+    #[test]
+    fn renders_and_calls_after_stopping_are_refused_without_being_queued() {
+        let (endpoint, host, _dir) = endpoint();
+        let (mut stream, mut reader) = connect(&endpoint);
+        for tool in ["render_mix", "render_bands"] {
+            let refused = exchange(&mut stream, &mut reader, &format!(r#"{{"id": 1, "tool": "{tool}"}}"#));
+            assert!(refused["error"].as_str().unwrap().contains("does not run over the socket"), "{refused}");
+        }
+        let stopped = Caller { host, stop: Arc::new(AtomicBool::new(true)), renders_dir: PathBuf::new() };
+        let refused = answer(br#"{"id": 2, "tool": "try", "input": {"code": "(def a () 1)"}}"#, &stopped);
+        assert_eq!(refused["error"], "the live endpoint was turned off");
+        assert!(host.take_requests().is_empty());
+        drop(endpoint);
+    }
+
+    #[test]
+    fn the_socket_folder_is_the_runtime_folder_where_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(socket_directory_in(Some(dir.path().to_path_buf())), dir.path().join("eseq-live"));
+        let fallback = private_socket::directory("eseq-live");
+        assert_eq!(socket_directory_in(None), fallback);
+        assert_eq!(socket_directory_in(Some(dir.path().join("missing"))), fallback);
+        assert_eq!(socket_directory_in(Some(PathBuf::from("relative"))), fallback);
     }
 
     #[test]

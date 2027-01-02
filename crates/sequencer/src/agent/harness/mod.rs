@@ -331,6 +331,7 @@ impl AgentSession {
         lock(&self.shared.notes).clear();
         lock(&live::host().renders).clear();
         lock(&live::host().mix_changes).clear();
+        live::host().clear_outside_changes();
         *lock(&self.shared.conversation) = None;
         let (generation, shape) = (transcript.generation + 1, transcript.shape + 1);
         // The composer's images wait for the next message, as its text does.
@@ -749,7 +750,16 @@ impl ToolBackend for Tracking<'_> {
         // The running app's Lisp tools act on the user's project: they take
         // the place of the headless session's tools of the same names. An
         // app that does not answer leaves the headless ones.
-        let app_lisp = live::lisp_tools(self.shared).unwrap_or_default();
+        // A process with no app serving the host (a bench) is not asked.
+        let app_lisp = if live::host().served() {
+            live::lisp_tools(self.shared).unwrap_or_else(|why| {
+                let notice = format!("The app did not list its own tools ({why}) so `find_sounds` and the like act on the headless project this session.");
+                lock(&self.shared.transcript).push(Entry::Notice(notice));
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
         let names: Vec<String> = app_lisp.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect();
         tools.retain(|tool| !tool["name"].as_str().is_some_and(|name| names.iter().any(|known| known == name)));
         tools.extend(app_lisp);

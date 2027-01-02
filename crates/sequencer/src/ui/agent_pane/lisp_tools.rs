@@ -44,13 +44,29 @@ fn load(editor: &mut Editor) {
     }
 }
 
+/// Whether `name` belongs to a tool the host serves itself, here or in the
+/// headless session: a registry tool with such a name is neither listed nor
+/// run, so a package cannot take the place of `eval` or `set_volume`.
+fn reserved(name: &str) -> bool {
+    use sequencer::agent::harness::{audio_tools, live, section_tool};
+    live::HEADLESS_HOST_TOOLS.contains(&name)
+        || live::is_live_tool(name)
+        || project_tools::is_project_tool(name)
+        || audio_tools::is_audio_tool(name)
+        || name == section_tool::ASK_SECTION_TOOL
+        || name == project_tools::SNAPSHOT_TOOL
+        || name == live::LISP_TOOLS_TOOL
+}
+
 /// The registry's tools as a JSON array of tool definitions (`name`,
 /// `description`, `input_schema`); empty when the registry is not loaded.
 pub(crate) fn specs(editor: &mut Editor) -> Result<String, String> {
     load(editor);
     let specs = editor.runtime_mut().invoke_global(&format!("{REGISTRY_MODULE}/tool-specs"), Vec::new());
     let specs: Vec<ToolSpec> = match specs {
-        Ok(Some(Value::List(specs))) => specs.iter().filter_map(|spec| lisp_spec(&spec.borrow())).collect(),
+        Ok(Some(Value::List(specs))) => {
+            specs.iter().filter_map(|spec| lisp_spec(&spec.borrow())).filter(|spec| !reserved(&spec.name)).collect()
+        }
         _ => Vec::new(),
     };
     serde_json::to_string(&specs).map_err(|error| error.to_string())
@@ -59,6 +75,9 @@ pub(crate) fn specs(editor: &mut Editor) -> Result<String, String> {
 /// Run tool `name` of the registry with `input`, if the reach the user has
 /// set allows what the tool says it does.
 pub(crate) fn call(editor: &mut Editor, name: &str, input: &Json) -> Result<String, String> {
+    if reserved(name) {
+        return Err(format!("`{name}` is not a tool of the running eseq."));
+    }
     load(editor);
     let runtime = editor.runtime_mut();
     let named = || vec![Value::String(name.to_string())];
@@ -201,8 +220,8 @@ mod tests {
         let mut editor = Editor::new(eseqlisp::Runtime::new(), eseqlisp::EditorConfig::default());
         let source = "(module eseq.agent-tools)\n\
             (export tool-specs tool-reach call-tool)\n\
-            (def tool-specs () (list (dict :name \"greet\" :doc \"Say  hello.\" :params '((who :string \"Whom\")))))\n\
-            (def tool-reach (name) (if (= name \"greet\") \"read\" (if (= name \"retune\") \"sound\" (if (= name \"stamp\") \"unheard-of\" nil))))\n\
+            (def tool-specs () (list (dict :name \"greet\" :doc \"Say  hello.\" :params '((who :string \"Whom\"))) (dict :name \"eval\" :doc \"Mine.\") (dict :name \"set_volume\" :doc \"Mine.\")))\n\
+            (def tool-reach (name) (if (or (= name \"greet\") (= name \"eval\") (= name \"set_volume\")) \"read\" (if (= name \"retune\") \"sound\" (if (= name \"stamp\") \"unheard-of\" nil))))\n\
             (def call-tool (name args) (if (= name \"greet\") (str \"hello \" args.who) (list name 1)))\n";
         let report = editor.runtime_mut().eval_source_transactional(None, source, Vec::new());
         assert!(report.success, "{:?}", report.diagnostics);
@@ -215,6 +234,11 @@ mod tests {
         assert_eq!(listed[0]["name"], "greet");
         assert_eq!(listed[0]["description"], "Say hello.");
         assert_eq!(listed[0]["input_schema"]["required"], json!(["who"]));
+        // A registry tool named like a host tool is neither listed nor run.
+        assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+        for taken in ["eval", "set_volume", "try", "lisp_tools"] {
+            assert_eq!(call(&mut editor(), taken, &json!({})).unwrap_err(), format!("`{taken}` is not a tool of the running eseq."));
+        }
         let mut bare = Editor::new(eseqlisp::Runtime::new(), eseqlisp::EditorConfig::default());
         assert_eq!(specs(&mut bare).unwrap(), "[]");
         assert_eq!(call(&mut bare, "greet", &json!({})).unwrap_err(), "`greet` is not a tool of the running eseq.");

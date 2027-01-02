@@ -90,8 +90,9 @@ claude mcp add eseq -- "$PWD/target/debug/metal_seq" mcp --attach
 First turn the endpoint on in the running app: set
 `eseq.agent-pane/live-endpoint` (Customize, or `(setopt
 eseq.agent-pane/live-endpoint true)`). Nothing listens until you do. The
-app then opens a Unix socket, `<pid>.sock` in a folder of the temporary
-directory that is private to your user (`eseq-live-<uid>`, mode 0700; the
+app then opens a Unix socket, `<pid>.sock` in a folder that is private to
+your user: `eseq-live` in `$XDG_RUNTIME_DIR` on Linux when that is set, else
+`eseq-live-<uid>` in the temporary directory (mode 0700; the
 socket is 0600), and shows its path in the status line. With more than one
 eseq running, name one with `--pid PID`. The server fails at start when it
 finds no endpoint, and a call made after the app quits says so; restart the
@@ -104,7 +105,13 @@ With `--attach` the tools split three ways:
   `dgen_values_live`, `try`, `keep_tried`, `edit_dsp`, `read_patch`,
   `edit_patch`, `read_ui`, `edit_ui`) and its project tools (`list_mixer`,
   `effect_params`, `set_volume`, `read_pattern`, `write_pattern`, …). They
-  are held to the reach you set in the agent pane, as the pane's agent is.
+  The project tools are held to the reach you set in the agent pane, as the
+  pane's agent is. The tools that run code in the app or edit what is open
+  in it (`try`, `keep_tried`, `edit_dsp`, `edit_patch`, `edit_ui`) are
+  refused while the pane is set to suggest only. Above that they are not
+  bounded by reach: `try` evaluates any Lisp, so an agent you let attach at
+  Mix or higher can change anything in the app, and `keep_tried` writes your
+  `init.lisp` without a click.
   The app's Lisp agent tools run there too: `track_names`, `find_sounds`,
   `add_sound_track`, `set_tempo`, `module_kinds`, `add_module`, and any a
   package adds with `define-agent-tool` (see below). The server asks the app
@@ -117,6 +124,12 @@ With `--attach` the tools split three ways:
   folder and are not listed in the pane.
 - **On the headless app**, as without `--attach`: every tool in the table
   above.
+
+The server refuses to attach when the socket folder is not a real folder
+that only you can use, and the app refuses to open its socket in one: on a
+shared `/tmp` another user could have made it. `render_mix` and
+`render_bands` are not served over the socket itself; the server asks for
+`project_snapshot` and renders in its own folder.
 
 The socket speaks one JSON line per call: `{id, client, tool, input}` in,
 `{id, result}` out (`result` is `{content, is_error}`), or `{id, error}` for
@@ -162,7 +175,8 @@ be written in Lisp goes in the registry, `content/ui/agent-tools.lisp`
 ```
 
 `run` reads `args.instance`. It returns a string (shown as is) or any value
-(printed). Host tools win a name clash.
+(printed). Host tools win a name clash: a registry tool named like a host
+tool, or like a live, project or audio tool, is neither listed nor run.
 
 The running app serves the same registry to the agent pane's agent and to
 servers attached with `--attach`, where a tool acts on your own project.
