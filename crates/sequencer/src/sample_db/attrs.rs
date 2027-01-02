@@ -127,6 +127,19 @@ pub struct ResolvedAttr {
     pub inherited: bool,
 }
 
+/// Run `write` so that all of it lands or none does. A savepoint, unlike
+/// BEGIN, also nests: replaying the journal writes these from inside its own
+/// transaction.
+fn in_savepoint(conn: &Connection, write: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+    conn.execute_batch("SAVEPOINT attrs")?;
+    let written = write(conn);
+    if written.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO attrs");
+    }
+    conn.execute_batch("RELEASE attrs")?;
+    written
+}
+
 impl SampleDb {
     /// The user's value of `name` on `hash` (the `user` layer, which wins);
     /// `None` clears it so a lower layer shows through. Journaled.
@@ -159,12 +172,12 @@ impl SampleDb {
         let Some(sample_id) = sample_id(&self.conn, hash.trim())? else {
             return Ok(());
         };
-        let tx = self.conn.unchecked_transaction()?;
-        for (name, value, confidence) in values {
-            write_layer(&tx, sample_id, origin, name, value.as_ref(), *confidence)?;
-        }
-        refresh_resolved(&tx, sample_id)?;
-        tx.commit()
+        in_savepoint(&self.conn, |conn| {
+            for (name, value, confidence) in values {
+                write_layer(conn, sample_id, origin, name, value.as_ref(), *confidence)?;
+            }
+            refresh_resolved(conn, sample_id)
+        })
     }
 
     /// Drop every layer of `hash` whose origin starts with `prefix` for the
@@ -173,15 +186,15 @@ impl SampleDb {
         let Some(sample_id) = sample_id(&self.conn, hash.trim())? else {
             return Ok(());
         };
-        let tx = self.conn.unchecked_transaction()?;
-        for name in names {
-            tx.execute(
-                "DELETE FROM sample_attrs WHERE sample_id = ? AND name = ? AND origin LIKE ? || '%'",
-                params![sample_id, name, origin_prefix],
-            )?;
-        }
-        refresh_resolved(&tx, sample_id)?;
-        tx.commit()
+        in_savepoint(&self.conn, |conn| {
+            for name in names {
+                conn.execute(
+                    "DELETE FROM sample_attrs WHERE sample_id = ? AND name = ? AND origin LIKE ? || '%'",
+                    params![sample_id, name, origin_prefix],
+                )?;
+            }
+            refresh_resolved(conn, sample_id)
+        })
     }
 
     /// The resolved value of `name` on `hash`.
