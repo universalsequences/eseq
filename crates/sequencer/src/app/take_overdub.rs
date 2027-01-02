@@ -10,7 +10,7 @@
 use crate::groove::{step_active, step_timebase};
 use crate::sequencer::{
     bar_of_step, LaneClip, LaneSource, ProjectArrangement, ProjectScenes, StepParam,
-    TrackPatternData, MAX_STEPS,
+    TakeId, TrackPatternData, MAX_STEPS,
 };
 
 use super::take_edit::TAKE_MAX_LEN_STEPS;
@@ -107,7 +107,7 @@ impl MergedTake {
         let ratio = src_step_beats / self.step_beats;
         let on_grid = (position - position.round()).abs() < EPS_STEPS && (ratio - 1.0).abs() < 1e-9;
         if on_grid {
-            self.place(position.round() as usize, src, src_step, &notes);
+            self.place(position.round() as usize, src, src_step, &notes, false);
             return;
         }
         for note in notes {
@@ -122,13 +122,23 @@ impl MergedTake {
                     duration: (f64::from(note.duration) * ratio) as f32,
                     delay: ((at - step - EPS_STEPS).max(0.0)) as f32,
                 }],
+                false,
             );
         }
     }
 
     /// Put `notes` of `src`'s `src_step` on take step `dst`. The first source
     /// to reach a step brings its params and p-locks; later ones add notes.
-    fn place(&mut self, dst: usize, src: &TrackPatternData, src_step: usize, notes: &[Note]) {
+    /// A `recorded` step is the newer one: it brings its velocity, and when
+    /// it replaces every note on the step, all its params and p-locks.
+    fn place(
+        &mut self,
+        dst: usize,
+        src: &TrackPatternData,
+        src_step: usize,
+        notes: &[Note],
+        recorded: bool,
+    ) {
         if dst >= self.len {
             return;
         }
@@ -142,9 +152,15 @@ impl MergedTake {
                 .collect();
             // Past the voice limit, older notes make room for the new ones.
             merged.truncate(crate::audio::MAX_VOICES.saturating_sub(notes.len()));
-            merged.extend_from_slice(notes);
-            set_step_notes(chunk, local, &merged);
-            return;
+            if !(recorded && merged.is_empty()) {
+                merged.extend_from_slice(notes);
+                set_step_notes(chunk, local, &merged);
+                if recorded {
+                    let velocity = StepParam::Velocity.index();
+                    chunk.step_data[local][velocity] = src.step_data[src_step][velocity];
+                }
+                return;
+            }
         }
         chunk.copy_step_content_from(local, src, src_step);
         chunk.copy_step_locks_from(local, src, src_step);
@@ -219,10 +235,11 @@ impl MergedTake {
 /// `lane` with the notes `track` already plays under it, per `clips` (the
 /// track's resolved lane) mixed in.
 ///
-/// A take clip under it that shares its grid is taken up whole, so
-/// overdubbing in the middle of a take leaves one clip rather than three. A
-/// pattern clip loops, possibly for a long way, so only the recorded span of
-/// it is unrolled; it keeps playing on either side.
+/// A take clip under it that shares its grid and its sound is taken up whole,
+/// so overdubbing in the middle of a take leaves one clip rather than three.
+/// Of a take with another sound (the merged take can only have one) or a
+/// pattern clip, which may loop for a long way, only the recorded span is
+/// taken; it keeps playing on either side.
 pub(super) fn overdub_lane(
     arrangement: &ProjectArrangement,
     scenes: &ProjectScenes,
@@ -236,7 +253,10 @@ pub(super) fn overdub_lane(
     let (mut before, mut end) = (0.0_f64, recorded_steps);
     let punch_out = lane.punch_in_beat + recorded_steps * step_beats;
     for clip in arrangement.track_lanes.get(track).into_iter().flatten() {
-        if clip.take_id.is_none()
+        let take = clip
+            .take_id
+            .and_then(|id| scenes.take_pools.get(track)?.get(TakeId(id)));
+        if take.is_none_or(|take| Some(take.sound) != lane.sound)
             || clip.start_beat >= punch_out - EPS_BEATS
             || clip.end_beat <= lane.punch_in_beat + EPS_BEATS
         {
@@ -270,7 +290,7 @@ pub(super) fn overdub_lane(
     for (index, chunk) in lane.chunks.iter().enumerate() {
         for step in (0..MAX_STEPS).filter(|&step| step_active(chunk, step)) {
             let notes = step_notes(chunk, step);
-            merged.place(shift + index * MAX_STEPS + step, chunk, step, &notes);
+            merged.place(shift + index * MAX_STEPS + step, chunk, step, &notes, true);
         }
     }
     PendingTakeLane {

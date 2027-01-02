@@ -4,7 +4,7 @@
 //! The drag-and-drop import and `eseq samples import` both link through
 //! here, so either finds the same record for the same album.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::sample_db::{SampleDb, SourceFact, SourceImage, ASSETS_DIR};
@@ -146,31 +146,59 @@ impl AlbumFile {
             art: tags.art.take(),
         })
     }
+
+    /// [`Self::from_tags`], else an album named after the file's folder that
+    /// keeps what the tags do say (artist, year, cover).
+    pub fn from_tags_or_folder(path: &Path, mut tags: FileTags) -> Option<Self> {
+        if tags.album.is_none() && folder_tags(path).album.is_none() {
+            tags.album = Some(path.parent()?.file_name()?.to_str()?.to_string());
+        }
+        Self::from_tags(path, tags)
+    }
 }
 
-/// An album folder's cover image: a conventionally named one, else the
-/// largest image in the folder.
-pub fn folder_cover(folder: &Path) -> Option<PathBuf> {
-    let images: Vec<PathBuf> = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
+/// What is in `folder`, less the hidden files an import skips too (macOS
+/// leaves a `._song.mp3` beside each file on some disks).
+fn folder_files(folder: &Path) -> Vec<PathBuf> {
+    let Ok(dir) = std::fs::read_dir(folder) else { return Vec::new() };
+    dir.flatten().map(|entry| entry.path()).filter(|path| !crate::sample_import::is_hidden_path(path)).collect()
+}
+
+fn folder_images(folder: &Path) -> Vec<PathBuf> {
+    folder_files(folder)
+        .into_iter()
         .filter(|path| {
             path.extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
         })
-        .collect();
-    let named = |names: &[&str]| {
-        images.iter().find(|path| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| names.iter().any(|name| stem.to_ascii_lowercase().starts_with(name)))
+        .collect()
+}
+
+/// The folder's image with a cover's conventional name.
+fn named_cover(folder: &Path) -> Option<PathBuf> {
+    folder_images(folder).into_iter().find(|path| {
+        path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+            let stem = stem.to_ascii_lowercase();
+            ["cover", "folder", "front", "album"].iter().any(|name| stem.starts_with(name))
         })
-    };
-    named(&["cover", "folder", "front", "album"])
-        .cloned()
-        .or_else(|| images.iter().max_by_key(|path| path.metadata().map(|meta| meta.len()).unwrap_or(0)).cloned())
+    })
+}
+
+/// The folder's largest image, when all its audio is in `album`. In a folder
+/// of mixed files (Downloads) an image says nothing about any one album.
+fn largest_image(folder: &Path, album: &HashSet<PathBuf>) -> Option<PathBuf> {
+    let mixed = folder_files(folder)
+        .iter()
+        .any(|path| crate::sample_import::is_supported_audio_file(path) && !album.contains(path));
+    if mixed {
+        return None;
+    }
+    folder_images(folder).into_iter().max_by_key(|path| path.metadata().map(|meta| meta.len()).unwrap_or(0))
+}
+
+fn read_image(path: PathBuf) -> Option<(String, Vec<u8>)> {
+    Some((path.extension()?.to_str()?.to_ascii_lowercase(), std::fs::read(&path).ok()?))
 }
 
 /// The record's wire id, from artist and album, so importing an album
@@ -184,9 +212,12 @@ pub fn album_id(creator: &str, album: &str) -> String {
 /// Link each file's sample to a `record` source for its album, with the
 /// album's cover as the record's front image (stems inherit it through
 /// their derivation). `in_library` pairs each file with its sample hash;
-/// files not in it are skipped. The cover is an image in the album's folder
-/// (`cover`, `folder`, `front`, …), else the art embedded in one of its
-/// files. Returns (albums linked, albums with a cover).
+/// files not in it are skipped. A sample that already has a record keeps it
+/// (the user may have set it by hand), and an album whose samples all have
+/// another record is left out. The cover is an image in the album's folder
+/// named as one (`cover`, `folder`, `front`, …), else the art embedded in one
+/// of its files, else the largest image of a folder holding only the album.
+/// Returns (albums linked, albums with a cover).
 pub fn link_albums(
     db: &mut SampleDb,
     samples_dir: &Path,
@@ -199,6 +230,7 @@ pub fn link_albums(
         album: String,
         year: Option<i64>,
         folder: Option<PathBuf>,
+        paths: HashSet<PathBuf>,
         hashes: Vec<String>,
         art: Option<(String, Vec<u8>)>,
     }
@@ -211,10 +243,12 @@ pub fn link_albums(
             album: file.album.clone(),
             year: None,
             folder: file.path.parent().map(Path::to_path_buf),
+            paths: HashSet::new(),
             hashes: Vec::new(),
             art: None,
         });
         group.hashes.push(hash);
+        group.paths.insert(file.path);
         group.year = group.year.or(file.year);
         if group.art.is_none() {
             group.art = file.art;
@@ -222,14 +256,31 @@ pub fn link_albums(
     }
     let assets_dir = samples_dir.parent().map(|root| root.join(ASSETS_DIR)).ok_or("the sample store has no parent folder")?;
     let mut covers = 0;
-    let linked = groups.len();
+    let mut linked = 0;
     for (id, group) in groups {
-        let cover = group
-            .folder
-            .as_deref()
-            .and_then(folder_cover)
-            .and_then(|path| Some((path.extension()?.to_str()?.to_ascii_lowercase(), std::fs::read(&path).ok()?)))
-            .or_else(|| group.art.map(|(mime, bytes)| (if mime.contains("png") { "png" } else { "jpg" }.to_string(), bytes)));
+        let failed = |error| format!("failed to look up {}: {error}", group.album);
+        let known = db.source(&id).map_err(failed)?.map(|record| record.uid);
+        let mut unlinked: Vec<&str> = Vec::new();
+        let mut in_album = false;
+        for hash in &group.hashes {
+            match db.effective_source(hash, "record").map_err(failed)? {
+                Some(record) => in_album |= known.as_ref() == Some(&record.uid),
+                None => unlinked.push(hash),
+            }
+        }
+        if unlinked.is_empty() && !in_album {
+            continue;
+        }
+        linked += 1;
+        let folder = group.folder.as_deref();
+        let cover = folder
+            .and_then(named_cover)
+            .and_then(read_image)
+            .or_else(|| {
+                let (mime, bytes) = group.art?;
+                Some((if mime.contains("png") { "png" } else { "jpg" }.to_string(), bytes))
+            })
+            .or_else(|| folder.and_then(|folder| largest_image(folder, &group.paths)).and_then(read_image));
         let image = match cover {
             Some((ext, bytes)) => {
                 let ext = if ext == "jpeg" { "jpg".to_string() } else { ext };
@@ -262,9 +313,10 @@ pub fn link_albums(
                 ..Default::default()
             })
             .map_err(|error| format!("failed to record {}: {error}", group.album))?;
-        let refs: Vec<&str> = group.hashes.iter().map(String::as_str).collect();
-        db.set_sample_source(&refs, Some("record"), Some(&uid))
-            .map_err(|error| format!("failed to link {}'s songs: {error}", group.album))?;
+        if !unlinked.is_empty() {
+            db.set_sample_source(&unlinked, Some("record"), Some(&uid))
+                .map_err(|error| format!("failed to link {}'s songs: {error}", group.album))?;
+        }
     }
     Ok((linked, covers))
 }

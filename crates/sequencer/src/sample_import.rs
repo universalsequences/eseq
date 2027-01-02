@@ -155,13 +155,13 @@ fn collect_audio_path(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn is_hidden_path(path: &Path) -> bool {
+pub(crate) fn is_hidden_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with('.'))
 }
 
-fn is_supported_audio_file(path: &Path) -> bool {
+pub(crate) fn is_supported_audio_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| {

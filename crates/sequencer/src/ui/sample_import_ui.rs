@@ -69,6 +69,8 @@ pub(crate) struct SampleImportDraft {
     /// sample after the commit, with the chosen splitter. Starts from the
     /// remembered preference.
     stems: stems::StemPreference,
+    /// Whether the splitter was picked in this dialog, not just remembered.
+    splitter_chosen: bool,
 }
 
 thread_local! {
@@ -97,7 +99,10 @@ impl SampleImportDraft {
             if let Some(title) = &tags.title {
                 sample.title = title.clone();
             }
-            album_files.extend(AlbumFile::from_tags(&sample.source_path, tags));
+            // The plan already says where its files came from.
+            if !plan.files.contains_key(&sample.source_path) {
+                album_files.extend(AlbumFile::from_tags(&sample.source_path, tags));
+            }
         }
         let node_paths = staged
             .iter()
@@ -142,6 +147,7 @@ impl SampleImportDraft {
             albums: Vec::new(),
             packs: true,
             stems: stems::StemPreference::load(),
+            splitter_chosen: false,
         };
         draft.add_tag_candidates(&tag_candidates);
         draft
@@ -214,6 +220,12 @@ impl SampleImportDraft {
         &self.stems.splitter
     }
 
+    /// Whether the user picked that recipe for this import. When not, a song
+    /// split by any recipe needs no new job.
+    pub(crate) fn splitter_chosen(&self) -> bool {
+        self.splitter_chosen
+    }
+
     /// `(hash, title)` of every staged sample the commit leaves in the
     /// library (imported now or already there), for the stem jobs.
     pub(crate) fn stem_candidates(&self) -> Vec<(String, String)> {
@@ -237,6 +249,7 @@ impl SampleImportDraft {
             return false;
         };
         self.stems.splitter = recipe.to_string();
+        self.splitter_chosen = true;
         self.stems.save();
         true
     }

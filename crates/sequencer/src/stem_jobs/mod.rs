@@ -305,16 +305,22 @@ impl StemJobHost {
 
     /// Queue splitting `song` with `recipe`. Idempotent by `(song, recipe)`:
     /// a job already queued, running or done is left alone (false) unless
-    /// `force` (Re-analyse), and a failed one is queued again.
+    /// `force` (Re-analyse), and a failed one is queued again. With no
+    /// `recipe`, a split by any recipe counts ([`Self::has_split`]), so a
+    /// new default does not split the library again.
     pub fn enqueue(&self, song: &str, title: Option<&str>, recipe: Option<&str>, force: bool) -> Result<bool, String> {
         let song = song.trim().to_ascii_lowercase();
         if !crate::sample_db::is_content_hash(&song) {
             return Err(format!("not a sample hash: {song}"));
         }
-        let recipe = recipe.map(str::trim).filter(|recipe| !recipe.is_empty()).unwrap_or(DEFAULT_RECIPE).to_string();
+        let recipe = recipe.map(str::trim).filter(|recipe| !recipe.is_empty());
         if self.is_client() {
             self.reload();
         }
+        if recipe.is_none() && !force && self.has_split(&song) {
+            return Ok(false);
+        }
+        let recipe = recipe.unwrap_or(DEFAULT_RECIPE).to_string();
         let queued = {
             let mut state = self.inner.lock().unwrap();
             let dir = state
@@ -346,6 +352,13 @@ impl StemJobHost {
         };
         self.resume();
         Ok(queued)
+    }
+
+    /// Whether `song` has been split, or is about to be, by any recipe.
+    pub fn has_split(&self, song: &str) -> bool {
+        self.refresh_client();
+        let state = self.inner.lock().unwrap();
+        state.jobs.iter().any(|(_, job)| job.request.song == song && job.state.status != JobStatus::Failed)
     }
 
     /// Every job, oldest first.

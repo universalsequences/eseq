@@ -1118,6 +1118,69 @@ mod tests {
         assert_eq!(take_clips(&app), before);
     }
 
+    /// (velocity, pan) of step 0 of track 0's first take, after setting them.
+    fn first_step_params(app: &App, set: Option<(f32, f32)>) -> (f32, f32) {
+        let arrangement = app.state.committed_arrangement().expect("arrangement");
+        let id = arrangement.track_lanes[0].iter().find_map(|clip| clip.take_id).expect("take clip");
+        app.state.with_scenes_mut(|scenes| {
+            let chunk = scenes.take_pools[0].get(TakeId(id)).expect("take").chunks[0];
+            if let Some((velocity, pan)) = set {
+                assert!(scenes.track_pools[0].edit(chunk, |data| {
+                    data.step_data[0][StepParam::Velocity.index()] = velocity;
+                    data.step_data[0][StepParam::Pan.index()] = pan;
+                }));
+            }
+            let params = scenes.track_pools[0].get(chunk).expect("chunk").step_data[0];
+            (params[StepParam::Velocity.index()], params[StepParam::Pan.index()])
+        })
+    }
+
+    #[test]
+    fn an_overdubbed_note_brings_its_velocity_to_a_shared_step() {
+        // The same pitch replaces the old step whole; another joins it, and
+        // the step keeps its other params.
+        for (note, count, pan) in [(60.0, 1, StepParam::Pan.default_value()), (67.0, 2, 0.5)] {
+            let (mut app, anchor) = capture_app();
+            record_pass(&mut app, anchor, &[(8.0, 60.0, 1.0)]);
+            first_step_params(&app, Some((0.3, 0.5)));
+            set_overdub(&app, true);
+            record_pass(&mut app, anchor, &[(8.0, note, 1.0)]);
+            let clips = take_clips(&app);
+            assert_eq!(clips[0].2[0].1.len(), count, "{clips:?}");
+            assert_eq!(first_step_params(&app, None), (1.0, pan));
+        }
+    }
+
+    #[test]
+    fn overdub_leaves_the_rest_of_a_take_with_another_sound() {
+        let (mut app, anchor) = capture_app();
+        record_pass(&mut app, anchor, &[(8.0, 60.0, 1.0), (11.0, 65.0, 4.0)]);
+        // The take gets a sound of its own; the next pass records another.
+        let old = app.state.track_takes(0)[0].clone();
+        let other = app.state.fork_track_sound(0, old.sound).expect("fork");
+        app.state.with_scenes_mut(|scenes| {
+            scenes.take_pools[0].get_mut(old.id).expect("take").sound = other;
+        });
+        set_overdub(&app, true);
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = SongTransportMode::ArrangementCapture;
+        assert!(app.take_record_note(0, press_at_beats(anchor, 8.0), 67.0, 1.0));
+        let lane = app.take_recording.as_mut().unwrap().lanes[0].as_mut().unwrap();
+        lane.sound = Some(old.sound);
+        app.song_transport_mode = SongTransportMode::Stopped;
+        app.finish_song_capture_take(40.0).expect("commit succeeds");
+
+        let arrangement = app.state.committed_arrangement().expect("arrangement");
+        let clips: Vec<_> = arrangement.track_lanes[0]
+            .iter()
+            .filter_map(|clip| Some((clip.start_beat, clip.end_beat, TakeId(clip.take_id?))))
+            .collect();
+        assert_eq!(clips.len(), 2, "{clips:?}");
+        assert_eq!((clips[0].0, clips[0].1), (8.0, 8.25), "only the recorded span is merged");
+        assert_eq!(clips[1], (8.25, 12.0, old.id), "the rest keeps its take, so its sound");
+        assert_eq!(app.state.track_take(0, clips[0].2).expect("take").sound, old.sound);
+    }
+
     #[test]
     fn overdub_keeps_the_new_note_on_a_full_step() {
         use crate::audio::MAX_VOICES;

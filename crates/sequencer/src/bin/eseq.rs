@@ -1047,20 +1047,16 @@ fn import_samples(args: &[String]) -> Result<(), String> {
     let mut album_files: Vec<albums::AlbumFile> = Vec::new();
     for sample in &mut staged {
         let tags = albums::file_tags(&sample.source_path);
-        let mut meta = if tags.title.is_some() { tags.clone() } else { albums::folder_tags(&sample.source_path) };
-        let album = albums::AlbumFile::from_tags(&sample.source_path, tags).or_else(|| {
-            // Here (unlike a drop in the app) a folder of loose files is
-            // taken to be an album named after the folder.
-            let folder = sample.source_path.parent()?;
-            Some(albums::AlbumFile {
-                path: sample.source_path.clone(),
-                creator: meta.artist.clone(),
-                album: folder.file_name()?.to_str()?.to_string(),
-                year: None,
-                art: None,
-            })
-        });
-        album_files.extend(album);
+        let mut meta = tags.clone();
+        if meta.title.is_none() {
+            let folder = albums::folder_tags(&sample.source_path);
+            meta.title = folder.title;
+            meta.artist = meta.artist.or(folder.artist);
+            meta.album = meta.album.or(folder.album);
+        }
+        // Here (unlike a drop in the app) a folder of loose files is taken
+        // to be an album named after the folder.
+        album_files.extend(albums::AlbumFile::from_tags_or_folder(&sample.source_path, tags));
         meta.art = None;
         if let Some(title) = &meta.title {
             sample.title = match &meta.artist {

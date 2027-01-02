@@ -44,6 +44,9 @@ pub(super) fn handle(
                     if draft.split_stems() {
                         let mut queued = 0;
                         for (hash, title) in draft.stem_candidates() {
+                            if !draft.splitter_chosen() && sequencer::stem_jobs::host().has_split(&hash) {
+                                continue;
+                            }
                             match crate::sample_import_ui::stems::enqueue_stem_job(&hash, Some(&title), draft.splitter(), false) {
                                 Ok(true) => queued += 1,
                                 Ok(false) => {}

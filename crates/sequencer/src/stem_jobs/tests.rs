@@ -492,3 +492,24 @@ fn a_song_over_the_length_limit_fails_before_the_tool_runs() {
     assert!(job.state.error.as_deref().unwrap().contains("minutes long"), "{:?}", job.state.error);
     assert!(!started.exists(), "the tool never ran");
 }
+
+/// A song split by another recipe is not split again by the default one,
+/// unless that recipe is named or the split is forced.
+#[test]
+fn a_split_by_any_recipe_counts_when_none_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = "a".repeat(64);
+    let job_dir = dir.path().join(JOBS_DIR).join(format!("{song}-hq"));
+    fs::create_dir_all(&job_dir).unwrap();
+    let request = JobRequest { song: song.clone(), recipe: "hq".into(), title: None, created_unix_ms: 1 };
+    write_json(&job_dir.join("request.json"), &request).unwrap();
+    write_json(&job_dir.join("state.json"), &JobState { status: JobStatus::Done, ..JobState::queued() }).unwrap();
+
+    let host = StemJobHost::open_client(dir.path(), None);
+    assert!(host.has_split(&song));
+    assert!(!host.enqueue(&song, None, None, false).unwrap());
+    assert!(host.enqueue(&song, None, Some(DEFAULT_RECIPE), false).unwrap());
+    let other = "b".repeat(64);
+    assert!(!host.has_split(&other));
+    assert!(host.enqueue(&other, None, None, false).unwrap());
+}

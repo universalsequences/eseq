@@ -114,3 +114,79 @@ fn an_albums_songs_share_one_record_with_its_cover() {
     assert_eq!(link_albums(&mut db, &samples_dir, files, &in_library).unwrap(), (1, 1));
     assert_eq!(db.provenance_for(&hashes[0]).unwrap().sources[0].uid, record.uid);
 }
+
+fn library(dir: &Path) -> (SampleDb, PathBuf, String) {
+    let samples_dir = dir.join("library/samples");
+    std::fs::create_dir_all(&samples_dir).unwrap();
+    let mut db = SampleDb::open(&dir.join("library/samples.db")).unwrap();
+    let samples: Vec<f32> = (0..2_000).map(|i| (i as f32 * 0.01).sin() * 0.3).collect();
+    let hash = crate::sample_import::import_pcm_sample(samples, 44_100, 1, "song", &[], &samples_dir, &mut db).unwrap().hash;
+    (db, samples_dir, hash)
+}
+
+fn cover_of(db: &SampleDb, hash: &str) -> Option<String> {
+    db.provenance_for(hash).unwrap().sources[0].image_hash.clone()
+}
+
+/// A stray picture is no cover when the file has its own art or the folder
+/// holds other audio; an image named as a cover is, over the embedded art.
+#[test]
+fn a_cover_is_a_named_image_then_embedded_art_then_an_album_folders_image() {
+    let sha = |bytes: &[u8]| crate::sample_manifest::sha256_hex(bytes);
+    let case = |art: bool, named: bool, mixed: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, samples_dir, hash) = library(dir.path());
+        let folder = dir.path().join("Downloads");
+        std::fs::create_dir_all(&folder).unwrap();
+        let song = folder.join("song.mp3");
+        std::fs::write(&song, b"audio").unwrap();
+        std::fs::write(folder.join("._song.mp3"), b"resource fork").unwrap();
+        std::fs::write(folder.join("screenshot.png"), b"a large screenshot").unwrap();
+        if named {
+            std::fs::write(folder.join("cover.jpg"), b"named").unwrap();
+        }
+        if mixed {
+            std::fs::write(folder.join("unrelated.wav"), b"audio").unwrap();
+        }
+        let file = AlbumFile {
+            path: song.clone(),
+            creator: None,
+            album: "Transa".into(),
+            year: None,
+            art: art.then(|| ("image/jpeg".to_string(), b"embedded".to_vec())),
+        };
+        link_albums(&mut db, &samples_dir, vec![file], &[(song, hash.clone())]).unwrap();
+        cover_of(&db, &hash)
+    };
+    assert_eq!(case(true, false, false), Some(sha(b"embedded")));
+    assert_eq!(case(true, true, true), Some(sha(b"named")));
+    assert_eq!(case(false, false, false), Some(sha(b"a large screenshot")));
+    assert_eq!(case(false, false, true), None);
+}
+
+#[test]
+fn linking_keeps_a_record_set_by_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, samples_dir, hash) = library(dir.path());
+    let fields = serde_json::json!({"title": "The right record"}).as_object().unwrap().clone();
+    let record = db.put_source(SourceFact { fields, ..Default::default() }).unwrap();
+    db.set_sample_source(&[&hash], Some("record"), Some(&record)).unwrap();
+    let path = PathBuf::from("/a/01.mp3");
+    let file = AlbumFile { path: path.clone(), creator: None, album: "From the tags".into(), year: None, art: None };
+    assert_eq!(link_albums(&mut db, &samples_dir, vec![file], &[(path, hash.clone())]).unwrap(), (0, 0));
+    assert_eq!(db.effective_source(&hash, "record").unwrap().unwrap().uid, record);
+    assert!(db.source(&album_id("", "From the tags")).unwrap().is_none(), "no record without samples");
+}
+
+#[test]
+fn a_loose_folders_album_keeps_the_files_artist_year_and_art() {
+    let tags = FileTags {
+        artist: Some("Gal Costa".into()),
+        year: Some(1971),
+        art: Some(("image/png".into(), b"art".to_vec())),
+        ..Default::default()
+    };
+    let album = AlbumFile::from_tags_or_folder(Path::new("/music/Demos/a.mp3"), tags).unwrap();
+    assert_eq!((album.album.as_str(), album.creator.as_deref(), album.year), ("Demos", Some("Gal Costa"), Some(1971)));
+    assert_eq!(album.art.unwrap().1, b"art");
+}
