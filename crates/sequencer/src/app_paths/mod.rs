@@ -1317,10 +1317,12 @@ fn configure_eseqlisp_roots(paths: &AppPaths) {
 }
 
 /// Where a test process keeps its sample library in place of the checkout's
-/// `.local/`: `test-sample-library/` under the Cargo target directory. It is
-/// shared by every test of every run, like `.local/` was, and starts empty
-/// like a fresh checkout's; `cargo clean` removes it. Only the sample library
-/// moves: some tests still read the developer's `.local/instruments`.
+/// `.local/`: a folder in `test-sample-library/` under the Cargo target
+/// directory, which `cargo clean` removes. Under nextest each test gets one to
+/// itself, empty like a fresh checkout's: tests running at once must not share
+/// an index (opening it writes, so they fail with "database is locked"), nor
+/// see samples an earlier test left. Only the sample library moves: some tests
+/// still read the developer's `.local/instruments`.
 ///
 /// A test process is this crate's own unit tests, or anything nextest
 /// launched (it sets `NEXTEST`). An integration test or another crate's test
@@ -1336,11 +1338,29 @@ fn test_sample_library_root(workspace_root: &Path) -> Option<PathBuf> {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root.join("target"));
-    let root = target.join("test-sample-library");
+    let mut root = target.join("test-sample-library");
+    if let Some(slot) = std::env::var_os("NEXTEST_TEST_GLOBAL_SLOT") {
+        root.push(slot);
+        clear_for_this_test(&root);
+    }
     // `.local/` always exists in a checkout that has run the app; this
     // stand-in has to be made, or the first test to open the index fails.
     let _ = std::fs::create_dir_all(&root);
     Some(root)
+}
+
+/// Empty `root`, the library of a nextest slot, for the test now in the slot.
+/// The marker names that test, so a process the test starts itself, which
+/// inherits the slot, keeps what its parent has put there.
+fn clear_for_this_test(root: &Path) {
+    let Ok(attempt) = std::env::var("NEXTEST_ATTEMPT_ID") else { return };
+    let marker = root.join("nextest-attempt");
+    if std::fs::read_to_string(&marker).is_ok_and(|owner| owner == attempt) {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::create_dir_all(root);
+    let _ = std::fs::write(&marker, attempt);
 }
 
 /// Process-wide accessor. Startup should call [`init`]; tests and helper tools
