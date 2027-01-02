@@ -19,6 +19,7 @@
 (import eseq.chop-to-pads)
 (import eseq.factory-promote)
 (import eseq.sound-palette)
+(import eseq.library-move)
 
 (export modals-body)
 
@@ -43,7 +44,9 @@
     (subtree :key "global-factory-promote"
       (eseq.factory-promote/panel))
     (subtree :key "global-sound-palette"
-      (eseq.sound-palette/panel))))
+      (eseq.sound-palette/panel))
+    (subtree :key "global-library-move"
+      (eseq.library-move/panel))))
 
 (effect-buffer "*modals*"
   (modals-body))

@@ -55,6 +55,8 @@ notify = "6"
 fs2 = "0.4"
 crossbeam-queue = "0.3.13"
 midir = "0.10"
+snow = { version = "0.10", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+mdns-sd = "0.23.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Pure-Rust system-bus client for the RealtimeKit fallback. This avoids a
 # libdbus development/runtime dependency in both source builds and packages.

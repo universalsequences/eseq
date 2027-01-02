@@ -1757,6 +1757,20 @@ impl SampleDb {
     }
 
     fn replay_user_facts(&mut self, journal_path: &Path) -> Result<()> {
+        // One transaction for the whole replay: a library brought over from
+        // another computer appends thousands of facts at once, and committing
+        // each one on its own spends seconds waiting on the disk.
+        self.conn.execute_batch("BEGIN")?;
+        match self.replay_user_facts_in_transaction(journal_path) {
+            Ok(()) => self.conn.execute_batch("COMMIT"),
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    fn replay_user_facts_in_transaction(&mut self, journal_path: &Path) -> Result<()> {
         let Ok(mut file) = File::open(journal_path) else {
             return Ok(());
         };

@@ -630,6 +630,59 @@ pub(crate) fn choose_package_export_path(suggested_name: &str) -> Result<Option<
         .and_then(|url| url.path().map(|path| PathBuf::from(path.to_string()))))
 }
 
+/// File › Move Library… › Save as a file: where to write the `.eseqlib`.
+/// `None` when the user cancels.
+#[cfg(target_os = "macos")]
+pub(crate) fn choose_library_save_path(suggested: &Path) -> Result<Option<PathBuf>, String> {
+    use objc2_app_kit::{NSModalResponseOK, NSSavePanel};
+    use objc2_foundation::{MainThreadMarker, NSString};
+    let mtm = MainThreadMarker::new().ok_or("File picker requires the UI thread")?;
+    let panel = NSSavePanel::savePanel(mtm);
+    panel.setTitle(Some(&NSString::from_str("Save Library")));
+    panel.setMessage(Some(&NSString::from_str(
+        "Save your samples, instruments, effects and curation as one file to open on another computer.",
+    )));
+    panel.setPrompt(Some(&NSString::from_str("Save")));
+    panel.setCanCreateDirectories(true);
+    panel.setExtensionHidden(false);
+    if let Some(name) = suggested.file_name() {
+        panel.setNameFieldStringValue(&NSString::from_str(&name.to_string_lossy()));
+    }
+    if panel.runModal() != NSModalResponseOK {
+        return Ok(None);
+    }
+    Ok(panel.URL().and_then(|url| url.path().map(|path| PathBuf::from(path.to_string()))))
+}
+
+/// File › Move Library… › Open a library file. `None` when the user cancels.
+#[cfg(target_os = "macos")]
+pub(crate) fn choose_library_file_path() -> Result<Option<PathBuf>, String> {
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::{MainThreadMarker, NSString};
+    let mtm = MainThreadMarker::new().ok_or("File picker requires the UI thread")?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setTitle(Some(&NSString::from_str("Open Library File")));
+    panel.setMessage(Some(&NSString::from_str("Choose an .eseqlib file saved by eseq on another computer.")));
+    panel.setPrompt(Some(&NSString::from_str("Open")));
+    if panel.runModal() != NSModalResponseOK {
+        return Ok(None);
+    }
+    Ok(panel.URLs().iter().find_map(|url| url.path().map(|path| PathBuf::from(path.to_string()))))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn choose_library_save_path(_suggested: &Path) -> Result<Option<PathBuf>, String> {
+    Err("Type where to save the library file in the field above".into())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn choose_library_file_path() -> Result<Option<PathBuf>, String> {
+    Err("Type the library file's path in the field above".into())
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn choose_package_export_path(_suggested_name: &str) -> Result<Option<PathBuf>, String> {
     Err("Export Package… needs a native file dialog on this platform".into())

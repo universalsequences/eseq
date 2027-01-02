@@ -28,6 +28,9 @@ const USAGE: &str = "usage: eseq run
        eseq package install AUTHOR/NAME GIT_URL
        eseq package import PATH_OR_ARCHIVE
        eseq package export AUTHOR/NAME VERSION OUT_DIR (instrument:<name>|effect:<name>|presets:<factory-instrument>)...
+       eseq library inventory [--projects] [OUT.json]
+       eseq library export OUT.eseqlib [--projects] [--missing-from INVENTORY.json]
+       eseq library import FILE.eseqlib [--dry-run]
        eseq samples sync [DB_PATH]
        eseq samples import [--stems [--no-wait]] [--recipe RECIPE] [--tag TAG]... FILE_OR_DIR...
        eseq stems serve [--once] [--library DIR]
@@ -342,6 +345,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
+        [library, rest @ ..] if library == "library" => run_library(rest),
         [samples, sync, db_path @ ..] if samples == "samples" && sync == "sync" && db_path.len() <= 1 => {
             sync_sample_db(db_path.first().map(PathBuf::from))
         }
@@ -985,6 +989,120 @@ fn render_instance(
     }
     println!("ok    panel     {kind}: {}", png_path.display());
     Ok(())
+}
+
+/// `eseq library …`: list, write and read `.eseqlib` library files
+/// (docs/library-move-spec.md).
+fn run_library(args: &[String]) -> Result<(), String> {
+    use sequencer::library_move::{
+        export_archive, human_bytes, import_archive, inventory, ExportOptions, ImportOptions, LibraryLayout, Manifest,
+    };
+    let app_paths = sequencer::app_paths::app_paths();
+    let layout = LibraryLayout::from_app_paths(app_paths);
+    let (command, rest) = args.split_first().ok_or(USAGE)?;
+    let mut projects = false;
+    let mut dry_run = false;
+    let mut missing_from = None;
+    let mut positional = Vec::new();
+    let mut flags = rest.iter();
+    while let Some(arg) = flags.next() {
+        match arg.as_str() {
+            "--projects" => projects = true,
+            "--dry-run" => dry_run = true,
+            "--missing-from" => missing_from = Some(PathBuf::from(flags.next().ok_or(USAGE)?)),
+            flag if flag.starts_with("--") => return Err(USAGE.to_string()),
+            _ => positional.push(PathBuf::from(arg)),
+        }
+    }
+    match (command.as_str(), positional.as_slice()) {
+        ("inventory", [] | [_]) => {
+            let manifest = inventory(&layout, projects)?;
+            let json = serde_json::to_string(&manifest).map_err(|error| error.to_string())?;
+            match positional.first() {
+                Some(out) => {
+                    std::fs::write(out, json).map_err(|error| format!("{}: {error}", out.display()))?;
+                    eprintln!(
+                        "listed {} files ({}) in {}",
+                        manifest.entries.len(),
+                        human_bytes(manifest.total_bytes()),
+                        out.display()
+                    );
+                }
+                None => println!("{json}"),
+            }
+            Ok(())
+        }
+        ("export", [out]) => {
+            let missing_from = match missing_from {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+                    Some(serde_json::from_str::<Manifest>(&text).map_err(|error| format!("{}: {error}", path.display()))?)
+                }
+                None => None,
+            };
+            let report = export_archive(&layout, out, &ExportOptions { projects, missing_from, ..ExportOptions::default() })?;
+            println!(
+                "wrote {} ({} files, {} instruments and effects, {}){}",
+                report.path.display(),
+                report.entries,
+                report.units,
+                human_bytes(report.bytes),
+                if report.already_there > 0 {
+                    format!("; left out {} files the other library already has", report.already_there)
+                } else {
+                    String::new()
+                }
+            );
+            for warning in report.warnings {
+                eprintln!("eseq: warning: {warning}");
+            }
+            Ok(())
+        }
+        ("import", [file]) => {
+            app_paths.ensure_user_tier().map_err(|error| format!("failed to initialize user content directories: {error}"))?;
+            let report = import_archive(&layout, file, &ImportOptions { dry_run, ..ImportOptions::default() })?;
+            let verb = if report.dry_run { "would add" } else { "added" };
+            if report.added.is_empty() {
+                println!("nothing new to add ({} files already here)", report.already_here);
+            } else {
+                let parts: Vec<String> = report.added.iter().map(|(section, count)| format!("{count} {section}")).collect();
+                println!("{verb} {} ({}); {} files already here", parts.join(", "), human_bytes(report.bytes_added), report.already_here);
+            }
+            for item in &report.replaced {
+                println!("{} {item} from the other computer (newer); this computer's version is kept", if report.dry_run { "would use" } else { "using" });
+            }
+            for item in &report.kept_here {
+                println!("keeping {item} from this computer (newer); the other computer's version is kept too");
+            }
+            if let Some(previous) = &report.previous_versions {
+                println!("previous versions {} {}", if report.dry_run { "would go in" } else { "are in" }, previous.display());
+            }
+            let curation = &report.curation;
+            if curation.changed() {
+                println!(
+                    "curation: {} samples, {} tags, {} favorites, {} titles, {} other facts, {} new packs, {} packs extended",
+                    curation.samples_added,
+                    curation.tags_added,
+                    curation.favorites_added,
+                    curation.titles_added,
+                    curation.other_facts,
+                    curation.packs_added,
+                    curation.packs_extended
+                );
+            }
+            if curation.kept_removed > 0 {
+                println!("{} samples removed on this computer stay removed", curation.kept_removed);
+            }
+            if curation.unreadable_lines > 0 {
+                eprintln!("eseq: warning: skipped {} unreadable lines of the other journal", curation.unreadable_lines);
+            }
+            if !report.dry_run && (curation.changed() || report.added.contains_key("samples")) {
+                sync_sample_db(None)?;
+            }
+            Ok(())
+        }
+        _ => Err(USAGE.to_string()),
+    }
 }
 
 fn sync_sample_db(db_path: Option<PathBuf>) -> Result<(), String> {
