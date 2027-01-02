@@ -2915,14 +2915,26 @@ fragment float4 live_spectrogram_frag(
             // Stamps are refreshed even when the runs were reshaped: that
             // frame is redrawn in full and shows the current data.
             for run in &mut self.runs {
-                let mut fresh = false;
+                let mut fresh: Vec<&str> = Vec::new();
                 for (data_key, stamp) in &mut run.spectrograms {
                     let now = live_spectrogram_stamp(data_key);
-                    fresh |= std::mem::replace(stamp, now) != now;
+                    if std::mem::replace(stamp, now) != now { fresh.push(data_key); }
                 }
-                if !(same_runs && (run.animates || fresh)) { continue; }
+                if !(same_runs && (run.animates || !fresh.is_empty())) { continue; }
+                // Only the spectrograms with new data are damaged, not the
+                // run: a patcher's run holds cables, which have no bounds
+                // and would redraw the whole window for every slice.
+                let primitives = if run.animates {
+                    std::rc::Rc::clone(&run.source.primitives)
+                } else {
+                    std::rc::Rc::new(run.source.primitives.iter().filter(|primitive| matches!(
+                        widget_render::innermost_primitive(primitive),
+                        widget_render::GpuPrimitive::LiveSpectrogram(spectrogram)
+                            if fresh.contains(&spectrogram.data_key.as_str())
+                    )).cloned().collect())
+                };
                 changed.push(ChangedRun {
-                    primitives: std::rc::Rc::clone(&run.source.primitives),
+                    primitives,
                     translation: run.translation,
                     layout_width: run.layout_width,
                     fill_extra_cols: run.fill_extra_cols,
@@ -12852,14 +12864,24 @@ tab_icon_glyphs.push((widget, glyph));
         fn new_spectrogram_data_damages_the_run_that_draws_it() {
             let key = "test:live-spectrogram-damage";
             let color = Color::rgba(0.0, 0.0, 0.0, 1.0);
-            let primitives = std::rc::Rc::new(vec![widget_render::GpuPrimitive::LiveSpectrogram(
-                widget_render::GpuLiveSpectrogramPrimitive {
-                    rect: Rect { col: 1.0, row: 2.0, width: 30.0, height: 8.0 },
-                    data_key: key.to_string(), mode: 1, freq_scale: 0, min_hz: 20.0, max_hz: 20_000.0,
-                    min_color: color, mid_color: color, max_color: color,
-                    eq_line_color: color, eq_fill_color: color, background_color: color,
+            // As in a patcher node or the EQ editor: the spectrogram shares
+            // its run with other primitives.
+            let primitives = std::rc::Rc::new(vec![
+                widget_render::GpuPrimitive::Rect(widget_render::GpuRectPrimitive {
+                    rect: Rect { col: 0.0, row: 0.0, width: 40.0, height: 12.0 }, color,
+                }),
+                widget_render::GpuPrimitive::ZLayer {
+                    z_index: 1,
+                    primitive: Box::new(widget_render::GpuPrimitive::LiveSpectrogram(
+                        widget_render::GpuLiveSpectrogramPrimitive {
+                            rect: Rect { col: 1.0, row: 2.0, width: 30.0, height: 8.0 },
+                            data_key: key.to_string(), mode: 1, freq_scale: 0, min_hz: 20.0, max_hz: 20_000.0,
+                            min_color: color, mid_color: color, max_color: color,
+                            eq_line_color: color, eq_fill_color: color, background_color: color,
+                        },
+                    )),
                 },
-            )]);
+            ]);
             let runs = || vec![widget_render::retained_scene::PreparedRun {
                 widget_id: 7, ordinal: 0, revision: 1,
                 primitives: std::rc::Rc::clone(&primitives), translation: [0.0, 0.0],
@@ -12868,6 +12890,8 @@ tab_icon_glyphs.push((widget, glyph));
             let update = |retained: &mut RetainedTilePrimitives| {
                 let mut changed = Vec::new();
                 retained.update(0, runs(), [0.0, 0.0], 40.0, 0.0, &mut changed);
+                // Only the spectrogram is damaged, not the rest of its run.
+                assert!(changed.iter().all(|run| run.primitives.len() == 1));
                 changed.len()
             };
 
