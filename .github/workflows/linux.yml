@@ -32,14 +32,21 @@ env:
   # touch wgpu are headless captures where a software rasterizer is the correct
   # thing to run on, so opt in explicitly rather than weakening the check.
   ESEQ_ALLOW_GPU_FALLBACK: "1"
+  # Nobody attaches a debugger here, and a panic still names its file and line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   test:
-    name: x86_64-unknown-linux-gnu
+    # Each part builds only what it tests, and together they are the whole
+    # workspace: the UI binary (most of the run time, so in two halves), the
+    # rest of the sequencer crate, and every other crate.
+    name: x86_64-unknown-linux-gnu (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    # The workspace suite is large (~4.5k tests) and the debug build of the
-    # ESeqLisp compiler is not fast.
-    timeout-minutes: 90
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [ui-1, ui-2, sequencer, others]
 
     steps:
       - uses: actions/checkout@v4
@@ -80,8 +87,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Keyed on the feature set so a wgpu-enabled cache is never reused for
-          # a build without it.
-          key: wgpu-capture-harness
+          # a build without it, and on what the part builds: the two UI halves
+          # build the same thing.
+          key: wgpu-capture-harness-${{ startsWith(matrix.part, 'ui') && 'ui' || matrix.part }}
+          # Without this a failing test run saves no cache, and the next run
+          # compiles every dependency again.
+          cache-on-failure: true
 
       - uses: taiki-e/install-action@nextest
 
@@ -95,11 +106,40 @@ jobs:
         # hard-fails without them, so this step is a prerequisite of the suite
         # rather than an optimization.
 
-      - name: Build and check the workspace
-        run: cargo check --workspace --all-targets --features eseqlisp/wgpu,eseqlisp/capture-harness
+      # No separate `cargo check`: building the tests checks the same code, and
+      # a check shares none of its work with that build. Build and run are two
+      # steps only so that each shows its own time.
+      - name: Select the tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          case "$PART" in
+            ui-*) select="-p sequencer --bin metal_seq" ;;
+            sequencer)
+              # Every binary but the UI, asked of cargo so that a new one is
+              # not left out.
+              bins=$(cargo metadata --no-deps --format-version 1 | jq -r '
+                .packages[] | select(.name == "sequencer") | .targets[]
+                | select(.kind | index("bin"))
+                | select(.name != "metal_seq" and (has("required-features") | not))
+                | "--bin " + .name' | tr '\n' ' ')
+              select="-p sequencer --lib --test * $bins" ;;
+            others) select="--workspace --exclude sequencer" ;;
+          esac
+          case "$PART" in
+            ui-1) run="--partition count:1/2" ;;
+            ui-2) run="--partition count:2/2" ;;
+            *) run="" ;;
+          esac
+          echo "SELECT=$select --features eseqlisp/wgpu,eseqlisp/capture-harness" >> "$GITHUB_ENV"
+          echo "PARTITION=$run" >> "$GITHUB_ENV"
+
+      # `set -f`: the `*` of `--test *` is cargo's to expand, not the shell's.
+      - name: Build the tests
+        run: set -f; cargo nextest run --no-run $SELECT
 
       - name: Test
-        run: cargo nextest run --workspace --no-fail-fast --features eseqlisp/wgpu,eseqlisp/capture-harness
+        run: set -f; cargo nextest run --no-fail-fast $SELECT $PARTITION
         # --no-fail-fast: one failing test used to cancel the other 7,500, so
         # a run reported the first Linux problem and hid the rest.
         # RUST_MIN_STACK comes from .cargo/config.toml; do not set it here.
@@ -124,6 +164,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-capture-harness
+          cache-on-failure: true
 
       - name: Fetch the pinned DGenLisp compiler
         run: ./scripts/fetch_dgenlisp.sh

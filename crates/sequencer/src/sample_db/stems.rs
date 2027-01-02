@@ -433,7 +433,8 @@ mod tests {
                 .map(|row| row.hash)
                 .collect()
         };
-        assert_eq!(listed(&[]), [song.clone(), region.clone()]);
+        assert_eq!(listed(&[]), [song.clone()], "stems and regions are under their own types");
+        assert_eq!(listed(&["region"]), [region.clone()]);
         assert_eq!(listed(&["made/stem"]), [stem.clone()]);
 
         assert_eq!(db.song_stems(&song, None).unwrap()[0].role, "drums");

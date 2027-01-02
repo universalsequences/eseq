@@ -3084,18 +3084,37 @@ here is reached through `use super::…`, i.e. the façade's re-exports.
                     return None;
                 }
                 // DGen's biquad frequency API uses a fixed 44.1 kHz reference.
-                // Explicit reference/host normalization is sample-rate aware;
-                // rejecting it would break correctly compensated instruments.
-                let normalized = i >= 2 && matches!(token.token, Token::Number(44_100.0))
-                    && matches!(&tokens[i - 2].token, Token::LeftParen)
-                    && matches!(&tokens[i - 1].token, Token::Symbol(op) if op == "/")
-                    && matches!(tokens.get(i + 1).map(|t| &t.token), Some(Token::Symbol(rate)) if rate == "samplerate")
-                    && matches!(tokens.get(i + 2).map(|t| &t.token), Some(Token::RightParen));
+                // A quotient with the host's rate in it, either way up, is
+                // sample-rate aware; rejecting it would break correctly
+                // compensated instruments.
+                let mut depth = 0_i32;
+                let open = tokens[..i].iter().rposition(|t| {
+                    match t.token {
+                        Token::RightParen => depth += 1,
+                        Token::LeftParen => depth -= 1,
+                        _ => {}
+                    }
+                    depth < 0
+                });
+                let normalized = open.is_some_and(|open| {
+                    let mut depth = 0_i32;
+                    let list = tokens[open..].iter().take_while(|t| {
+                        match t.token {
+                            Token::LeftParen => depth += 1,
+                            Token::RightParen => depth -= 1,
+                            _ => {}
+                        }
+                        depth > 0
+                    });
+                    matches!(&tokens[open + 1].token, Token::Symbol(op) if op == "/")
+                        && list.into_iter().any(|t| matches!(&t.token, Token::Symbol(rate) if rate == "samplerate"))
+                });
                 (!normalized).then(|| source[..token.span.start_byte].bytes().filter(|b| *b == b'\n').count() + 1)
             }).collect()
         }
         assert!(unnormalized_rates("(param f @default 644.1) ; 44100\n(tensor @data [1.2441008])").is_empty());
         assert!(unnormalized_rates("(* hz (/ 44100.0 samplerate))").is_empty());
+        assert!(unnormalized_rates("(* samples (/ samplerate 44100))").is_empty());
         assert_eq!(unnormalized_rates("(/ hz 44100.0)"), vec![1]);
         assert!(unnormalized_rates("(tensor @shape [2] @data [44100 22050])").is_empty());
 
