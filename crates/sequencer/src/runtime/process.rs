@@ -160,6 +160,50 @@ pub struct ProcessTrackReadSnapshot {
     /// Pitch classes the track sounded over the last
     /// [`PROCESS_OUTPUT_KEY_WINDOW_BEATS`] up to the read beat.
     pub output_key_mask: u16,
+    /// The newest note the track played up to the read beat, whatever drove
+    /// it: what `(read (track n :note|:velocity|:duration|:onset :output))`
+    /// take. It holds through the track's silent steps until its next note,
+    /// so a listener keeps the last note it heard. `None` until the track has
+    /// played anything.
+    pub output_played: Option<ProcessPlayedNote>,
+}
+
+/// One note a track played, as a listener reads it
+/// ([`ProcessTrackReadSnapshot::output_played`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProcessPlayedNote {
+    /// When it sounds, in transport beats (groove and delay included).
+    pub beat: f64,
+    /// From when a listener hears it: the step boundary that played it, else
+    /// `beat`. See [`OutputNote::heard_beat`].
+    pub heard_beat: f64,
+    /// Its lowest pitch, in semitones from the track root, after the track's
+    /// lanes, MIDI FX and fit-to-scale and before scene/global transpose.
+    pub note: f32,
+    /// Its resolved step values, indexed by `StepParam`.
+    pub values: ProcessResolvedValues,
+    /// One of the playing track's steps, in beats.
+    pub step_beats: f64,
+}
+
+impl ProcessPlayedNote {
+    /// The note's duration measured in steps `step_beats` long: the listener's
+    /// own steps, so a source on another timebase keeps its real length.
+    pub fn duration_in_steps(&self, step_beats: f64) -> f32 {
+        let duration = self.values[StepParam::Duration.index()];
+        if step_beats <= 1e-12 || (self.step_beats - step_beats).abs() <= 1e-12 {
+            return duration;
+        }
+        (f64::from(duration) * self.step_beats / step_beats) as f32
+    }
+
+    /// Whether the note started in the listener's current step: after
+    /// `beat - step_beats` and no later than `beat` (same tick included).
+    pub fn started_within(&self, beat: f64, step_beats: f64) -> bool {
+        const EPS: f64 = 1e-6;
+        self.heard_beat <= beat + EPS && self.heard_beat > beat - step_beats.max(0.0) + EPS
+            || (step_beats <= 0.0 && (self.heard_beat - beat).abs() <= EPS)
+    }
 }
 
 /// How far back a `:key :output` read gathers pitch classes: four bars.
@@ -172,8 +216,48 @@ const PROCESS_OUTPUT_HISTORY_DEPTH: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OutputNote {
     beat: f64,
+    /// From when a listener hears it: the straight step boundary of the step
+    /// that played it (groove and delay can put `beat` later), else `beat`.
+    heard_beat: f64,
     end_beat: f64,
     pitch: f32,
+}
+
+/// One played trigger kept for the played-value reads: the lowest pitch it
+/// sounded and its resolved step values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OutputPlayed {
+    beat: f64,
+    heard_beat: f64,
+    note: f32,
+    values: ProcessResolvedValues,
+    step_beats: f64,
+}
+
+/// The newest of `played` a listener at `beat` hears (see
+/// [`ProcessTrackReadSnapshot::output_played`]). Of notes heard from the same
+/// beat, the lowest pitch wins, so a chord reads as its bass note.
+fn output_played_at(played: &VecDeque<OutputPlayed>, beat: f64) -> Option<ProcessPlayedNote> {
+    const EPS: f64 = 1e-6;
+    played
+        .iter()
+        .filter(|entry| entry.heard_beat <= beat + EPS)
+        .reduce(|best, entry| {
+            if entry.heard_beat > best.heard_beat + EPS
+                || ((entry.heard_beat - best.heard_beat).abs() <= EPS && entry.note < best.note)
+            {
+                entry
+            } else {
+                best
+            }
+        })
+        .map(|entry| ProcessPlayedNote {
+            beat: entry.beat,
+            heard_beat: entry.heard_beat,
+            note: entry.note,
+            values: entry.values,
+            step_beats: entry.step_beats,
+        })
 }
 
 /// `output_chord` / `output_key_mask` of a track's sounded notes at `beat`.
@@ -181,7 +265,7 @@ struct OutputNote {
 /// reader).
 fn output_reads_at(output: &VecDeque<OutputNote>, beat: f64) -> (Vec<f32>, u16) {
     const EPS: f64 = 1e-6;
-    let visible = || output.iter().filter(move |note| note.beat <= beat + EPS);
+    let visible = || output.iter().filter(move |note| note.heard_beat <= beat + EPS);
     let mut chord = visible()
         .filter(|note| note.end_beat > beat + EPS)
         .map(|note| note.pitch)
@@ -260,6 +344,9 @@ struct ResolvedTrackHistory {
     held_pattern: Option<ProcessStepPattern>,
     /// Pitches the instrument was sent, oldest first, for `:output` reads.
     output: VecDeque<OutputNote>,
+    /// Triggers the instrument was sent, oldest first, for played-value
+    /// `:output` reads.
+    played: VecDeque<OutputPlayed>,
 }
 
 impl ResolvedTrackHistory {
@@ -271,6 +358,7 @@ impl ResolvedTrackHistory {
             trigs: VecDeque::new(),
             held_pattern: None,
             output: VecDeque::new(),
+            played: VecDeque::new(),
         }
     }
 }
@@ -2397,18 +2485,51 @@ impl ProcessRuntime {
     /// Record pitches the scheduler just sent a track's instrument (after MIDI
     /// FX, before global transpose), for `(read (track n :chord|:key :output))`.
     pub fn record_track_output(&mut self, track: usize, beat: f64, end_beat: f64, pitches: &[f32]) {
+        let values = std::array::from_fn(|index| StepParam::ALL[index].default_value());
+        self.record_track_played(track, beat, beat, end_beat, pitches, values, 0.0);
+    }
+
+    /// Record one trigger the scheduler just sent a track's instrument: its
+    /// pitches (after MIDI FX, before global transpose) and resolved step
+    /// values, for every `(read (track n … :output))`. `heard_beat` is the
+    /// straight step boundary that played it, or `beat` when no step did.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_track_played(
+        &mut self,
+        track: usize,
+        beat: f64,
+        heard_beat: f64,
+        end_beat: f64,
+        pitches: &[f32],
+        values: ProcessResolvedValues,
+        step_beats: f64,
+    ) {
         let Some(history) = self.resolved_track_history.get_mut(track) else {
             return;
         };
+        let heard_beat = heard_beat.min(beat);
         for pitch in pitches {
             history.output.push_back(OutputNote {
                 beat,
+                heard_beat,
                 end_beat,
                 pitch: *pitch,
             });
         }
         while history.output.len() > PROCESS_OUTPUT_HISTORY_DEPTH {
             history.output.pop_front();
+        }
+        if let Some(note) = pitches.iter().copied().reduce(f32::min) {
+            history.played.push_back(OutputPlayed {
+                beat,
+                heard_beat,
+                note,
+                values,
+                step_beats,
+            });
+            while history.played.len() > PROCESS_OUTPUT_HISTORY_DEPTH {
+                history.played.pop_front();
+            }
         }
         // Output lands out of beat order across graphs and chunks, so any
         // cached snapshot may now be missing a visible note.
@@ -2554,6 +2675,7 @@ impl ProcessRuntime {
                             .find_map(|entry| entry.pattern);
                         let (output_chord, output_key_mask) =
                             output_reads_at(&history.output, before_beat);
+                        let output_played = output_played_at(&history.played, before_beat);
                         ProcessTrackReadSnapshot {
                             current,
                             steps,
@@ -2562,6 +2684,7 @@ impl ProcessRuntime {
                             trig_beats,
                             output_chord,
                             output_key_mask,
+                            output_played,
                         }
                     })
                     .collect(),
@@ -2689,6 +2812,7 @@ impl ProcessRuntime {
         // after it, which the rescheduled lookahead records again.
         for history in &mut self.resolved_track_history {
             history.output.retain(|note| note.beat < total_beats - 1e-9);
+            history.played.retain(|note| note.beat < total_beats - 1e-9);
         }
         self.resolved_track_snapshot_cache = None;
     }
@@ -5392,6 +5516,111 @@ pub fn migrate_legacy_process_class_names_in_chain(chain: &mut TrackProcessChain
         }
     }
     changed
+}
+
+/// Lanes that listen to what another track plays (docs/manual/process-lanes.md,
+/// "Listening to another track"): class, the lane that switches the listening
+/// on, and whether an unpainted step of that lane counts as on. Each reads its
+/// `source` slot inlet, or the track painted on its `trk` lane (1-based, 0 =
+/// `source`).
+pub const LISTENING_PROCESS_CLASSES: [(&str, &str, bool); 5] = [
+    ("lane-grab", "grab", false),
+    ("xpose-by-track", "gate", false),
+    ("xpose-by-track-b", "gate", false),
+    ("lane-harmony", "amount", true),
+    ("lane-listen", "on", true),
+];
+
+/// The tracks `chain`'s enabled listening lanes read, from their `source`
+/// settings and painted `trk` values. A lane whose switch lane is off on
+/// every step listens to nothing. Wired sources (a cable into `trk` or into
+/// the switch) are not followed: such a read takes the previous note.
+pub fn track_listening_sources(chain: &TrackProcessChain, num_tracks: usize) -> BTreeSet<usize> {
+    let mut sources = BTreeSet::new();
+    for slot in chain.slots.iter().filter(|slot| slot.enabled) {
+        let Some(&(_, switch, default_on)) = LISTENING_PROCESS_CLASSES
+            .iter()
+            .find(|(class, _, _)| *class == slot.class_name)
+        else {
+            continue;
+        };
+        let on = match slot.lanes.get(switch) {
+            Some(lane) => {
+                lane.values.iter().any(|value| value.abs() > 1e-6)
+                    || (default_on && lane.values.len() < MAX_STEPS_FOR_LISTENING)
+            }
+            None => default_on,
+        };
+        if !on {
+            continue;
+        }
+        let default_source = match slot.inlets.get("source") {
+            Some(ProcessLiteral::Number(value)) => *value,
+            _ => 0.0,
+        };
+        let painted = slot
+            .lanes
+            .get("trk")
+            .map(|lane| lane.values.as_slice())
+            .unwrap_or(&[]);
+        let uses_default = painted.len() < MAX_STEPS_FOR_LISTENING
+            || painted.iter().any(|value| value.round() < 0.5);
+        let mut add = |track: f64| {
+            if track.is_finite() && track >= 0.0 && (track.round() as usize) < num_tracks {
+                sources.insert(track.round() as usize);
+            }
+        };
+        if uses_default {
+            add(default_source);
+        }
+        for value in painted {
+            if value.round() >= 1.0 {
+                add(f64::from(value.round()) - 1.0);
+            }
+        }
+    }
+    sources
+}
+
+/// A lane holds at most one value per step; shorter storage means the
+/// remaining steps take the inlet default.
+const MAX_STEPS_FOR_LISTENING: usize = crate::sequencer::MAX_STEPS;
+
+/// Each track's place in the listening order: a track comes after every track
+/// it listens to (`sources[t]`), so on a shared tick the note it reads is the
+/// one its source plays on that tick. Ties keep track order. Tracks caught in
+/// a listening loop go last, in track order; there a listener earlier in the
+/// order hears its source's previous note.
+pub fn track_listening_ranks(sources: &[BTreeSet<usize>]) -> Vec<usize> {
+    let n = sources.len();
+    let mut pending: Vec<usize> = sources
+        .iter()
+        .enumerate()
+        .map(|(track, from)| from.iter().filter(|&&s| s != track && s < n).count())
+        .collect();
+    let mut placed = vec![false; n];
+    let mut rank = vec![usize::MAX; n];
+    let mut next = 0;
+    loop {
+        let Some(track) = (0..n).find(|&t| !placed[t] && pending[t] == 0) else {
+            break;
+        };
+        placed[track] = true;
+        rank[track] = next;
+        next += 1;
+        for (listener, from) in sources.iter().enumerate() {
+            if listener != track && !placed[listener] && from.contains(&track) {
+                pending[listener] -= 1;
+            }
+        }
+    }
+    for track in 0..n {
+        if !placed[track] {
+            rank[track] = next;
+            next += 1;
+        }
+    }
+    rank
 }
 
 /// One default lane as installed on every scene's project layer, in chain

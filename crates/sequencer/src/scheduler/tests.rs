@@ -6104,7 +6104,10 @@
             let mut scratch = lisp_host::ScratchControlRuntime::new(
                 Arc::clone(&state),
                 vec![Vec::new(), Vec::new()],
-                vec![EffectDescriptor::builtin_sampler(), EffectDescriptor::builtin_sampler()],
+                vec![
+                    EffectDescriptor::builtin_sampler(),
+                    EffectDescriptor::builtin_sampler(),
+                ],
                 0,
                 0,
             );
@@ -6162,7 +6165,10 @@
             let mut scratch = lisp_host::ScratchControlRuntime::new(
                 Arc::clone(&state),
                 vec![Vec::new(), Vec::new()],
-                vec![EffectDescriptor::builtin_sampler(), EffectDescriptor::builtin_sampler()],
+                vec![
+                    EffectDescriptor::builtin_sampler(),
+                    EffectDescriptor::builtin_sampler(),
+                ],
                 0,
                 0,
             );
@@ -6230,7 +6236,10 @@
             let mut scratch = lisp_host::ScratchControlRuntime::new(
                 Arc::clone(&state),
                 vec![Vec::new(), Vec::new()],
-                vec![EffectDescriptor::builtin_sampler(), EffectDescriptor::builtin_sampler()],
+                vec![
+                    EffectDescriptor::builtin_sampler(),
+                    EffectDescriptor::builtin_sampler(),
+                ],
                 0,
                 0,
             );
@@ -6347,7 +6356,10 @@
             let mut scratch = lisp_host::ScratchControlRuntime::new(
                 Arc::clone(&state),
                 vec![Vec::new(), Vec::new()],
-                vec![EffectDescriptor::builtin_sampler(), EffectDescriptor::builtin_sampler()],
+                vec![
+                    EffectDescriptor::builtin_sampler(),
+                    EffectDescriptor::builtin_sampler(),
+                ],
                 0,
                 0,
             );
@@ -6419,7 +6431,10 @@
             let mut scratch = lisp_host::ScratchControlRuntime::new(
                 Arc::clone(&state),
                 vec![Vec::new(), Vec::new()],
-                vec![EffectDescriptor::builtin_sampler(), EffectDescriptor::builtin_sampler()],
+                vec![
+                    EffectDescriptor::builtin_sampler(),
+                    EffectDescriptor::builtin_sampler(),
+                ],
                 0,
                 0,
             );
@@ -7943,9 +7958,12 @@
 
     /// The Cirklon manual's "A Quick Grab": a flat pattern grabbing the note
     /// of a rising scale on steps 1, 5, ... plays the scale's note on exactly
-    /// those steps, the same tick the source steps onto it. Here tacc also
-    /// ramps on the grabbing track: a note grab replaces the authored pitch
-    /// and keeps the accumulator on top (Cirklon `note`, not `nte+A`).
+    /// those steps, the same tick the source steps onto it, although the
+    /// grabbing track (0) comes before its source (1): the listening order
+    /// schedules the source first. tacc ramps on both tracks (the project
+    /// layer is shared): a note grab replaces the authored pitch and keeps
+    /// this track's accumulator on top, and the note it takes is the one the
+    /// source plays, with the source's own tacc in it (the Cirklon's nte+A).
     #[test]
     fn scheduler_default_lanes_grab_replaces_the_note_from_the_source_step_same_tick() {
         let events = run_with_scheduler_stack(|| {
@@ -7968,8 +7986,8 @@
             .collect::<Vec<_>>();
         assert_eq!(
             transposes,
-            vec![1.0, 2.0, 3.0, 4.0, 12.0, 6.0, 7.0, 8.0],
-            "step 0 grabs 0 and step 4 grabs 7 from the scale, both on top of the tacc ramp"
+            vec![2.0, 2.0, 3.0, 4.0, 17.0, 6.0, 7.0, 8.0],
+            "step 0 grabs the source's 0 + 1, step 4 its 7 + 5, each over this track's ramp"
         );
     }
 
@@ -8312,11 +8330,11 @@
         assert_eq!(transposes, expected);
     }
 
-    /// Two source tracks' worth of the manual's `nte` vs `nte+B` (ch. 13):
-    /// grab `note` copies the source's AUTHORED note and leaves the source's
-    /// bar XPOSE behind, `note+b` takes the note after that bar value. Both
-    /// keep this track's own bar transpose, which is already in
-    /// `(current-note)` when the replace formula runs.
+    /// The manual's `nte` vs `nte+B` (ch. 13), under listening: grab takes
+    /// the note the source PLAYS, which already carries the source's bar
+    /// XPOSE, so `note` and `note+b` land on the same value. Both keep this
+    /// track's own bar transpose, which is already in `(current-note)` when
+    /// the replace formula runs.
     fn bar_transpose_grab_fixture(value: f64) -> Vec<f32> {
         let events = bar_transpose_fixture(
             2,
@@ -8349,10 +8367,10 @@
     }
 
     #[test]
-    fn scheduler_bar_transpose_grab_note_excludes_the_source_bar() {
+    fn scheduler_bar_transpose_grab_note_includes_the_source_bar_it_plays() {
         let transposes = run_with_scheduler_stack(|| bar_transpose_grab_fixture(0.0));
-        // Own bar (+2) plus the source's authored 7, not its bar's +5.
-        assert_eq!(transposes[16], 9.0, "{transposes:?}");
+        // Own bar (+2) plus the source's played 7 + 5.
+        assert_eq!(transposes[16], 14.0, "{transposes:?}");
         assert_eq!(transposes[15], 0.0);
         assert_eq!(transposes[17], 2.0, "own bar transpose still plays");
     }
@@ -8365,9 +8383,8 @@
         assert_eq!(transposes[17], 2.0);
     }
 
-    /// Cirklon "xpose by trk n" vs "xpose by trk n+B": the plain lane adds
-    /// the source's authored note, the +B lane adds that note after the
-    /// source's bar transpose.
+    /// Cirklon "xpose by trk n" vs "xpose by trk n+B": both lanes add the
+    /// note the source plays, which is after its bar transpose.
     fn bar_transpose_xpose_fixture(lane_name: &'static str) -> Vec<f32> {
         let events = bar_transpose_fixture(
             2,
@@ -8393,9 +8410,9 @@
     }
 
     #[test]
-    fn scheduler_xpose_by_track_ignores_the_source_bar_transpose() {
+    fn scheduler_xpose_by_track_adds_the_source_bar_transpose_it_plays() {
         let transposes = run_with_scheduler_stack(|| bar_transpose_xpose_fixture("xpose"));
-        assert_eq!(transposes[16], 7.0, "{transposes:?}");
+        assert_eq!(transposes[16], 12.0, "source note 7 + its bar's 5: {transposes:?}");
     }
 
     #[test]
@@ -8784,6 +8801,275 @@
             track_roster_harmony_from(state, 1.0, 1.0, 0.0)
         });
         assert_eq!(transposes, vec![4.0, 4.0, 4.0, 4.0, 5.0, 5.0, 5.0, 5.0]);
+    }
+
+    // ── Listening to another track (docs/manual/process-lanes.md) ───────
+
+    /// `tracks` 8-step tracks, every step on, the default project layer
+    /// untouched. `edit_state` paints patterns; `add_lanes` adds and sets up
+    /// track lanes. Returns track 0's first eight triggers in time order.
+    fn listening_fixture(
+        tracks: usize,
+        edit_state: impl FnOnce(&SequencerState),
+        add_lanes: impl FnOnce(&SequencerState),
+    ) -> Vec<ObservedTrigger> {
+        let state = Arc::new(SequencerState::new(
+            tracks,
+            (0..tracks).map(|_| default_empty_effect_chain()).collect(),
+        ));
+        for track in 0..tracks {
+            state.pattern.track_params[track].set_num_steps(8);
+            for step in 0..8 {
+                state.pattern.patterns[track].set_step_active(step, true);
+            }
+        }
+        edit_state(&state);
+        let mut scratch = lisp_host::ScratchControlRuntime::new(
+            Arc::clone(&state),
+            (0..tracks).map(|_| Vec::new()).collect(),
+            (0..tracks)
+                .map(|_| EffectDescriptor::builtin_sampler())
+                .collect(),
+            0,
+            0,
+        );
+        scratch
+            .eval(&lisp_host::load_process_library_source())
+            .expect("builtin process library");
+        assert!(state.set_project_process_chain(crate::process::default_project_layer()));
+        add_lanes(&state);
+        let mut events = schedule_process_observed_fixture(&state, scratch, 102_000)
+            .into_iter()
+            .filter(|event| event.track == 0)
+            .collect::<Vec<_>>();
+        events.sort_by_key(|event| event.sample_time);
+        events.truncate(8);
+        events
+    }
+
+    /// Add a `class` lane to `track` listening to `source`, with `value` and
+    /// the gate lane `gate` high on `steps`.
+    fn add_listening_lane(
+        state: &SequencerState,
+        track: usize,
+        class: &str,
+        gate: &str,
+        source: f64,
+        value: f64,
+        steps: &[usize],
+    ) -> crate::process::ProcessInstanceId {
+        let id = state
+            .add_track_roster_slot(track, class)
+            .expect("listening slot");
+        for (inlet, literal) in [("source", source), ("value", value)] {
+            assert!(state.set_track_process_inlet_value(
+                track,
+                id,
+                inlet,
+                crate::process::ProcessLiteral::Number(literal),
+            ));
+        }
+        for step in 0..8 {
+            let on = if steps.contains(&step) { 1.0 } else { 0.0 };
+            assert!(state.set_process_lane_value(track, id, gate, step, on));
+        }
+        id
+    }
+
+    const ALL_STEPS: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    fn transposes_of(events: &[ObservedTrigger]) -> Vec<f32> {
+        events.iter().map(|event| event.transpose).collect()
+    }
+
+    /// A grab follows what its source plays, not the source's pattern: the
+    /// source's own lanes (here an added xpose listening to a third track)
+    /// are part of the note it takes.
+    #[test]
+    fn scheduler_listening_grab_takes_what_the_source_plays_not_its_pattern() {
+        let events = run_with_scheduler_stack(|| {
+            listening_fixture(
+                3,
+                |state| {
+                    paint_transposes(state, 1, &SOURCE_SCALE);
+                    paint_transposes(state, 2, &[12.0; 8]);
+                },
+                |state| {
+                    // Track 1 plays its scale an octave up (xpose from track 2).
+                    add_listening_lane(state, 1, "xpose-by-track", "gate", 2.0, 0.0, &ALL_STEPS);
+                    add_listening_lane(state, 0, "lane-grab", "grab", 1.0, 0.0, &ALL_STEPS);
+                },
+            )
+        });
+        let expected = SOURCE_SCALE.iter().map(|note| note + 12.0).collect::<Vec<_>>();
+        assert_eq!(transposes_of(&events), expected);
+    }
+
+    /// A muted source keeps playing into its listeners.
+    #[test]
+    fn scheduler_listening_a_muted_source_still_counts() {
+        let events = run_with_scheduler_stack(|| {
+            listening_fixture(
+                2,
+                |state| {
+                    paint_transposes(state, 1, &SOURCE_SCALE);
+                    state.pattern.track_params[1].set_mute(true);
+                },
+                |state| {
+                    add_listening_lane(state, 0, "lane-grab", "grab", 1.0, 0.0, &ALL_STEPS);
+                },
+            )
+        });
+        assert_eq!(transposes_of(&events), SOURCE_SCALE.to_vec());
+    }
+
+    /// The trk lane picks the source per step: 0 keeps `source` (track 1
+    /// here), 3 listens to track index 2.
+    #[test]
+    fn scheduler_listening_trk_lane_picks_the_source_per_step() {
+        let events = run_with_scheduler_stack(|| {
+            listening_fixture(
+                3,
+                |state| {
+                    paint_transposes(state, 1, &SOURCE_SCALE);
+                    paint_transposes(state, 2, &[-5.0; 8]);
+                },
+                |state| {
+                    let id =
+                        add_listening_lane(state, 0, "lane-grab", "grab", 1.0, 0.0, &ALL_STEPS);
+                    for step in [1, 5] {
+                        assert!(state.set_process_lane_value(0, id, "trk", step, 3.0));
+                    }
+                },
+            )
+        });
+        assert_eq!(
+            transposes_of(&events),
+            vec![0.0, -5.0, 4.0, 5.0, 7.0, -5.0, 11.0, 12.0]
+        );
+    }
+
+    /// A note that a step delay sounds later is still heard on its step.
+    #[test]
+    fn scheduler_listening_hears_a_delayed_source_note_on_its_step() {
+        let events = run_with_scheduler_stack(|| {
+            listening_fixture(
+                2,
+                |state| {
+                    paint_transposes(state, 1, &SOURCE_SCALE);
+                    state.pattern.step_data[1].set(4, StepParam::Delay, 0.5);
+                },
+                |state| {
+                    add_listening_lane(state, 0, "lane-grab", "grab", 1.0, 0.0, &[4]);
+                },
+            )
+        });
+        assert_eq!(transposes_of(&events)[4], 7.0);
+    }
+
+    /// grab's gate value keeps a step only where the source started a note,
+    /// so the listener plays on the source's rhythm.
+    #[test]
+    fn scheduler_listening_grab_gate_follows_the_source_rhythm() {
+        let events = run_with_scheduler_stack(|| {
+            let state = Arc::new(SequencerState::new(
+                2,
+                vec![default_empty_effect_chain(), default_empty_effect_chain()],
+            ));
+            for track in 0..2 {
+                state.pattern.track_params[track].set_num_steps(8);
+            }
+            for step in 0..8 {
+                state.pattern.patterns[0].set_step_active(step, true);
+            }
+            for step in [0, 3, 6] {
+                state.pattern.patterns[1].set_step_active(step, true);
+            }
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(), Vec::new()],
+                vec![
+                    EffectDescriptor::builtin_sampler(),
+                    EffectDescriptor::builtin_sampler(),
+                ],
+                0,
+                0,
+            );
+            scratch
+                .eval(&lisp_host::load_process_library_source())
+                .expect("builtin process library");
+            assert!(state.set_project_process_chain(crate::process::default_project_layer()));
+            add_listening_lane(&state, 0, "lane-grab", "grab", 1.0, 4.0, &ALL_STEPS);
+            let mut events = schedule_process_observed_fixture(&state, scratch, 48_000)
+                .into_iter()
+                .filter(|event| event.track == 0)
+                .collect::<Vec<_>>();
+            events.sort_by_key(|event| event.sample_time);
+            events
+        });
+        let steps = events
+            .iter()
+            .map(|event| ((event.sample_time as f64) / 6_000.0).round() as u64 % 8)
+            .collect::<Vec<_>>();
+        assert_eq!(&steps[..3], &[0, 3, 6], "plays only where the source did");
+    }
+
+    /// The listen lane sends the source's played note to a mapped target:
+    /// mapped to transpose it adds the note, like xpose.
+    #[test]
+    fn scheduler_listening_listen_lane_sends_the_played_note() {
+        let events = run_with_scheduler_stack(|| {
+            listening_fixture(
+                2,
+                |state| paint_transposes(state, 1, &SOURCE_SCALE),
+                |state| {
+                    let id = add_listening_lane(state, 0, "lane-listen", "on", 1.0, 0.0, &[2, 6]);
+                    assert!(state.set_process_port_binding(
+                        0,
+                        id,
+                        "out",
+                        crate::process::ParamTarget::StepParam {
+                            param: "transpose".to_string(),
+                        },
+                    ));
+                },
+            )
+        });
+        assert_eq!(
+            transposes_of(&events),
+            vec![0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 11.0, 0.0]
+        );
+    }
+
+    /// A lane listening to its own track hears nothing, so the step plays as
+    /// written (the Cirklon's grab from its own track changes nothing).
+    #[test]
+    fn scheduler_listening_to_the_own_track_changes_nothing() {
+        let events = run_with_scheduler_stack(|| {
+            listening_fixture(
+                1,
+                |state| paint_transposes(state, 0, &SOURCE_SCALE),
+                |state| {
+                    add_listening_lane(state, 0, "lane-grab", "grab", 0.0, 0.0, &ALL_STEPS);
+                },
+            )
+        });
+        assert_eq!(transposes_of(&events), SOURCE_SCALE.to_vec());
+    }
+
+    #[test]
+    fn listening_ranks_put_sources_first_and_loops_last() {
+        use std::collections::BTreeSet;
+        let sources = vec![
+            BTreeSet::from([2]),
+            BTreeSet::new(),
+            BTreeSet::from([1]),
+            BTreeSet::from([4]),
+            BTreeSet::from([3]),
+        ];
+        // 1 first, then 2 (listens to 1), then 0 (listens to 2); 3 and 4
+        // listen to each other and go last in track order.
+        assert_eq!(crate::process::track_listening_ranks(&sources), vec![2, 0, 1, 3, 4]);
     }
 
     /// The same hold for grab: a source with a note on steps 0 and 4 only

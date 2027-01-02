@@ -128,82 +128,146 @@
          (target-set! :wire 1)
          nil))
 
+;; ---------------------------------------------------------------------------
+;; Listening to another track (docs/manual/process-lanes.md, "Listening to
+;; another track"). grab, xpose, xpose+b, harmony and listen follow what the
+;; source track PLAYS, never its stored pattern: the `:output` reads see the
+;; notes the source's instrument is sent, whatever drove them (steps, lanes,
+;; graph nodes, neural sequencers), after its own lanes, MIDI FX and
+;; fit-to-scale and before scene transpose. So a neural or graph-driven track
+;; is a source like any other, a source's accumulators and bar transpose come
+;; along (the Cirklon's nte+A and nte+B are simply "the note"), and a muted
+;; track keeps playing into its listeners. Same tick: a listening track is
+;; scheduled after the tracks it listens to. A source step with its gate off
+;; plays nothing, so the listener holds the last note it heard; before the
+;; source has played at all the read is nil and the step plays as written.
+;;
+;; The source track: the `source` setting, or the track painted on the `trk`
+;; lane for that step (1 to 16; 0 keeps `source`), so one lane can listen to
+;; track 2 on step 1 and track 5 on step 9, like the Cirklon's per-step
+;; target track. `trk` is a lane inlet, so a count or rand can be wired into
+;; it too.
+
 ;; Cirklon "xpose by trk n" (manual ch. 13, Inter Track events): on a high
-;; step, transpose this track's note by the note on the step the source
-;; track is currently on. The Cirklon measures that note from middle C; eseq
-;; notes are already semitones from the track root, so the source note IS
-;; the offset (a source sitting on its root adds nothing). Same-tick
-;; `:pattern` read, held until the source steps onto its next trig (empty
-;; source steps keep the last note that played), so a source at a slower
-;; timebase transposes a whole bar at once. Adds on top of this step's own
-;; transpose and any accumulator, like every other transpose write.
+;; step, transpose this track's note by the note the source track is playing.
+;; The Cirklon measures that note from middle C; eseq notes are already
+;; semitones from the track root, so the played note IS the offset (a source
+;; on its root adds nothing). Held until the source plays its next note, so a
+;; source at a slower timebase transposes a whole bar at once.
 (def-process xpose-by-track
-  :doc "Cirklon xpose by track: a high step transposes this track's note by the note on the step the source track is currently on (semitones from the root), on top of its own transpose. Empty source steps hold the last note that played."
+  :doc "Cirklon xpose by track: a high step transposes this track's note by the note the source track is playing (semitones from its root, its own accumulators and bar transpose included), on top of this step's own transpose. trk picks the source per step (0 keeps source). The source's silent steps hold the last note it played."
   :target (step-param :transpose)
   :in ((gate :gate :default 0 :lane true)
+       (trk :int 0 16 :default 0 :lane true)
        (source :track :default 0))
   :run (if (> (in :gate) 0.5)
-         (let ((src (read (track (in :source) :note :pattern))))
+         (let ((src (read (track (if (> (in :trk) 0.5) (- (floor (+ (in :trk) 0.5)) 1) (in :source))
+                                 :note :output))))
            (if (= src nil) nil (target-add! src)))
          nil))
 
-;; Cirklon "xpose by trk n+B": the same transpose-by-track, except the
-;; source's note is taken AFTER its own bar transpose (manual 3-14 "Bar
-;; Values"), so moving the source's bar XPOSE moves this track with it.
-;; Plain `xpose` reads the authored note and ignores the source's bar.
+;; Cirklon "xpose by trk n+B". A played note already carries the source's bar
+;; transpose, so this is the same lane as xpose now; it stays as a default
+;; lane so saved projects keep their wires and values.
 (def-process xpose-by-track-b
-  :doc "Cirklon xpose by trk n+B: a high step transposes this track's note by the source track's current step note PLUS that source bar's transpose, on top of its own transpose."
+  :doc "Cirklon xpose by trk n+B: the same as xpose, which now follows the note the source plays, bar transpose included. Kept so saved projects keep their lane."
   :target (step-param :transpose)
   :in ((gate :gate :default 0 :lane true)
+       (trk :int 0 16 :default 0 :lane true)
        (source :track :default 0))
   :run (if (> (in :gate) 0.5)
-         (let ((src (read (track (in :source) :note+b :pattern))))
+         (let ((src (read (track (if (> (in :trk) 0.5) (- (floor (+ (in :trk) 0.5)) 1) (in :source))
+                                 :note :output))))
            (if (= src nil) nil (target-add! src)))
          nil))
 
-;; Cirklon "grab" (manual ch. 13, Inter Track events): on a step where the
-;; aux is set, the chosen row value on this track is REPLACED by the value on
-;; the step the source track is currently sitting on. Same tick, no scaling,
-;; no history: `:pattern` reads the source's authored step data as of this
-;; beat and holds it until the source steps again, so a source running at a
-;; slower timebase transposes a whole bar at once, as on the Cirklon.
+;; Cirklon "grab" (manual ch. 13, Inter Track events): on a high step, the
+;; chosen value on this track is REPLACED by the one the source track is
+;; playing, same tick, no scaling.
 ;;
 ;; A note grab keeps this track's own accumulator/process offsets: the write
 ;; is the resolved transpose so far, minus this step's authored pitch, plus
 ;; the source's. A chord step moves as a block so its base note lands on the
-;; source's note. The source's note is its chord base note when it has chord
-;; data, else its transpose p-lock, so a melody drawn in the piano roll and
-;; one typed into the trn lane both grab the same way. An empty source step
-;; is not a value: the read holds the last source step that actually played
-;; (its trig), so a source with rests between its notes keeps grabbing the
-;; note in effect. Before the source has played any step the read is nil and
-;; the step plays untouched. The xpose and harmony lanes read the same way.
+;; source's note; a chord the source plays counts as its lowest note. vel,
+;; pan, rtrg and rate take the value the source's note played with, and dur
+;; its length measured in this track's steps. gate keeps this step only when
+;; the source started a note during it, so this track plays on the source's
+;; rhythm (a step that is off here stays off). note+b is the same as note: the
+;; played note already carries the source's bar transpose.
 (def-process lane-grab
-  :doc "Cirklon grab: a high step replaces one value on this track (value: note, vel, dur or note+b) with the value on the step the source track is currently on, same tick; empty source steps hold the last step that played. note+b is the Cirklon nte+B: the source note after its bar transpose. Note keeps this track's accumulator offsets and moves a chord with its base note."
+  :doc "Cirklon grab: a high step replaces one value on this track with the one the source track is playing, same tick. value: note, vel, dur, note+b (the same as note), gate (keep this step only when the source started a note during it), pan, rtrg or rate. trk picks the source per step (0 keeps source). The source's silent steps hold the last note it played. Note keeps this track's accumulator offsets and moves a chord with its base note."
   :targets ((note (step-param :transpose))
             (vel (step-param :velocity))
-            (dur (step-param :duration)))
+            (dur (step-param :duration))
+            (pan (step-param :pan))
+            (rtrg (step-param :retrig))
+            (rate (step-param :rate)))
   :in ((grab :gate :default 0 :lane true)
+       (trk :int 0 16 :default 0 :lane true)
        (source :track :default 0)
-       (value :enum ("note" "vel" "dur" "note+b") :default 0))
+       (value :enum ("note" "vel" "dur" "note+b" "gate" "pan" "rtrg" "rate") :default 0))
   :run (if (> (in :grab) 0.5)
-         (let ((which (in :value)))
-           (if (< which 0.5)
-             (let ((src (read (track (in :source) :note :pattern))))
+         (let ((src-track (if (> (in :trk) 0.5) (- (floor (+ (in :trk) 0.5)) 1) (in :source)))
+               (which (floor (+ (in :value) 0.5))))
+           (if (or (= which 0) (= which 3))
+             (let ((src (read (track src-track :note :output))))
                (if (= src nil)
                  nil
                  (target-set! :note (+ (current-note) (- src (step-note))))))
-             (if (< which 1.5)
-               (let ((src (read (track (in :source) :velocity :pattern))))
-                 (if (= src nil) nil (target-set! :vel src)))
-               (if (< which 2.5)
-                 (let ((src (read (track (in :source) :duration :pattern))))
-                   (if (= src nil) nil (target-set! :dur src)))
-                 (let ((src (read (track (in :source) :note+b :pattern))))
-                   (if (= src nil)
-                     nil
-                     (target-set! :note (+ (current-note) (- src (step-note))))))))))
+             (if (= which 4)
+               (let ((src (read (track src-track :onset :output))))
+                 (if (= src nil) nil (if (< src 0.5) (veto!) nil)))
+               (let ((src (read (track src-track
+                                       (if (= which 1) :velocity
+                                         (if (= which 2) :duration
+                                           (if (= which 5) :pan
+                                             (if (= which 6) :retrig :retrig-rate))))
+                                       :output))))
+                 (if (= src nil)
+                   nil
+                   (if (= which 1) (target-set! :vel src)
+                     (if (= which 2) (target-set! :dur src)
+                       (if (= which 5) (target-set! :pan src)
+                         (if (= which 6) (target-set! :rtrg src)
+                           (target-set! :rate src))))))))))
          nil))
+
+;; listen: the general form of the lanes above. It sends what the source track
+;; is playing (note, vel, dur, onset, pan, rtrg or rate) out of its ports, so
+;; any lane's input can take it through a cable (listen -> acc amount, listen
+;; -> cmp a -> veto) and OUT can map it onto any control. A low step sends
+;; nothing. onset sends 1 when the source started a note during this step and
+;; 0 when it did not, so it can gate another lane.
+(def-process lane-listen
+  :doc "Listen to another track: on a high step, send what the source track is playing (value: note in semitones from its root, vel, dur in this track's steps, onset 1 or 0, pan, rtrg or rate) on out and wire. Wire it into another lane's input, or map out to a control. trk picks the source per step (0 keeps source). The source's silent steps hold the last note it played; nothing is sent before it has played."
+  :targets ((out :mappable)
+            (wire :process-inlet))
+  :in ((on :gate :default 1 :lane true)
+       (trk :int 0 16 :default 0 :lane true)
+       (source :track :default 0)
+       (value :enum ("note" "vel" "dur" "onset" "pan" "rtrg" "rate") :default 0))
+  ;; `heard` at the top level of the body, so the strip's NOW scope shows
+  ;; what the lane last heard (a `set!` inside a nested `let` does not reach
+  ;; the cell).
+  :state ((heard 0))
+  :run (do
+         (set! heard
+           (if (> (in :on) 0.5)
+             (read (track (if (> (in :trk) 0.5) (- (floor (+ (in :trk) 0.5)) 1) (in :source))
+                          (let ((which (floor (+ (in :value) 0.5))))
+                            (if (= which 0) :note
+                              (if (= which 1) :velocity
+                                (if (= which 2) :duration
+                                  (if (= which 3) :onset
+                                    (if (= which 4) :pan
+                                      (if (= which 5) :retrig :retrig-rate)))))))
+                          :output))
+             nil))
+         (if (= heard nil)
+           nil
+           (do
+             (target-add! :out heard)
+             (target-set! :wire heard)))))
 
 (def-process lane-rand
   :doc "Random generator: on a high roll step, draw a new value between lo and hi and send it. Quiet steps send nothing, so a wired accumulator only moves on a roll; hold 1 keeps sending the last draw every fire (sample-and-hold)."
@@ -347,10 +411,9 @@
            (length! len))
          nil))
 
-;; Harmony by track: points at a source track like grab/xpose do and reads
-;; the step the source is currently on, same tick: its chord (or single note) and the
-;; key its whole pattern implies (the union of every pitch it authors, or
-;; the scale its chord quality suggests when that set is thin).
+;; Harmony by track: listens to a source track like grab/xpose do and reads
+;; what it is playing, same tick: the chord it is sounding (or its single
+;; note) and the key of what it sounded over the last four bars.
 ;;
 ;; Amount is strictness, not distance. Every pitch class is scored against
 ;; the chord on a ladder (runtime/harmony.rs): chord tones 1.0, key tones
@@ -362,52 +425,43 @@
 ;; color and only corrects clashes, and 0 leaves everything alone. No amount
 ;; ever produces a fractional transpose. Grace is a dead zone in semitones:
 ;; a snap that small is skipped. A chord stays in effect through the source's
-;; empty steps until its next trig, so a chord track with rests between
-;; changes harmonizes every follower step. Before the source has played any
-;; step the read is nil and the step plays untouched. Both tracks' pitches
-;; are taken relative to their own roots, as with grab.
-;;
-;; A source with no step pattern (a track only graph nodes or processes
-;; play) is followed by what its instrument is actually sent instead: the
-;; :output reads, after its MIDI FX and fit-to-scale. The chord is what is
-;; sounding (lowest pitch as root), the key what it sounded over four bars.
-;; Output is seen once enqueued, so a follower firing on the very boundary
-;; its source changes chord may hear the previous chord for that one note.
+;; silent steps until its next note, so a chord track with rests between
+;; changes harmonizes every follower step. Before the source has played
+;; anything the read is nil and the step plays untouched. Both tracks'
+;; pitches are taken relative to their own roots, as with grab.
 (def-process lane-harmony
-  :doc "Harmony lane: hold this step's note to the chord and key of the source track's current step, same tick; empty source steps hold the last chord that played. A source with no step pattern (driven only by neurons or processes) is followed by what its instrument actually sounds, after MIDI FX. Amount is strictness: 1 chord tones only, ~0.5 anything in key, ~0.3 anything but clashes, 0 free. A note that fails snaps to the nearest pitch class that passes. Grace is a dead zone in semitones. On a graph node patch a negative source -(k+1) follows neuron k instead: its last note is the chord, its recent notes the key."
+  :doc "Harmony lane: hold this step's note to the chord and key of what the source track is playing, same tick: the chord it is sounding and the key of what it sounded over the last four bars, after its lanes and MIDI FX, whatever drives it. The source's silent steps hold the last chord it played. trk picks the source per step (0 keeps source). Amount is strictness: 1 chord tones only, ~0.5 anything in key, ~0.3 anything but clashes, 0 free. A note that fails snaps to the nearest pitch class that passes. Grace is a dead zone in semitones. On a graph node patch a negative source -(k+1) follows neuron k instead: its last note is the chord, its recent notes the key."
   :target (step-param :transpose)
   :in ((amount :float 0 1 :default 1 :lane true)
+       (trk :int 0 16 :default 0 :lane true)
        (source :track :default 0)
        (grace :int 0 3 :default 0))
 ;; The last fire's decision, for the card's snap meter (scope history per
   ;; cell): the move, the pitch classes either side of it, the chord and key
   ;; it was judged against (bit masks) and their tier scores. source-kind:
-  ;; 0 no source yet, 1 pattern, 2 sounded output, 3 neuron. `analysis` parks
-  ;; the whole map between the writes: state writes stay at the top level of
-  ;; the body (a `set!` inside a nested `let` does not reach the cell).
+  ;; 0 no source yet, 2 played output, 3 neuron (1, the source's stored
+  ;; pattern, is no longer read). `analysis` parks the whole map between the
+  ;; writes and `src` the source this fire follows: state writes stay at the
+  ;; top level of the body (a `set!` inside a nested `let` does not reach the
+  ;; cell).
   :state ((snap 0) (in-pc 0) (out-pc 0) (root 0) (chord-mask 0) (key-mask 0)
-          (in-score 1) (out-score 1) (source-kind 0) (analysis nil))
+          (in-score 1) (out-score 1) (source-kind 0) (analysis nil) (src 0))
   :run (do
+         (set! src (if (> (in :trk) 0.5) (- (floor (+ (in :trk) 0.5)) 1) (in :source)))
          (set! source-kind
-           (if (< (in :source) 0)
+           (if (< src 0)
              3
-             (if (= (read (track (in :source) :chord :pattern)) nil)
-               (if (= (read (track (in :source) :chord :output)) nil) 0 2)
-               1)))
+             (if (= (read (track src :chord :output)) nil) 0 2)))
          (set! analysis
            (if (= source-kind 0)
              nil
              (harmonic-analysis
                (if (= source-kind 3)
-                 (read (neuron (- -1 (in :source)) :chord))
-                 (if (= source-kind 2)
-                   (read (track (in :source) :chord :output))
-                   (read (track (in :source) :chord :pattern))))
+                 (read (neuron (- -1 src) :chord))
+                 (read (track src :chord :output)))
                (if (= source-kind 3)
-                 (read (neuron (- -1 (in :source)) :key))
-                 (if (= source-kind 2)
-                   (read (track (in :source) :key :output))
-                   (read (track (in :source) :key :pattern))))
+                 (read (neuron (- -1 src) :key))
+                 (read (track src :key :output)))
                (current-note)
                (in :amount)
                (in :grace))))

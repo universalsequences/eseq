@@ -2,7 +2,7 @@
 
 A **process lane** is a per-step value that feeds a small program, a **process**, which runs just before the step plays. A step value such as velocity sets one property of the note directly. A process lane's value is an input: the process can add it to a running total, compare it with a threshold, draw a random number, borrow a value from another track, or silence the step. It can then write the result to the step's own values, to another lane, or to any mappable instrument, effect or send control on the track.
 
-Processes remember things between steps. A few sparse lane values can therefore produce a transpose that climbs each pass, a filter that moves to a new random position on chosen steps, or a stutter that happens roughly one step in five. If you have used the Cirklon, this is its aux events, accumulators and inter-track grabs, with each job on its own named lane.
+Processes remember things between steps. A few sparse lane values can therefore produce a transpose that climbs each pass, a filter that moves to a new random position on chosen steps, or a stutter that happens roughly one step in five. If you have used the Cirklon, this is its aux events, accumulators and inter-track grabs, with each job on its own named lane. The inter-track lanes listen to what another track plays, not to what its pattern stores, so they follow a track driven by a neural sequencer or a graph as easily as one driven by steps.
 
 Every track has 14 process lanes, and you can add more to a single track. Each track keeps its own lane values and its own running state, so an accumulator on track 1 and the same accumulator on track 2 count independently.
 
@@ -16,12 +16,12 @@ The 14 lanes are listed below in the order they run on every step. The order mat
 - **count**: adds the lane value to a counter on every step where the value is not zero, wraps from hi back to lo, and sends the count. It is a generator like rand, but predictable. It has no target until you map one.
 - **tacc**: an accumulator mapped to transpose. Each step adds its lane value to a running total, and the total is added to the step's transpose. Paint 1 on the first step and the line rises one semitone per pass.
 - **acc A** and **acc B**: two more accumulators. acc A is mapped to retrig and acc B to rate, so a slow ramp on either becomes a ratchet that grows over successive passes. Map either one anywhere else.
-- **grab**: a high step replaces one value on this track with the value on the step the source track is currently playing. **value** chooses what is grabbed: note, vel, dur or note+b. This is the Cirklon inter-track grab.
+- **grab**: a high step replaces one value on this track with the one the source track is playing. **value** chooses what is grabbed: note, vel, dur, gate, pan, rtrg or rate. This is the Cirklon inter-track grab. Its second lane, **grab trk**, picks the source track per step.
 - **cmp A** and **cmp B**: comparators. Each compares its input with **value** under **op** (`<`, `>`, `>=`, `<=`, `==` or `!=`) and sends 1 when the test passes and 0 when it fails.
 - **veto**: a high step is silent. Painted, it is a mute mask. Wired from a comparator, it mutes on a condition.
 - **roll**: a high step rolls the whole project from that step for the step's Duration, repeating a short window at the lane's **rate**.
-- **xpose**: a high step transposes this track's note by the note the source track is currently playing. This is the Cirklon's "xpose by trk n".
-- **xpose+b**: the same as xpose, but it adds the source's note as heard, after the source's own bar transpose. This is the Cirklon's "xpose by trk n+B".
+- **xpose**: a high step transposes this track's note by the note the source track is playing. This is the Cirklon's "xpose by trk n". **xpose trk** picks the source per step.
+- **xpose+b**: now the same as xpose. The Cirklon's "xpose by trk n+B" adds the source's note after its bar transpose, and a played note already includes it. The lane stays so saved projects keep it.
 
 Lanes run only on steps that play a note. A lane value painted on an empty step does nothing, and it does not advance an accumulator.
 
@@ -43,7 +43,7 @@ With a lane open, the **lane strip** appears to the right of the grid. It holds 
 - **OUT** shows the control the output is mapped to. **map** changes it, and **×** disconnects it, so the lane drives nothing until you map it again.
 - **WIRE** appears while the lane feeds another lane, and names that lane. Its **×** removes the wire.
 - **NOW** shows the lane's current value on this track, with a graph of its last 64 values. It stays hidden until the lane has run on this track.
-- The remaining rows are the lane's settings: **lo** and **hi** for the range, **source** for the track that grab, xpose and harmony read, **value** for what grab takes, **op** and **value** for a comparator, **rate** for roll, **whole** and **hold** for the generators.
+- The remaining rows are the lane's settings: **lo** and **hi** for the range, **source** for the track that grab, xpose, harmony and listen follow, **value** for what grab or listen takes, **op** and **value** for a comparator, **rate** for roll, **whole** and **hold** for the generators.
 
 The accumulators and count wrap: when the total passes hi, it comes back round to lo. tacc's defaults are -48 and 48, four octaves each way. acc A, acc B and count run from 0 to 8, so an acc A ramp grows to eight repeats and then starts again.
 
@@ -114,27 +114,54 @@ Each lane does one job. A second job needs a second lane: for example, one grab 
 
 At the end of the patch bay is a box marked **+** and **add lane**. Click it to open **Add a lane**. The default lane types are listed first, followed by the other processes in the library, including **harmony**. Choose one, and a new lane is added to the end of this track's running order and opened in the strip, with nothing painted on it. It takes the class name if the track has no lane of that name, otherwise the name plus a number, so a second grab is **grab 2**. The lane appears in the lane menu under that name.
 
-In the list, the accumulator and comparator types appear as **acc** and **cmp**, and xpose and xpose+b appear later as **xpose-by-track** and **xpose-by-track-b**. The first group also holds **length**, which sets the track's pattern length at the end of the current cycle; Stop or a pattern switch restores the length you set. The library also includes **repeater** (ratchets), **echo-track** (adds another track's transpose from some steps ago) and **neural-scale** (snaps the pitch to a scale), which work on tracks, and **neural-delay** and **neural-reset**, which act only on graph nodes.
+In the list, the accumulator and comparator types appear as **acc** and **cmp**, and xpose and xpose+b appear later as **xpose-by-track** and **xpose-by-track-b**. The first group also holds **length**, which sets the track's pattern length at the end of the current cycle; Stop or a pattern switch restores the length you set. The first group also holds **listen**; see "The listen lane" above. The library also includes **repeater** (ratchets), **echo-track** (adds another track's transpose from some steps ago) and **neural-scale** (snaps the pitch to a scale), which work on tracks, and **neural-delay** and **neural-reset**, which act only on graph nodes.
 
 An added lane belongs to the track, not to the pattern: it exists on that track in every scene. Its painted values and strip settings are stored with each pattern, like the default lanes'. The strip has no control for removing an added lane; switch it **off** to bypass it.
 
 Note: Moving an added lane with ▲ or ▼ changes its position in the current pattern only; other patterns keep their own order.
 
-## Borrowing from another track
+## Listening to another track
 
-Four lane types read the step another track is currently playing: grab, xpose, xpose+b and the harmony lane you can add (below). Choose that track with the lane's **source**. The read happens on the same tick. If the source is on an empty step, the lane uses the last step the source played. Before the source has played anything, the step plays as written.
+Five lane types follow another track: grab, xpose, xpose+b, the harmony lane and the listen lane you can add (below). They listen to what the source track **plays**: the notes its instrument is sent, whatever drives them. A track played by its steps, by a graph or by a neural sequencer is a source in the same way, and no lane ever reads the source's stored pattern.
 
-Notes are measured in semitones from each track's root, so a source sitting on its root note contributes 0.
+What a listener hears is the source's note after everything on the source has run: its own lanes and accumulators, its bar transpose, its MIDI effects and its scale. Scene transpose is not included. Notes are measured in semitones from each track's root, so a source playing its root note contributes 0.
 
-- **grab** with **value** at note replaces this step's pitch with the source's. The track keeps its own tacc offset on top, and a chord moves as a block so that its lowest note lands on the source's note. Set every step of grab high and this track plays the source's melody on its own rhythm. With **value** at note+b, the source's note includes its page's bar transpose. vel and dur replace velocity and duration.
-- **xpose** adds the source's note to this step's pitch. A source a fifth above its root moves this step up a fifth.
-- **xpose+b** adds the source's note after the source's bar transpose. Use xpose for the written note and xpose+b for the sounding note, so that raising a source page an octave raises this track too.
+- **Source track.** Choose it with the lane's **source** setting. To change it per step, open the lane's **trk** lane (**grab trk**, **xpose trk**, and so on) and paint a track number from 1 to 16 on a step. 0, the default, uses **source**. trk is a lane input like any other, so you can wire count or rand into it and let the source move on its own.
+- **Same tick.** A listening track plays after the tracks it listens to, so on a shared step it hears the note its source plays on that step. A note that swing or a step delay pushes later is still heard on its step.
+- **Silent steps.** A source step with its gate off plays nothing, so the listener keeps the last note it heard until the source plays again. Before the source has played anything, the step plays as written.
+- **Muted tracks.** A muted track keeps playing into its listeners. A hidden control track, muted, with a neural sequencer or a melody on it, can steer the others.
+- **Loops.** If two tracks listen to each other, the one that plays first on a shared tick hears the other's previous note.
 
-A source running at a slower timebase holds each of its steps longer: at timebase 1, one source step lasts a bar, so the reading track plays a whole bar under each source note. This is the usual way to drive a sequence from a chord or root track.
+The lanes:
+
+- **grab** with **value** at note replaces this step's pitch with the source's. The track keeps its own tacc offset on top, and a chord moves as a block so that its lowest note lands on the source's note. A chord the source plays counts as its lowest note. Set every step of grab high and this track plays the source's melody on its own rhythm. vel, pan, rtrg and rate take the value the source's note played with, and dur takes its length, measured in this track's steps. gate keeps this step only when the source started a note during it, so this track plays on the source's rhythm; a step that is off here stays off. note+b is kept for saved projects and now means note.
+- **xpose** adds the source's note to this step's pitch. A source playing a fifth above its root moves this step up a fifth.
+- **xpose+b** is the same as xpose.
+
+A source running at a slower timebase holds each of its notes longer: at timebase 1, one source step lasts a bar, so the listening track plays a whole bar under each source note. This is the usual way to drive a sequence from a chord or root track.
+
+What a source plays already includes its accumulators, so grabbing after the source's accumulators (the Cirklon's nte+A) is plain grab.
+
+Two limits:
+
+- A track driven by a graph that runs after the step sequencer is heard one step late on a shared tick, because the graph plays after the listening step has run. Graphs set to run before the steps are heard on the same tick.
+- The listening order follows the **source** settings and painted **trk** values. A source chosen by a cable into trk still works, but on a shared tick it may hear the note before.
+
+## The listen lane
+
+**listen** is the general form of the lanes above. Add it with **+** in the patch bay. On a high step it sends what the source track is playing out of its ports, so another lane's input can take it through a cable, and **map** can send it to a control.
+
+**value** chooses what it sends: note (semitones from the source's root), vel, dur (in this track's steps), onset (1 when the source started a note during this step, 0 when it did not), pan, rtrg or rate. A low step sends nothing. Its **trk** lane picks the source per step, like the others.
+
+Some patches:
+
+- listen (note) wired into acc A's amount, with acc A mapped to transpose: the track climbs by the intervals the source plays.
+- listen (onset) wired into cmp A, and cmp A (`==` 0) into veto: the track plays only while the source does.
+- listen (vel) mapped to a filter cutoff: the filter opens on the source's accents.
 
 ## The harmony lane
 
-**harmony** holds this track's notes to the chord and key of the source track's current step. It reads the chord, or the single note, on the source's current step, and takes the key from all the pitches in the source's pattern.
+**harmony** holds this track's notes to the chord and key of what the source track is playing. It reads the chord, or the single note, the source is sounding now, and takes the key from the pitches the source played over the last four bars. Like the other listening lanes, it has a **trk** lane for the source per step.
 
 Its lane value, **amount**, is strictness, not distance. Every pitch class is scored against the chord: chord tones highest, then other notes in the key, then color tones, with clashes lowest. A note that scores at least the amount plays as written; one that does not moves to the nearest pitch class that does.
 
@@ -145,7 +172,7 @@ Its lane value, **amount**, is strictness, not distance. Every pitch class is sc
 
 **amount** starts at 1 on every step, so a new harmony lane allows only chord tones until you paint lower values. **source** starts at track 1.
 
-**grace** is a dead zone from 0 to 3 semitones: a correction that small is skipped. A chord stays in effect through the source's empty steps until its next note, so a chord track with rests between changes still harmonizes every step of the follower.
+**grace** is a dead zone from 0 to 3 semitones: a correction that small is skipped. A chord stays in effect through the source's silent steps until its next note, so a chord track with rests between changes still harmonizes every step of the follower. Because the key comes from what the source played, it takes a few notes to settle after playback starts.
 
 The harmony lane can also be added to a graph node's process patch, where it can follow a neuron instead of a track; see [Packages](packages) for process patches.
 

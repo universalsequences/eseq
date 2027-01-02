@@ -574,6 +574,7 @@ pub(crate) fn process_slot_lane_entries(
             lane_names.push(name.clone());
         }
     }
+    let first_lane = lane_names.first().cloned();
     for inlet_name in lane_names {
         let inlet = process_inlet_def(def, &inlet_name);
         let default = slot
@@ -610,9 +611,17 @@ pub(crate) fn process_slot_lane_entries(
         let default_lane = sequencer::process::is_default_lane_slot(slot);
         let roster = sequencer::process::is_track_roster_slot(slot);
         // Default lanes read like the builtin step params: the instance
-        // name alone ("prob", "acc A"), never "N class/inlet".
+        // name alone ("prob", "acc A"), never "N class/inlet". A class with
+        // a second lane names it after the first ("grab trk").
         let (label, short_label) = match slot.instance_name.as_deref() {
-            Some(name) if default_lane => (name.to_string(), name.to_string()),
+            Some(name) if default_lane => {
+                let label = if first_lane.as_deref() == Some(inlet_name.as_str()) {
+                    name.to_string()
+                } else {
+                    format!("{name} {inlet_name}")
+                };
+                (label.clone(), label)
+            }
             _ => (
                 format!("{} / {}", slot.class_name, inlet_name),
                 process_short_label(&slot.class_name, &inlet_name),

@@ -1156,13 +1156,14 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         // grid is the transport rate, read fresh every chunk (F2).
         scheduler.roll.release_process_roll_if_due(chunk_start_beats, state);
         let roll_grid = scheduler.roll.active_grid_beats(state);
-        let triggers = clock.process_chunk_with_roll(
+        let mut triggers = clock.process_chunk_with_roll(
             chunk_frames,
             snapshot,
             state,
             Some(&mut scheduler.roll.window_start),
             roll_grid,
         );
+        order_triggers_by_listening(&mut triggers, snapshot);
         scheduler.roll.publish_windows(state, roll_grid);
         let chunk_end_beats = clock.total_beats;
         let mut neural_events = Vec::new();
@@ -2524,6 +2525,10 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
             };
 
             let mut recorded_track_fire = false;
+            // What this step plays is heard from its straight boundary, even
+            // when groove or the step's delay sounds it later: a listener on
+            // the same boundary takes this note, not the one before it.
+            let played_mark = track_output_events.len();
             for action in actions.iter() {
                 if !process_base_alive {
                     continue;
@@ -2805,6 +2810,9 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                         break;
                     }
                 }
+            }
+            for event in track_output_events.iter_mut().skip(played_mark) {
+                event.step_beat.get_or_insert(trigger.absolute_beats);
             }
             if !chunk_enqueued {
                 break;
@@ -3364,17 +3372,51 @@ pub(super) fn rack_off_step_has_params(
 /// actually sent. Reads see output enqueued before them: a follower firing on
 /// the same boundary as its source sees the source's new notes only when the
 /// source was enqueued first (an earlier graph, or the trigger loop).
+/// Steps that share a tick run in listening order: a track whose lanes listen
+/// to another track plays after it, so what it reads is the note its source
+/// plays on that same tick (docs/manual/process-lanes.md, "Listening to
+/// another track"). Sorting is stable, so recovered groove trigs stay first
+/// and tracks with no listening between them keep track order.
+fn order_triggers_by_listening(
+    triggers: &mut [super::clock::SnapshotTrigger],
+    snapshot: &SequencerSnapshot,
+) {
+    if triggers.len() < 2 {
+        return;
+    }
+    let num_tracks = snapshot.tracks.len();
+    let sources: Vec<_> = snapshot
+        .tracks
+        .iter()
+        .map(|track| crate::process::track_listening_sources(&track.process_chain, num_tracks))
+        .collect();
+    if sources.iter().all(|from| from.is_empty()) {
+        return;
+    }
+    let rank = crate::process::track_listening_ranks(&sources);
+    triggers.sort_by_key(|trigger| {
+        (
+            trigger.recovered_lag.is_none(),
+            trigger.offset,
+            rank.get(trigger.track).copied().unwrap_or(usize::MAX),
+        )
+    });
+}
+
 fn feed_track_output_reads(
     process_runtime: &mut crate::process::ProcessRuntime,
     events: &[TrackOutputEvent],
     cursor: &mut usize,
 ) {
     for event in events.get(*cursor..).unwrap_or(&[]) {
-        process_runtime.record_track_output(
+        process_runtime.record_track_played(
             event.track,
             event.beat,
+            event.step_beat.unwrap_or(event.beat),
             event.harmony.end_beat,
             event.harmony.pitches(),
+            event.values,
+            event.harmony.step_beats,
         );
     }
     *cursor = events.len();
