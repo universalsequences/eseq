@@ -193,7 +193,7 @@ impl SessionConfig {
 
     /// Where the agent's renders of the project go; emptied when a session
     /// starts, since only that session's pane lists them.
-    fn renders_dir(&self) -> PathBuf {
+    pub fn renders_dir(&self) -> PathBuf {
         self.conversations_dir.with_file_name("renders")
     }
 }
@@ -721,6 +721,18 @@ fn take_turn(shared: &Shared, text: &str, images: &[PathBuf]) -> Result<(), Stri
     let result = run_turn(transport, &mut tools, turn, &mut history, &shared.transcript, &shared.cancel);
     record(turn, &history);
     result
+}
+
+/// Make live or project tool call `name` on the running app for `context`
+/// and wait for its answer; None when `name` is neither kind of tool.
+pub fn call_live_tool(context: &dyn LiveContext, name: &str, input: &Value) -> Option<ToolResult> {
+    if live::is_live_tool(name) {
+        Some(live::call(context, name, input))
+    } else if project_tools::is_project_tool(name) {
+        Some(project_tools::call(context, name, input))
+    } else {
+        None
+    }
 }
 
 /// The tool server, noting each package before a tool writes it and

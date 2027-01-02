@@ -182,6 +182,8 @@ pub struct LiveRequest {
 /// calls every frame whether or not the agent pane has been opened.
 pub struct LiveHost {
     queue: Mutex<Vec<LiveRequest>>,
+    /// Called when a call is queued, to end the UI thread's idle wait.
+    waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// How far the user lets an agent reach into the project: one of
     /// [`super::project_tools::REACHES`].
     pub(super) reach: Mutex<String>,
@@ -195,6 +197,7 @@ impl LiveHost {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(Vec::new()),
+            waker: Mutex::new(None),
             reach: Mutex::new(DEFAULT_REACH.to_string()),
             renders: Mutex::new(Vec::new()),
             mix_changes: Mutex::new(MixChanges::default()),
@@ -207,8 +210,17 @@ impl LiveHost {
         std::mem::take(&mut *lock(&self.queue))
     }
 
+    /// Call `wake` whenever a call is queued (None: stop doing so), so the
+    /// UI thread serves it without waiting for its next event.
+    pub fn set_waker(&self, wake: Option<Box<dyn Fn() + Send + Sync>>) {
+        *lock(&self.waker) = wake;
+    }
+
     fn push(&self, request: LiveRequest) {
         lock(&self.queue).push(request);
+        if let Some(wake) = lock(&self.waker).as_ref() {
+            wake();
+        }
     }
 }
 
@@ -740,6 +752,21 @@ mod tests {
         let result = wait(&answer, &state, &AtomicBool::new(false), Duration::ZERO, Duration::from_secs(30));
         assert_eq!(result.text(), "The app did not answer; it may be busy. Try again.");
         assert!(request.abandoned());
+    }
+
+    #[test]
+    fn a_queued_call_wakes_the_app_while_a_waker_is_set() {
+        let queue = LiveHost::new();
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&woken);
+        queue.set_waker(Some(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })));
+        let _ = ask(&queue, &AtomicBool::new(true), LiveAction::Keep);
+        assert_eq!(woken.load(Ordering::Relaxed), 1);
+        queue.set_waker(None);
+        let _ = ask(&queue, &AtomicBool::new(true), LiveAction::Keep);
+        assert_eq!(woken.load(Ordering::Relaxed), 1, "no waker, no wake");
     }
 
     #[test]

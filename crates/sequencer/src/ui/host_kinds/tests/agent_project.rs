@@ -398,3 +398,16 @@ fn the_instrument_tools_reach_instruments_on_rack_pads() {
     // A plain track has no pads to name.
     assert!(project(&mut h, ProjectAction::Transpose { track: 0, pad: Some(0), semitones: 1.0 }).unwrap_err().contains("not a rack"));
 }
+
+#[test]
+fn the_live_endpoint_is_off_until_the_user_sets_its_option() {
+    use crate::agent_pane::endpoint::{wanted, OPTION};
+    // The whole UI, as the app boots it: the pane's module declares the option.
+    let mut h = Harness::with_root(UiRoot::Distro);
+    assert_eq!(h.editor.runtime().state_value(OPTION), Some(Value::Bool(false)), "declared, and off");
+    assert!(!wanted(&h.editor));
+    h.eval(&format!("(setopt {OPTION} true)"));
+    assert!(wanted(&h.editor));
+    h.eval(&format!("(setopt {OPTION} false)"));
+    assert!(!wanted(&h.editor));
+}

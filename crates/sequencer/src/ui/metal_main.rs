@@ -1,4 +1,5 @@
 mod agent_pane;
+mod private_socket;
 mod application_menu;
 mod arrangement_actions;
 mod browser;

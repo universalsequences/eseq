@@ -19,6 +19,11 @@
 
 (def buffer-name "*agent-pane*")
 
+;; The host reads this each frame and opens or closes the socket to match.
+(defcustom live-endpoint false
+  :type :bool
+  :doc "Listen on a private socket so that other programs you run can make the agent's live and project tool calls on this app: they see and change what the agent pane can. Off: nothing listens.")
+
 ;; The composer's text.
 (defstate draft "")
 

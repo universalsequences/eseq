@@ -9,6 +9,7 @@
 pub(crate) mod bench;
 mod context;
 mod dsp_edit;
+pub(crate) mod endpoint;
 pub(crate) use context::{dgen_values, view_state, HostView};
 #[cfg(target_os = "macos")]
 mod live_view;
