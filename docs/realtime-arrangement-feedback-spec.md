@@ -156,6 +156,9 @@ While `ArrangementCapture` is active:
   at its punch-in beat `P` and ending at the record head (the current song
   position), growing under the playhead, with its notes drawn through the
   existing dot pipeline.
+- With **overdub** on, a take over existing notes shows the merged clip the
+  stop-commit would write (`App::overdub_preview`), and ends at its content
+  instead of growing, so what it plays over stays in view.
 - Each **captured launch** shows as a provisional scene event / clip at the
   audible beat it was captured at, so the scene lane fills in as you perform.
 - Provisional items are visually distinct (recording tint, no title bar) and

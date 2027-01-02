@@ -7,9 +7,12 @@
 //! the clip under it is replaced by one that holds both, in the pass's
 //! single undo entry.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use crate::groove::{step_active, step_timebase};
 use crate::sequencer::{
-    bar_of_step, LaneClip, LaneSource, ProjectArrangement, ProjectScenes, StepParam,
+    bar_of_step, LaneClip, LaneSource, PatternId, ProjectArrangement, ProjectScenes, StepParam,
     TakeId, TrackPatternData, MAX_STEPS,
 };
 
@@ -73,6 +76,10 @@ fn set_step_notes(data: &mut TrackPatternData, step: usize, notes: &[Note]) {
         data.step_data[step][StepParam::Transpose.index()] = first.transpose;
     }
 }
+
+/// Pool patterns by id, each composed once: a lane's clips are cut at every
+/// song row, so one source is often read many times.
+type Sources = HashMap<PatternId, Option<Rc<TrackPatternData>>>;
 
 /// The take under construction: `len` steps from `start_beat`.
 struct MergedTake {
@@ -174,7 +181,13 @@ impl MergedTake {
     }
 
     /// Add what `clip` plays inside the take.
-    fn add_clip(&mut self, scenes: &ProjectScenes, track: usize, clip: &LaneClip) {
+    fn add_clip(
+        &mut self,
+        scenes: &ProjectScenes,
+        sources: &mut Sources,
+        track: usize,
+        clip: &LaneClip,
+    ) {
         let end_beat = self.start_beat + self.len as f64 * self.step_beats;
         let from = clip.start_beat.max(self.start_beat) - EPS_BEATS;
         let to = clip.end_beat.min(end_beat) - EPS_BEATS;
@@ -184,10 +197,13 @@ impl MergedTake {
         let Some(pool) = scenes.track_pools.get(track) else {
             return;
         };
+        let mut source = |id: PatternId| {
+            sources.entry(id).or_insert_with(|| pool.get(id).map(Rc::new)).clone()
+        };
         match clip.source {
             LaneSource::Empty => {}
             LaneSource::Pattern(id) => {
-                let Some(data) = pool.get(id) else {
+                let Some(data) = source(id) else {
                     return;
                 };
                 let geometry = data.step_geometry();
@@ -212,7 +228,7 @@ impl MergedTake {
                 let Some(take) = scenes.take_pools.get(track).and_then(|takes| takes.get(id)) else {
                     return;
                 };
-                let chunks: Vec<_> = take.chunks.iter().map(|chunk| pool.get(*chunk)).collect();
+                let chunks: Vec<_> = take.chunks.iter().map(|chunk| source(*chunk)).collect();
                 let Some(Some(first)) = chunks.first() else {
                     return;
                 };
@@ -232,6 +248,15 @@ impl MergedTake {
     }
 }
 
+/// What each track's lane plays in `arrangement`, for [`overdub_lane`].
+pub(super) fn playing_lanes(
+    arrangement: &ProjectArrangement,
+    scenes: &ProjectScenes,
+) -> Result<Vec<Vec<LaneClip>>, String> {
+    let song = crate::sequencer::compile_arrangement(arrangement, scenes)?;
+    Ok(crate::sequencer::project_lanes(&song, scenes))
+}
+
 /// `lane` with the notes `track` already plays under it, per `clips` (the
 /// track's resolved lane) mixed in.
 ///
@@ -245,13 +270,13 @@ pub(super) fn overdub_lane(
     scenes: &ProjectScenes,
     clips: &[LaneClip],
     track: usize,
-    lane: PendingTakeLane,
+    lane: &PendingTakeLane,
 ) -> PendingTakeLane {
     let step_beats = lane.step_beats;
-    let recorded_steps = lane.max_end_steps.ceil().max(1.0);
+    let recorded_steps = f64::from(lane.total_len_steps());
     // Steps the take reaches back before the punch-in, and its end after it.
     let (mut before, mut end) = (0.0_f64, recorded_steps);
-    let punch_out = lane.punch_in_beat + recorded_steps * step_beats;
+    let punch_out = lane.punch_out_beat();
     for clip in arrangement.track_lanes.get(track).into_iter().flatten() {
         let take = clip
             .take_id
@@ -284,8 +309,9 @@ pub(super) fn overdub_lane(
         len,
         chunks: vec![lane.template.clone(); len.div_ceil(MAX_STEPS)],
     };
+    let mut sources = Sources::new();
     for clip in clips {
-        merged.add_clip(scenes, track, clip);
+        merged.add_clip(scenes, &mut sources, track, clip);
     }
     for (index, chunk) in lane.chunks.iter().enumerate() {
         for step in (0..MAX_STEPS).filter(|&step| step_active(chunk, step)) {
@@ -297,6 +323,8 @@ pub(super) fn overdub_lane(
         punch_in_beat: merged.start_beat,
         chunks: merged.chunks,
         max_end_steps: len as f64,
-        ..lane
+        step_beats,
+        template: lane.template.clone(),
+        sound: lane.sound,
     }
 }

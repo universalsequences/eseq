@@ -49,6 +49,19 @@ pub(crate) struct PendingTakeLane {
     pub(crate) max_end_steps: f64,
 }
 
+impl PendingTakeLane {
+    /// The take's length were it to end now (takes spec 8.5): the last note's
+    /// end, rounded up to a step.
+    pub(crate) fn total_len_steps(&self) -> u32 {
+        self.max_end_steps.ceil().max(1.0) as u32
+    }
+
+    /// The beat the take ends at, by [`Self::total_len_steps`].
+    pub(crate) fn punch_out_beat(&self) -> f64 {
+        self.punch_in_beat + f64::from(self.total_len_steps()) * self.step_beats
+    }
+}
+
 /// Per-capture take recording session: one optional pending lane per track.
 #[derive(Clone)]
 pub struct TakeRecordingSession {
@@ -67,9 +80,7 @@ impl TakeRecordingSession {
     }
 
     pub(crate) fn has_pending_content(&self) -> bool {
-        self.lanes
-            .iter()
-            .any(|lane| lane.as_ref().is_some_and(|lane| lane.max_end_steps > 0.0))
+        self.pending_lanes().next().is_some()
     }
 
     /// Whether `track` has recorded a note of its take.
@@ -77,26 +88,14 @@ impl TakeRecordingSession {
         self.lanes.get(track).is_some_and(Option::is_some)
     }
 
-    /// Borrowing view of the lanes that have punched in, for the provisional
-    /// read surface (docs/realtime-arrangement-feedback-spec.md 3.2). Lanes
-    /// with no content yet are omitted: a punched-in-but-silent lane has
-    /// nothing to draw.
-    pub(crate) fn pending_lane_views(&self) -> Vec<super::pending_capture::PendingCaptureLane<'_>> {
-        self.lanes
-            .iter()
-            .enumerate()
-            .filter_map(|(track, lane)| {
-                let lane = lane.as_ref().filter(|lane| lane.max_end_steps > 0.0)?;
-                Some(super::pending_capture::PendingCaptureLane {
-                    track,
-                    punch_in_beat: lane.punch_in_beat,
-                    step_beats: lane.step_beats,
-                    superseded: false,
-                    max_end_steps: lane.max_end_steps,
-                    chunks: &lane.chunks,
-                })
-            })
-            .collect()
+    /// The lanes that have punched in, for the provisional read surface
+    /// (docs/realtime-arrangement-feedback-spec.md 3.2). Lanes with no
+    /// content yet are omitted: a punched-in-but-silent lane has nothing to
+    /// draw.
+    pub(crate) fn pending_lanes(&self) -> impl Iterator<Item = (usize, &PendingTakeLane)> {
+        self.lanes.iter().enumerate().filter_map(|(track, lane)| {
+            Some((track, lane.as_ref().filter(|lane| lane.max_end_steps > 0.0)?))
+        })
     }
 
     /// Drain the lanes that actually recorded content.
@@ -1135,6 +1134,75 @@ mod tests {
         })
     }
 
+    /// The in-flight takes as drawn: (start, end, growing, active steps).
+    fn drawn_takes(app: &App) -> Vec<(f64, f64, bool, Vec<usize>)> {
+        app.with_pending_capture(|pending| {
+            (pending.lanes.iter())
+                .map(|lane| {
+                    let steps = (0..MAX_STEPS)
+                        .filter(|&step| crate::groove::step_active(&lane.chunks[0], step))
+                        .collect();
+                    let end = lane.punch_in_beat + lane.max_end_steps.ceil() * lane.step_beats;
+                    (lane.punch_in_beat, end, lane.growing, steps)
+                })
+                .collect()
+        })
+        .expect("a capture take")
+    }
+
+    #[test]
+    fn an_overdub_in_flight_is_drawn_as_it_will_commit() {
+        let (mut app, anchor) = capture_app();
+        record_pass(&mut app, anchor, &[(8.0, 60.0, 2.0), (11.0, 65.0, 4.0)]);
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = SongTransportMode::ArrangementCapture;
+        assert!(app.take_record_note(0, press_at_beats(anchor, 9.0), 67.0, 1.0));
+        assert_eq!(drawn_takes(&app), vec![(9.0, 9.25, true, vec![0])], "replacing covers what it passes");
+
+        set_overdub(&app, true);
+        let drawn = drawn_takes(&app);
+        assert_eq!(drawn, vec![(8.0, 12.0, false, vec![0, 4, 12])], "the old notes stay in view");
+        app.song_transport_mode = SongTransportMode::Stopped;
+        app.finish_song_capture_take(40.0).expect("commit succeeds");
+        let clips = take_clips(&app);
+        let steps: Vec<usize> = clips[0].2.iter().map(|(step, _)| *step).collect();
+        assert_eq!((clips.len(), clips[0].0, clips[0].1, steps), (1, 8.0, 12.0, drawn[0].3.clone()));
+    }
+
+    #[test]
+    fn an_overdub_in_flight_gives_way_to_a_launch_after_its_last_note() {
+        let (mut app, anchor) = capture_app();
+        record_pass(&mut app, anchor, &[(8.0, 60.0, 2.0), (11.0, 65.0, 4.0)]);
+        set_overdub(&app, true);
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = SongTransportMode::ArrangementCapture;
+        assert!(app.take_record_note(0, press_at_beats(anchor, 9.0), 67.0, 1.0));
+        let pattern = app.state.scene_track_pattern_id(0, 0).expect("scene 0 cell");
+        app.song_capture_take.as_mut().expect("capture take").push_event(
+            crate::app::song_capture::CaptureLaunchEvent {
+                beat: 10.0,
+                kind: crate::app::song_capture::CaptureLaunchKind::Tracks {
+                    overrides: vec![(0, pattern)],
+                },
+            },
+        );
+        let drawn = drawn_takes(&app);
+        assert_eq!(drawn, vec![(8.0, 10.0, false, vec![0, 4])], "up to the launch, not over it");
+        app.song_transport_mode = SongTransportMode::Stopped;
+        app.finish_song_capture_take(11.0).expect("commit succeeds");
+        let clips = take_clips(&app);
+        assert_eq!((clips[0].0, clips[0].1), (8.0, 10.0), "as committed: {clips:?}");
+    }
+
+    #[test]
+    fn an_overdub_over_an_empty_lane_still_grows() {
+        let (mut app, anchor) = capture_app();
+        empty_track_lane(&mut app);
+        set_overdub(&app, true);
+        assert!(app.take_record_note(0, press_at_beats(anchor, 9.0), 67.0, 1.0));
+        assert_eq!(drawn_takes(&app), vec![(9.0, 9.25, true, vec![0])]);
+    }
+
     #[test]
     fn an_overdubbed_note_brings_its_velocity_to_a_shared_step() {
         // The same pitch replaces the old step whole; another joins it, and
@@ -1789,7 +1857,8 @@ impl App {
         for (track, lane) in pending {
             // Punch-out (spec 8.5): the step after the last note-on rounded
             // up to the grid, extended by the final release tail.
-            let total_len_steps = lane.max_end_steps.ceil().max(1.0) as u32;
+            let total_len_steps = lane.total_len_steps();
+            let punch_out_beat = lane.punch_out_beat();
             let needed_chunks = (total_len_steps as usize).div_ceil(MAX_STEPS);
             let mut chunks = lane.chunks;
             chunks.truncate(needed_chunks.max(1));
@@ -1800,8 +1869,7 @@ impl App {
                 track,
                 take_id,
                 punch_in_beat: lane.punch_in_beat,
-                punch_out_beat: lane.punch_in_beat
-                    + total_len_steps as f64 * lane.step_beats,
+                punch_out_beat,
                 step_beats: lane.step_beats,
             });
         }

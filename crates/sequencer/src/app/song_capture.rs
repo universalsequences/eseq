@@ -730,38 +730,7 @@ impl App {
             );
         }
         let end_beat = (take.timeline_start_beat + end_raw_beats).max(0.0);
-        let captured = consolidate(&take.initial, &take.events);
         let previous = self.state.committed_arrangement();
-
-        // Punch region (takes spec 9.1): `P` is the first captured launch —
-        // hitting record and listening before the first launch must not erase
-        // the head of the song — and `Q` is the Stop beat. Recording over an
-        // empty project keeps the whole-song commit (spec 9.3: "record from an
-        // empty song"), which is the same splice over `[0, Q)` onto an empty
-        // arrangement.
-        // A scene push is performance too: a take of nothing but pushes
-        // punches in at the first one.
-        let punch_in = take
-            .events
-            .iter()
-            // Handing a lane back before launching anything writes nothing.
-            .filter(|event| !matches!(event.kind, CaptureLaunchKind::Release { .. }))
-            .map(|event| event.beat)
-            .chain(take.pushes.iter().filter_map(|push| push.points.first().map(|point| point.beat)))
-            .min_by(|a, b| a.partial_cmp(b).expect("capture beats are finite"));
-
-        // The beats the performer changed SCENE at. Consolidated states carry
-        // a scene at every boundary (a track launch inherits the previous
-        // one), so only the launch stream can say where a scene *event*
-        // belongs — writing one at a track launch would move the backdrop
-        // under every lane the performer never touched.
-        let scene_launch_beats: Vec<f64> = take
-            .events
-            .iter()
-            .filter(|event| matches!(event.kind, CaptureLaunchKind::Scene { .. }))
-            .map(|event| event.beat)
-            .collect();
-
         let scenes = self.state.capture_project_scenes();
         // Capture is one code path (empty-arrangement spec 6): a [P, Q)
         // splice into the arrangement that exists — including the empty one,
@@ -770,12 +739,8 @@ impl App {
         let base = previous
             .clone()
             .unwrap_or_else(|| self.empty_arrangement());
-        // A zero-length punch region (`Q <= P` — Stop on the very beat of
-        // the first launch) captures nothing splicable; committing it would
-        // write a stray scene event with no audible span behind it.
-        let punch_in = punch_in.filter(|punch_in| end_beat > *punch_in);
         let mut push_error: Option<String> = None;
-        let arrangement = match punch_in {
+        let arrangement = match self.splice_capture(&take, &base, &scenes, end_beat)? {
             None => {
                 // No launches performed: nothing to splice; the committed
                 // arrangement is untouched (spec 9.1) — unless takes were
@@ -789,17 +754,7 @@ impl App {
                 }
                 base
             }
-            Some(punch_in) => {
-                let mut base = base;
-                base.end_beat = base.end_beat.max(end_beat);
-                let mut arrangement = self.spliced_arrangement(
-                    &base,
-                    &scenes,
-                    &captured,
-                    &scene_launch_beats,
-                    punch_in,
-                    end_beat,
-                )?;
+            Some((punch_in, mut arrangement)) => {
                 // Pushes the arrangement would refuse are dropped on their
                 // own: they must not take the recording down with them.
                 let mut pushed = arrangement.clone();
@@ -858,6 +813,65 @@ impl App {
                 Err(error)
             }
         }
+    }
+
+    /// `base` with `take`'s launches spliced in up to `end_beat`, and the beat
+    /// the splice starts at; `None` when nothing was launched or pushed before
+    /// then. Shared by the stop-commit and the overdub preview.
+    pub(super) fn splice_capture(
+        &self,
+        take: &SongCaptureTake,
+        base: &ProjectArrangement,
+        scenes: &ProjectScenes,
+        end_beat: f64,
+    ) -> Result<Option<(f64, ProjectArrangement)>, String> {
+        let captured = consolidate(&take.initial, &take.events);
+
+        // Punch region (takes spec 9.1): `P` is the first captured launch —
+        // hitting record and listening before the first launch must not erase
+        // the head of the song — and `Q` is the Stop beat. Recording over an
+        // empty project keeps the whole-song commit (spec 9.3: "record from an
+        // empty song"), which is the same splice over `[0, Q)` onto an empty
+        // arrangement.
+        // A scene push is performance too: a take of nothing but pushes
+        // punches in at the first one.
+        let punch_in = take
+            .events
+            .iter()
+            // Handing a lane back before launching anything writes nothing.
+            .filter(|event| !matches!(event.kind, CaptureLaunchKind::Release { .. }))
+            .map(|event| event.beat)
+            .chain(take.pushes.iter().filter_map(|push| push.points.first().map(|point| point.beat)))
+            .min_by(|a, b| a.partial_cmp(b).expect("capture beats are finite"));
+
+        // The beats the performer changed SCENE at. Consolidated states carry
+        // a scene at every boundary (a track launch inherits the previous
+        // one), so only the launch stream can say where a scene *event*
+        // belongs — writing one at a track launch would move the backdrop
+        // under every lane the performer never touched.
+        let scene_launch_beats: Vec<f64> = take
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, CaptureLaunchKind::Scene { .. }))
+            .map(|event| event.beat)
+            .collect();
+
+        // A zero-length punch region (`Q <= P` — Stop on the very beat of
+        // the first launch) captures nothing splicable; committing it would
+        // write a stray scene event with no audible span behind it.
+        let punch_in = punch_in.filter(|punch_in| end_beat > *punch_in);
+        let Some(punch_in) = punch_in else {
+            return Ok(None);
+        };
+        let arrangement = self.spliced_arrangement(
+            base,
+            scenes,
+            &captured,
+            &scene_launch_beats,
+            punch_in,
+            end_beat,
+        )?;
+        Ok(Some((punch_in, arrangement)))
     }
 
     /// Splice the consolidated capture into `previous` over `[P, Q)` (lane
@@ -1213,13 +1227,12 @@ impl App {
         if !self.state.transport.take_overdub.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(pending);
         }
-        let song = crate::sequencer::compile_arrangement(arrangement, scenes)?;
-        let lanes = crate::sequencer::project_lanes(&song, scenes);
+        let lanes = super::take_overdub::playing_lanes(arrangement, scenes)?;
         Ok(pending
             .into_iter()
             .map(|(track, lane)| {
                 let clips = lanes.get(track).map_or(&[][..], Vec::as_slice);
-                (track, super::take_overdub::overdub_lane(arrangement, scenes, clips, track, lane))
+                (track, super::take_overdub::overdub_lane(arrangement, scenes, clips, track, &lane))
             })
             .collect())
     }
