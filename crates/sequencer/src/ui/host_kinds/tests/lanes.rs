@@ -350,10 +350,10 @@ fn process_setters_go_through_history_and_follow_the_value_rule() {
     assert_eq!(h.eval_lanes("which.value"), number(3.0));
     assert_eq!(
         h.eval_lanes("which.options"),
-        h.eval_lanes(r#"(list "note" "vel" "dur" "note+b")"#)
+        h.eval_lanes(r#"(list "note" "vel" "dur" "note+b" "gate" "pan" "rtrg" "rate")"#)
     );
-    h.lane_rejects("(set! which.value 4)", "an integer from 0 to 3");
-    h.lane_rejects("(set! which.value 1.5)", "an integer from 0 to 3");
+    h.lane_rejects("(set! which.value 8)", "an integer from 0 to 7");
+    h.lane_rejects("(set! which.value 1.5)", "an integer from 0 to 7");
     h.eval_lanes("(set-inlet! tacc-reset true)");
     h.lane_drain();
     assert_eq!(h.eval_lanes("tacc-reset.value"), number(1.0));
