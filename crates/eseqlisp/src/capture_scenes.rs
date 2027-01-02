@@ -259,6 +259,18 @@ fn text_quad(
 /// Eight glyph cells across the frame, each with its own foreground color and
 /// a background that alternates so the monospace fragment's `mix(bg, fg, cov)`
 /// is visibly doing both halves of the blend.
+/// The `text` scene's quads for the proportional pipeline, which reads the
+/// background's alpha as how far an overrunning run has faded out there
+/// (`prop_text_frag`) and never paints the background itself: the same
+/// quads with nothing faded.
+pub fn proportional_text_vertices() -> Vec<Vertex> {
+    let mut vertices = text_vertices();
+    for vertex in &mut vertices {
+        vertex.bg[3] = 0.0;
+    }
+    vertices
+}
+
 pub fn text_vertices() -> Vec<Vertex> {
     let mut vertices = Vec::new();
     for cell in 0..8u32 {

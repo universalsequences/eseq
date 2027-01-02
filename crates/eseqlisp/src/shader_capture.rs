@@ -16,7 +16,8 @@ use wgpu::util::DeviceExt;
 
 use crate::capture_scenes::{
     glyph_atlas_pixels, image_pixels, image_vertices, live_spectrogram_instances,
-    patch_cable_instances, sha256_hex, spectrogram_smoothed, spectrogram_waterfall, text_vertices,
+    patch_cable_instances, proportional_text_vertices, sha256_hex, spectrogram_smoothed,
+    spectrogram_waterfall, text_vertices,
     waveform_buckets, waveform_instance, wavetable_bank, wavetable_instance,
     widget_instances_for_scene, widget_scene_shader,
 };
@@ -104,13 +105,17 @@ impl CaptureRenderer {
         assert!(width > 0 && height > 0, "the benchmark target must be nonzero");
         assert!(sample_frames > 0, "the benchmark needs at least one sample");
 
+        let arrays_layout =
+            pipelines::storage_bind_group_layout(&self.device, "probe array states", 1);
         let pipeline = pipelines::widget_pipeline(
             &self.device,
             "eseqlisp generated SDF lighting probe",
             None,
             fragment_source,
+            &arrays_layout,
             FORMAT,
         );
+        let arrays_group = self.widget_arrays_group(&arrays_layout, fragment_source);
         let instance_buffer = self.instance_buffer(instances);
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("eseqlisp SDF lighting probe target"),
@@ -148,6 +153,9 @@ impl CaptureRenderer {
                     occlusion_query_set: None,
                 });
                 pass.set_pipeline(&pipeline);
+                if let Some(group) = &arrays_group {
+                    pass.set_bind_group(0, group, &[]);
+                }
                 pass.set_vertex_buffer(0, instance_buffer.slice(..));
                 pass.draw(0..6, 0..instances.len() as u32);
             }
@@ -174,6 +182,22 @@ impl CaptureRenderer {
                 contents: bytemuck::cast_slice(data),
                 usage: wgpu::BufferUsages::VERTEX,
             })
+    }
+
+    /// The group-0 binding a widget fragment that reads array states needs
+    /// (`pipelines::widget_reads_arrays`): the shared array buffer, here all
+    /// zeros, since capture and probe instances pack no array states. `None`
+    /// for a fragment that reads none, whose pipeline has no group 0.
+    fn widget_arrays_group(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        fragment_source: &str,
+    ) -> Option<wgpu::BindGroup> {
+        pipelines::widget_reads_arrays(fragment_source).then(|| {
+            let zeros = vec![0.0_f32; crate::widget_render::sdf_arrays::len().max(1)];
+            let buffer = self.storage_buffer(&zeros);
+            self.storage_bind_group(layout, &[&buffer])
+        })
     }
 
     fn storage_buffer(&self, data: &[f32]) -> wgpu::Buffer {
@@ -313,14 +337,20 @@ impl CaptureRenderer {
             "eseqlisp capture widget shader",
             widget_vertex,
             widget_fragment,
+            &storage1,
             FORMAT,
         );
+        let widget_arrays_group = self.widget_arrays_group(&storage1, widget_fragment);
         let wavetable_pipeline = pipelines::wavetable_pipeline(&self.device, &storage1, FORMAT);
         let waveform_pipeline = pipelines::waveform_pipeline(&self.device, &storage1, FORMAT);
         let spectrogram_pipelines =
             pipelines::live_spectrogram_pipelines(&self.device, &storage2, FORMAT);
 
-        let text_vertices = text_vertices();
+        let text_vertices = if scene == "proportional-text" {
+            proportional_text_vertices()
+        } else {
+            text_vertices()
+        };
         let text_buffer = self.instance_buffer(&text_vertices);
         let image_verts = image_vertices();
         let image_buffer = self.instance_buffer(&image_verts);
@@ -417,6 +447,9 @@ impl CaptureRenderer {
                 }
                 widget_scene if widget_scene_shader(widget_scene, ShaderBackend::Wgsl).is_some() => {
                     pass.set_pipeline(&widget_pipeline);
+                    if let Some(group) = &widget_arrays_group {
+                        pass.set_bind_group(0, group, &[]);
+                    }
                     pass.set_vertex_buffer(0, widget_buffer.slice(..));
                     pass.draw(0..6, 0..widgets.len() as u32);
                 }
