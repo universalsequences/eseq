@@ -227,6 +227,16 @@ impl PreparedExport {
         app.sample_analysis.require_complete().map_err(io::Error::other)?;
         app.publish_all_sampler_analysis_runtime();
         publish_instance_sequencers(&app, &engine.state)?;
+        // A sequencer may fire slices of any audio track clip
+        // (`seq-emit-slice`): their sources and edit renders must be ready
+        // before the first block, and nothing here loads them later.
+        if !engine.state.published_sequencers().is_empty() || !engine.state.scratch_source().trim().is_empty() {
+            app.load_audio_clip_sources().map_err(io::Error::other)?;
+        }
+        // The first block is scheduled before its control pass runs: the
+        // voice pool must be published before a slice can claim a voice
+        // (docs/voice-pool-spec.md §4).
+        app.sync_voice_pool(0);
         // Each block is scheduled before its controls run, so what a control
         // pass schedules (automation, recorded pushes) must reach the end of
         // the block after it.
@@ -360,10 +370,25 @@ fn publish_instance_sequencers(app: &App, state: &Arc<SequencerState>) -> io::Re
                 .unwrap_or_default();
             let mut seen = std::collections::HashSet::new();
             for (module, _) in import_forms(&init) {
-                if seen.insert(module.clone()) {
+                if seen.insert(module.clone()) && !crate::lisp_host::scheduler_may_skip_import(&module) {
                     if let Err(error) = runtime.eval(&format!("(import {module})")) {
                         errors.push(format!("init.lisp import {module}: {error}"));
                     }
+                }
+            }
+        }
+        // A kind whose module needs the editor (a package's `needs_ui`
+        // kind) registers from its `def-kind` form's playing slots,
+        // whoever imported it in the live session.
+        let mut modules: Vec<String> = app.instances.list.iter()
+            .filter(|instance| !kind_is_registered(&instance.kind))
+            .filter_map(|instance| crate::lisp_host::declared_module_for_kind(&instance.kind))
+            .collect();
+        modules.dedup();
+        for module in modules {
+            if let Some(stub) = crate::lisp_host::headless_kind_source(&module) {
+                if let Err(error) = runtime.eval(&stub) {
+                    errors.push(format!("kind module {module}: {error}"));
                 }
             }
         }

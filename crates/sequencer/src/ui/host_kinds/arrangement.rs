@@ -117,6 +117,10 @@ pub(super) struct SongState {
     /// The pattern cells with their (track, pattern id, playing), for the
     /// notes feed.
     pattern_cells: Vec<(InstanceId, usize, u64, bool)>,
+    /// The audio clip cells with their (track, clip id), for live `slicing`.
+    audio_cells: Vec<(InstanceId, usize, u64)>,
+    /// Each audio clip cell's `slicing` state as last pushed.
+    cell_slicing: HashMap<InstanceId, bool>,
     /// (cells generation, pattern epoch, pool content revision, recording)
     /// the cells' notes were last pushed under.
     cell_notes_key: Option<(u64, u64, u64, bool)>,
@@ -156,6 +160,8 @@ pub(super) struct SongState {
     session_positions: Vec<Option<f64>>,
     /// Each track's `shown-session-position` as last pushed (`None`: uninitialized).
     shown_session_positions: Vec<Option<f64>>,
+    /// Each track's active slice playhead `(pos, start, end, dir)` as last pushed.
+    shown_slice_heads: Vec<Option<(f64, f64, f64, f64)>>,
     /// Each track's `session-progress` as last pushed (`None`: nil).
     session_progress: Vec<Option<SessionProgress>>,
     /// Each track's `session-phase` as last pushed, in `SESSION_PHASE_STEPS`.
@@ -734,6 +740,7 @@ impl HostKinds {
         let tracks = app.state.tracks_pattern_cells(self.track_ids.len());
         let mut all = Vec::new();
         let mut pattern_cells = Vec::new();
+        let mut audio_cells = Vec::new();
         let mut max_clip_slot: usize = 0;
         for (track, (cells, memberships)) in tracks.iter().enumerate() {
             let Some(track_id) = self.track_ids[track] else {
@@ -741,7 +748,7 @@ impl HostKinds {
             };
             if app.is_audio_track(track) {
                 max_clip_slot = max_clip_slot.max(self.push_audio_cells(
-                    pusher, app, track, track_id, &mut all,
+                    pusher, app, track, track_id, &mut all, &mut audio_cells,
                 ));
                 continue;
             }
@@ -756,6 +763,7 @@ impl HostKinds {
                 pusher.push(id, f::CELL_TRACK, Value::Instance(track_id));
                 pusher.push(id, f::CELL_PID, number(cell.pattern_id.0 as f64));
                 pusher.push(id, f::CELL_ACTIVE, Value::Bool(cell.active_effective));
+                pusher.push(id, f::CELL_SLICING, Value::Bool(false));
                 let assigned = Value::Bool(cell.assigned_to_current_scene);
                 pusher.push(id, f::CELL_ASSIGNED, assigned);
                 pusher.push(id, f::CELL_OVERRIDE, Value::Bool(cell.overridden));
@@ -790,6 +798,9 @@ impl HostKinds {
             self.song.cells_generation += 1;
         }
         self.song.pattern_cells = pattern_cells;
+        let live_audio: HashSet<InstanceId> = audio_cells.iter().map(|&(id, _, _)| id).collect();
+        self.song.cell_slicing.retain(|id, _| live_audio.contains(id));
+        self.song.audio_cells = audio_cells;
         self.song.cells_key = Some(key);
     }
 
@@ -867,12 +878,14 @@ impl HostKinds {
         track: usize,
         track_id: InstanceId,
         all: &mut Vec<InstanceId>,
+        audio_cells: &mut Vec<(InstanceId, usize, u64)>,
     ) -> usize {
         let Some(stable) = app.audio_clip_track_id(track) else {
             return 0;
         };
         let clips = app.audio_clip_store().clips(stable);
         let playing = audio_lit_clip(app, track);
+        let (slice_heads, slice_count) = app.state.audio_player_slots().board.slice_heads(track);
         let (rows, current_scene) = app.state.with_project_scenes(|scenes| {
             let rows: Vec<Option<(usize, Option<usize>)>> = clips
                 .iter()
@@ -898,6 +911,9 @@ impl HostKinds {
             pusher.push(id, f::CELL_TRACK, Value::Instance(track_id));
             pusher.push(id, f::CELL_PID, number(clip.id.0 as f64));
             pusher.push(id, f::CELL_ACTIVE, Value::Bool(clip.id.0 == playing));
+            let slicing = slice_heads[..slice_count].iter().any(|h| h.clip == clip.id.0);
+            pusher.push(id, f::CELL_SLICING, Value::Bool(slicing));
+            audio_cells.push((id, track, clip.id.0));
             // Lit when the current scene plays it: tied, not by its row.
             let assigned = current_scene.is_some_and(|scene| clip.scenes.contains(&scene));
             pusher.push(id, f::CELL_ASSIGNED, Value::Bool(assigned));
@@ -1249,6 +1265,9 @@ impl HostKinds {
             .shown_session_positions
             .resize(self.track_ids.len(), None);
         self.song
+            .shown_slice_heads
+            .resize(self.track_ids.len(), None);
+        self.song
             .session_progress
             .resize(self.track_ids.len(), None);
         self.song.session_phases.resize(self.track_ids.len(), 0);
@@ -1264,8 +1283,8 @@ impl HostKinds {
                 self.song.session_positions[track] = position;
                 pusher.push(track_id, f::TRACK_SESSION_POSITION, position.map_or(Value::Nil, number));
             }
+            let shown = if is_audio { app.audio_clip_shown(track).map_or(0, |id| id.0) } else { 0 };
             let shown_position = if is_audio {
-                let shown = app.audio_clip_shown(track).map_or(0, |id| id.0);
                 status
                     .filter(|s| shown != 0 && s.playing_clip == shown)
                     .map_or(-1.0, |s| s.position_frame / f64::from(s.source_rate))
@@ -1275,6 +1294,32 @@ impl HostKinds {
             if self.song.shown_session_positions[track] != Some(shown_position) {
                 self.song.shown_session_positions[track] = Some(shown_position);
                 pusher.push(track_id, f::TRACK_SHOWN_SESSION_POSITION, number(shown_position));
+            }
+            let slice_head = if is_audio && shown != 0 {
+                let (heads, count) = board.slice_heads(track);
+                heads[..count]
+                    .iter()
+                    .find(|head| head.clip == shown)
+                    .map(|head| (head.position, head.start, head.end, if head.rate < 0.0 { -1.0 } else { 1.0 }))
+                    .unwrap_or((-1.0, -1.0, -1.0, 1.0))
+            } else {
+                (-1.0, -1.0, -1.0, 1.0)
+            };
+            if self.song.shown_slice_heads[track] != Some(slice_head) {
+                let prev = self.song.shown_slice_heads[track];
+                self.song.shown_slice_heads[track] = Some(slice_head);
+                if prev.map(|p| p.0) != Some(slice_head.0) {
+                    pusher.push(track_id, f::TRACK_SHOWN_SLICE_POSITION, number(slice_head.0));
+                }
+                if prev.map(|p| p.1) != Some(slice_head.1) {
+                    pusher.push(track_id, f::TRACK_SHOWN_SLICE_START, number(slice_head.1));
+                }
+                if prev.map(|p| p.2) != Some(slice_head.2) {
+                    pusher.push(track_id, f::TRACK_SHOWN_SLICE_END, number(slice_head.2));
+                }
+                if prev.map(|p| p.3) != Some(slice_head.3) {
+                    pusher.push(track_id, f::TRACK_SHOWN_SLICE_RATE, number(slice_head.3));
+                }
             }
             let progress = if is_audio {
                 status
@@ -1370,6 +1415,15 @@ impl HostKinds {
                     f::TRACK_SESSION_PHASE,
                     number(f64::from(phase) / SESSION_PHASE_STEPS),
                 );
+            }
+        }
+        // Per-clip slice activity for mixer clip launch squares (`cell.slicing`).
+        for &(cell_id, track, clip_id) in &self.song.audio_cells {
+            let (heads, count) = board.slice_heads(track);
+            let slicing = heads[..count].iter().any(|h| h.clip == clip_id);
+            if self.song.cell_slicing.get(&cell_id).copied() != Some(slicing) {
+                self.song.cell_slicing.insert(cell_id, slicing);
+                pusher.push(cell_id, f::CELL_SLICING, Value::Bool(slicing));
             }
         }
     }

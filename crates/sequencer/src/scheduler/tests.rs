@@ -2954,7 +2954,8 @@
                 ScheduledEventKind::EffectParams { .. }
                 | ScheduledEventKind::InstrumentParams { .. }
                 | ScheduledEventKind::RackParams { .. }
-                | ScheduledEventKind::RackParamValues { .. } => {}
+                | ScheduledEventKind::RackParamValues { .. }
+                | ScheduledEventKind::AudioSlice { .. } => {}
             }
         }
         out.sort_by_key(|event| {
@@ -4578,6 +4579,314 @@
             );
             assert_eq!(due[1].engage_sample, 3_000);
             assert_eq!(due[1].release_sample, 15_000);
+        });
+    }
+
+    /// docs/audio-slice-events-spec.md §3: slices emitted from a generator
+    /// tick are resolved against their clip and reach the event queue
+    /// stamped with the exact sample they start on. One the track cannot
+    /// play is dropped and reported once; its generator runs on.
+    #[test]
+    fn sequenced_slices_reach_the_queue_resolved_and_sample_stamped() {
+        run_with_scheduler_stack(|| {
+            let state = Arc::new(SequencerState::new(2, vec![default_empty_effect_chain(), default_empty_effect_chain()]));
+            // Track 1 is an audio track holding clip 5: a section of its
+            // source from frame 10 000 to 58 000, 6 dB down, a fifth up.
+            let slots = state.audio_player_slots();
+            slots.set_track_slots([(1, 0)]);
+            slots.board.add_pending(1, 5, "samples/stem.wav", "Verse", None);
+            slots.board.edit(5, |clip| {
+                clip.start_frame = 10_000;
+                clip.loop_start = 10_000;
+                clip.loop_end = 58_000;
+                clip.gain_db = -6.0;
+                clip.transpose = 7.0;
+            });
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(); 2],
+                vec![EffectDescriptor::builtin_sampler(); 2],
+                0,
+                0,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "chops"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do
+                             (seq-emit-slice :track 1 :clip 5 :at 0 :offset 2400 :len 14400 :fade 0)
+                             (seq-emit-slice :track 1 :clip 5 :at 0.3 :dur 0.125 :gain 0.5))))
+                       (__register-sequencer "lost"
+                         :resolution :4
+                         :tick (lambda () (seq-emit-slice :track 0 :clip 5)))
+                       (__register-sequencer "stale"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do (seq-emit-slice :track 1 :clip 99)
+                               (seq-emit-slice :track 1 :clip 5 :at 0.5 :fade 0))))"#,
+                )
+                .expect("register slice generators");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler
+                .generator_runtime
+                .sync_definitions(&scratch.sequencer_defs(), 0.0);
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<32>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            // 120 bpm at 48 kHz: a beat is 24 000 samples; the horizon holds
+            // the downbeat's tick only.
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                24_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let mut slices = Vec::new();
+            while let Some(event) = queue.pop_owned() {
+                if let ScheduledEventKind::AudioSlice { track, slice } = event.kind {
+                    assert_eq!(event.sample_time, slice.sample_time);
+                    slices.push((track, slice));
+                }
+            }
+            // "stale" still plays the slice it could: only the bad one drops.
+            assert_eq!(slices.len(), 3, "{slices:?}");
+            assert_eq!(slices[2].1.sample_time, 12_000);
+            let (track, first) = slices[0];
+            assert_eq!(track, 1);
+            assert_eq!(first.sample_time, 0);
+            assert_eq!(first.clip, 5);
+            // From the clip's start, bounded by its end.
+            assert_eq!((first.start_frame, first.frames, first.limit_frame), (12_400.0, 14_400.0, 58_000.0));
+            assert_eq!(first.max_host_frames, 0);
+            assert!((first.rate - 2f32.powf(7.0 / 12.0)).abs() < 1e-6, "{}", first.rate);
+            assert!((first.gain - 10f32.powf(-0.3)).abs() < 1e-6, "{}", first.gain);
+            assert_eq!((first.fade_in_seconds, first.fade_out_seconds), (0.0, 0.0));
+            let (_, second) = slices[1];
+            // 0.3 beats in, to the sample; capped at an eighth of a beat.
+            assert_eq!(second.sample_time, 7_200);
+            assert_eq!((second.start_frame, second.frames, second.max_host_frames), (10_000.0, 0.0, 3_000));
+            assert!((second.gain - 0.5 * 10f32.powf(-0.3)).abs() < 1e-6);
+
+            let mut errors: Vec<(String, String)> = state
+                .drain_generator_tick_errors()
+                .into_iter()
+                .map(|notice| (notice.name, notice.error))
+                .collect();
+            errors.sort();
+            assert_eq!(
+                errors,
+                vec![
+                    ("lost".to_string(), "seq-emit-slice: track 0 is not an audio track".to_string()),
+                    ("stale".to_string(), "seq-emit-slice: track 1 has no clip 99".to_string()),
+                ]
+            );
+            assert!(scheduler.parked_generators.is_empty(), "a bad slice does not stop its generator");
+            assert_eq!(scheduler.slice_errors_reported.len(), 2);
+        });
+    }
+
+    /// docs/voice-pool-spec.md §2: a slice emitted into a combo plays on a
+    /// pool voice claimed for its chop, reading the clip from the track
+    /// that owns it. Chops of one combo get a voice each, more of a chop
+    /// plays on the voice it has, and with the pool full the oldest
+    /// one-shot is cut for the next chop.
+    #[test]
+    fn slices_emitted_into_a_combo_claim_pool_voices() {
+        use crate::audio_track::voice_pool::{ComboConfig, PoolVoiceConfig, StealPolicy};
+        run_with_scheduler_stack(|| {
+            let effects = || (0..4).map(|_| default_empty_effect_chain()).collect::<Vec<_>>();
+            let state = Arc::new(SequencerState::new(4, effects()));
+            // Track 1 holds the clips (slot 0); tracks 2 and 3 are the pool.
+            let slots = state.audio_player_slots();
+            slots.set_track_slots([(1, 0), (2, 1), (3, 2)]);
+            slots.board.add_pending(1, 5, "samples/stem.wav", "Verse", None);
+            slots.board.edit(5, |clip| clip.loop_end = 48_000);
+            slots.pool.configure(
+                &[PoolVoiceConfig { track: 2, track_id: 20 }, PoolVoiceConfig { track: 3, track_id: 30 }],
+                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4, value: None }],
+                StealPolicy::Oldest,
+            );
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(); 4],
+                vec![EffectDescriptor::builtin_sampler(); 4],
+                0,
+                0,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "combo"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do
+                             (seq-emit-slice :track 1 :clip 5 :combo "verse" :voice :drums :len 4800)
+                             (seq-emit-slice :track 1 :clip 5 :combo 1 :voice :vocals :at 0.1)
+                             (seq-emit-slice :track 1 :clip 5 :combo 1 :voice "drums" :at 0.2 :len 4800)
+                             (seq-emit-slice :track 1 :clip 5 :combo 1 :voice 3 :at 0.3)
+                             (seq-emit-slice :track 1 :clip 5 :at 0.4))))
+                       (__register-sequencer "nowhere"
+                         :resolution :4
+                         :tick (lambda () (seq-emit-slice :track 1 :clip 5 :combo "bridge")))"#,
+                )
+                .expect("register combo generators");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler.generator_runtime.sync_definitions(&scratch.sequencer_defs(), 0.0);
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<32>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                24_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let mut slices = Vec::new();
+            while let Some(event) = queue.pop_owned() {
+                if let ScheduledEventKind::AudioSlice { track, slice } = event.kind {
+                    slices.push((track, slice.sample_time, slice.source_slot, slice.cut));
+                }
+            }
+            assert_eq!(
+                slices,
+                vec![
+                    // Drums take the first voice; the clip is read from its
+                    // owner's slot (slot 0, named as 1).
+                    (2, 0, 1, false),
+                    // Vocals: a chop of its own, the second voice.
+                    (3, 2_400, 1, false),
+                    // More drums: the voice the chop already has.
+                    (2, 4_800, 1, false),
+                    // A third chop with both voices sounding: the oldest
+                    // (drums) is cut for it.
+                    (2, 7_200, 1, true),
+                    // No :combo: on its own track, from its own slot.
+                    (1, 9_600, 0, false),
+                ]
+            );
+            // The claims ran ahead of the audio: the drums keep their
+            // voice's strip until the slice that cuts them starts.
+            let pool = slots.pool.snapshot(0, |track| slots.slice_activity(track));
+            assert_eq!(pool.voice_of(1, "drums").map(|voice| voice.track), Some(2));
+            assert_eq!(pool.voice_of(1, "vocals").map(|voice| voice.track), Some(3));
+            let pool = slots.pool.snapshot(7_200, |track| slots.slice_activity(track));
+            assert_eq!(pool.voice_of(1, "3").map(|voice| voice.track), Some(2));
+            assert_eq!(pool.voice_of(1, "drums"), None);
+            assert_eq!(pool.stolen, 1);
+
+            let errors: Vec<(String, String)> = state
+                .drain_generator_tick_errors()
+                .into_iter()
+                .map(|notice| (notice.name, notice.error))
+                .collect();
+            assert_eq!(
+                errors,
+                vec![(
+                    "nowhere".to_string(),
+                    "seq-emit-slice: there is no combo \"bridge\" (combo-ensure)".to_string()
+                )]
+            );
+        });
+    }
+
+    #[test]
+    fn zero_span_slice_does_not_steal_a_pool_voice() {
+        use crate::audio_track::voice_pool::{ComboConfig, PoolVoiceConfig, StealPolicy};
+        run_with_scheduler_stack(|| {
+            let effects = || (0..3).map(|_| default_empty_effect_chain()).collect::<Vec<_>>();
+            let state = Arc::new(SequencerState::new(3, effects()));
+            let slots = state.audio_player_slots();
+            slots.set_track_slots([(1, 0), (2, 1)]);
+            slots.board.add_pending(1, 5, "samples/stem.wav", "Verse", None);
+            slots.board.edit(5, |clip| clip.loop_end = 48_000);
+            slots.board.replace_source_infos(std::collections::HashMap::from([(
+                "samples/stem.wav".to_string(),
+                (48_000, 48_000),
+            )]));
+            slots.pool.configure(
+                &[PoolVoiceConfig { track: 2, track_id: 20 }],
+                &[ComboConfig { id: 1, name: "verse".to_string(), bus: 4, value: None }],
+                StealPolicy::Oldest,
+            );
+            let mut scratch = lisp_host::ScratchControlRuntime::new(
+                Arc::clone(&state),
+                vec![Vec::new(); 3],
+                vec![EffectDescriptor::builtin_sampler(); 3],
+                0,
+                0,
+            );
+            scratch
+                .eval(
+                    r#"(__register-sequencer "combo"
+                         :resolution :4
+                         :tick (lambda ()
+                           (do
+                             (seq-emit-slice :track 1 :clip 5 :combo "verse" :voice :drums :len 24000)
+                             (seq-emit-slice :track 1 :clip 5 :combo "verse" :voice :silent :at 0.1 :offset 48000))))"#,
+                )
+                .expect("register combo generator");
+
+            state.transport.playing.store(true, Ordering::Relaxed);
+            let mut scheduler = SchedulerLookaheadState::new(48_000);
+            scheduler.generator_runtime.sync_definitions(&scratch.sequencer_defs(), 0.0);
+            let mut scratch_runtime = Some(scratch);
+            let snapshot = state.publish_scheduler_snapshot();
+            let queue = ScheduledEventQueue::<32>::new();
+            let live_midi_fx_tracks: [LiveMidiFxTrackState; MAX_TRACKS] =
+                std::array::from_fn(|_| LiveMidiFxTrackState::default());
+            schedule_playing_lookahead(
+                &mut scheduler,
+                &state,
+                &snapshot,
+                &queue,
+                &mut scratch_runtime,
+                &live_midi_fx_tracks,
+                snapshot.transport.pattern_epoch,
+                0,
+                24_000,
+                48_000,
+                6_000,
+                24_000.0,
+                0,
+                false,
+                false,
+            );
+
+            let pool = slots.pool.snapshot(0, |track| slots.slice_activity(track));
+            assert_eq!(pool.stolen, 0, "an inaudible zero-span slice must not steal a busy voice");
+            assert_eq!(pool.voice_of(1, "drums").map(|voice| voice.track), Some(2));
         });
     }
 

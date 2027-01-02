@@ -556,6 +556,196 @@ fn audio_region_export(with_scene: bool) {
     assert!(peak(after) < 1e-6, "silence past the source's end: {}", peak(after));
 }
 
+/// docs/audio-slice-events-spec.md §3: a sequencer's clip slices are part of
+/// the export. The worker loads the sources of the audio tracks' clips, so
+/// each slice sounds on its beat's sample for exactly its length.
+#[test]
+fn a_slice_sequencer_plays_its_clip_slices_in_the_export() {
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+    let engine = &owner.0;
+    let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+        engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+    app.graph_controller().add_empty_track().unwrap();
+    let track = app.add_audio_track().unwrap();
+    app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+    let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+    // Every beat: a tenth of a second of the stem, cut hard.
+    app.state.set_scratch_source(format!(
+        "(def-sequencer \"chops\" :resolution :4 \
+           :tick (seq-emit-slice :track {track} :clip {} :len 4800 :fade 0))\n",
+        clip.0
+    ));
+    let project = app.capture_project("slice-export").unwrap();
+    drop(app);
+    drop(owner);
+
+    let audio = render(folder.path(), "slices", &project, None, 0.0);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (index, frame) in audio.chunks_exact(2).enumerate() {
+        if peak(frame) == 0.0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end)) if *end == index => *end = index + 1,
+            _ => runs.push((index, index + 1)),
+        }
+    }
+    let expected: Vec<(usize, usize)> =
+        (0..4).map(|beat| (beat * FRAMES_PER_BEAT, beat * FRAMES_PER_BEAT + 4_800)).collect();
+    assert_eq!(runs, expected);
+}
+
+/// docs/voice-pool-spec.md: a sequencer plays the chops of a combo on pool
+/// voices. Each chop has a strip of its own (the drums' fader is down, the
+/// vocals are muted from the third beat) and every voice feeds the combo's
+/// bus: with the bus muted the combo is silent and a slice played straight
+/// on the clip's track is not.
+#[test]
+fn a_combo_plays_its_chops_on_pool_voices_with_their_own_strips_through_its_bus() {
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let project_with = |bus_muted: bool| {
+        let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+        let engine = &owner.0;
+        let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+            engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+        app.graph_controller().add_empty_track().unwrap();
+        let track = app.add_audio_track().unwrap();
+        app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+        let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+        assert_eq!(app.voice_pool_ensure_recorded(2, None, None).unwrap(), 2);
+        app.combo_ensure_recorded("verse", None).unwrap();
+        if bus_muted {
+            let bus = app.combo_named("verse").unwrap().bus;
+            app.buses.iter_mut().find(|channel| channel.id.0 == bus).unwrap().mute = true;
+        }
+        // Every beat: a tenth of a second of drums, half a beat later a
+        // twentieth of vocals, and a fortieth straight on the clip's track.
+        app.state.set_scratch_source(format!(
+            "(def-sequencer \"verse\" :resolution :4 \
+               :tick (do \
+                 (combo-voice-set! \"verse\" :drums :level 0.5) \
+                 (combo-voice-set! \"verse\" :vocals :mute (>= (gen-tick) 2)) \
+                 (seq-emit-slice :track {track} :clip {clip} :combo \"verse\" :voice :drums :len 4800 :fade 0) \
+                 (seq-emit-slice :track {track} :clip {clip} :combo \"verse\" :voice :vocals :at 0.5 :len 2400 :fade 0) \
+                 (seq-emit-slice :track {track} :clip {clip} :at 0.75 :len 1200 :fade 0)))\n",
+            clip = clip.0
+        ));
+        app.capture_project("combo-export").unwrap()
+    };
+    let runs_of = |audio: &[f32]| {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for (index, frame) in audio.chunks_exact(2).enumerate() {
+            // A muted strip ramps down to a residue far below any signal.
+            if peak(frame) < 1e-6 {
+                continue;
+            }
+            match runs.last_mut() {
+                Some((_, end)) if *end == index => *end = index + 1,
+                _ => runs.push((index, index + 1)),
+            }
+        }
+        runs
+    };
+    let direct = |beat: usize| (beat * FRAMES_PER_BEAT + 18_000, beat * FRAMES_PER_BEAT + 19_200);
+
+    let audio = render(folder.path(), "combo", &project_with(false), None, 0.0);
+    let mut expected = Vec::new();
+    for beat in 0..4 {
+        let start = beat * FRAMES_PER_BEAT;
+        expected.push((start, start + 4_800));
+        if beat < 2 {
+            expected.push((start + 12_000, start + 14_400));
+        }
+        expected.push(direct(beat));
+    }
+    assert_eq!(runs_of(&audio), expected);
+    // The drums' strip is at half the fader, the vocals' at unity: the same
+    // source, the same bus, two levels.
+    let drums = peak(&audio[100 * 2..4_000 * 2]);
+    let vocals = peak(&audio[12_100 * 2..14_000 * 2]);
+    let ratio = crate::mixer_volume::fader_to_gain(0.5)
+        / crate::mixer_volume::fader_to_gain(crate::mixer_volume::default_fader());
+    assert!(vocals > 0.1, "the vocals sound: {vocals}");
+    assert!((drums / vocals - ratio).abs() < 1e-3, "drums {drums}, vocals {vocals}, fader ratio {ratio}");
+
+    // The combo's bus muted: its voices are silent, the track is not.
+    let audio = render(folder.path(), "combo-bus-muted", &project_with(true), None, 0.0);
+    assert_eq!(runs_of(&audio), (0..4).map(direct).collect::<Vec<_>>());
+}
+
+/// The slices of a sculpted clip export as edited: the worker waits for the
+/// clip's edit render before the first block, where the live app would land
+/// it a few frames later.
+#[test]
+fn a_sliced_clip_with_edits_exports_its_edited_audio() {
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+    let engine = &owner.0;
+    let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+        engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+    app.graph_controller().add_empty_track().unwrap();
+    let track = app.add_audio_track().unwrap();
+    app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+    let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+    app.load_audio_clip_sources().unwrap();
+    // Silence the first twentieth of a second, cut hard.
+    app.audio_clip_silence_range(track, clip, 0.0, 0.05, crate::sequencer::EdgeMode::HardCut).unwrap();
+    app.state.set_scratch_source(format!(
+        "(def-sequencer \"chops\" :resolution :4 \
+           :tick (seq-emit-slice :track {track} :clip {} :len 4800 :fade 0))\n",
+        clip.0
+    ));
+    let project = app.capture_project("edited-slice-export").unwrap();
+    drop(app);
+    drop(owner);
+
+    let audio = render(folder.path(), "edited-slices", &project, None, 0.0);
+    for beat in 0..4 {
+        let start = beat * FRAMES_PER_BEAT;
+        let silenced = &audio[start * 2..(start + 2_300) * 2];
+        assert!(peak(silenced) < 1e-6, "beat {beat}: the silenced head stays silent: {}", peak(silenced));
+        let body = &audio[(start + 2_500) * 2..(start + 4_700) * 2];
+        assert!(body.chunks_exact(2).all(|frame| frame[0].abs() > 0.2), "beat {beat}: then the stem");
+    }
+}
+
 /// eseq-a921, through the real audio callback: an effect parameter locked
 /// on the second of two regions changes only that region's audio. A render
 /// without the lock matches it up to the locked region's start.
@@ -753,4 +943,80 @@ fn bounce_target_isolates_track_and_bakes_group_effects_without_cross_leaking() 
         peak(&t1_only[beat1.clone()]),
     );
     assert_audio_matches(&grp, &grp_no_t2);
+}
+
+/// docs/audio-slice-events-spec.md §6: a project with a Spores instance in
+/// Hit mode exports. The spores kind module needs the editor, so the worker
+/// registers the kind from its `def-kind` form's playing slots
+/// (`PackageKind::needs_ui`) and the instance's generator fires the card's
+/// hits into the bounce.
+#[test]
+fn a_spores_instance_in_hit_mode_plays_its_hits_in_the_export() {
+    use crate::process::ProcessLiteral as L;
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+    let engine = &owner.0;
+    let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+        engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+    app.graph_controller().add_empty_track().unwrap();
+    let track = app.add_audio_track().unwrap();
+    app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+    let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Section", None, None).unwrap();
+    // The kind as the live UI would have registered it, then one instance
+    // whose document holds a card in Hit mode: an eighth of the two-beat
+    // section on every beat.
+    let stub = crate::lisp_host::headless_kind_source("alez.spores.kind").expect("spores plays and needs the UI");
+    let mut runtime = eseqlisp::Runtime::new();
+    crate::lisp_host::register_graph_authoring_natives(&mut runtime, Arc::clone(&app.state));
+    runtime.eval_str(&stub).unwrap();
+    let id = app
+        .create_instance_recorded("alez/spores:spores", crate::project::ProjectInstanceOwner::Project, None)
+        .unwrap();
+    let map = |pairs: Vec<(&str, L)>| L::Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+    let chop = map(vec![
+        ("track", L::Number(track as f64)), ("clip", L::Number(clip.0 as f64)),
+        ("offset", L::Number(0.0)), ("len", L::Number(48_000.0)),
+    ]);
+    let bank = map(vec![("full", chop.clone()), ("pads", L::List(vec![chop]))]);
+    let hit_brick = map(vec![
+        ("type", L::String("chop".into())), ("pad", L::Number(0.0)),
+        ("rev", L::Bool(false)), ("stutter", L::Bool(false)), ("pitch", L::Number(0.0)),
+    ]);
+    let rest_brick = map(vec![("type", L::String("rest".into()))]);
+    let card = map(vec![
+        ("on", L::Bool(true)), ("rate", L::Number(2.0)), ("len", L::Number(2.0)),
+        ("swing", L::Number(50.0)), ("pitch", L::Number(0.0)),
+        ("steps", L::List(vec![hit_brick, rest_brick])),
+        ("banks", L::List(vec![bank])),
+    ]);
+    app.state
+        .write_current_scene_slot(crate::lisp_host::instance_document_slot(id, "hits"), L::List(vec![card]))
+        .unwrap();
+    // The session that made it imported the kind's module.
+    app.state.set_scratch_source("(import alez.spores.kind)\n".to_string());
+    let project = app.capture_project("spores-hit-export").unwrap();
+    drop(app);
+    drop(owner);
+    crate::lisp_host::clear_kind_registry();
+
+    let audio = render(folder.path(), "spores-hits", &project, None, 0.0);
+    for beat in 0..4 {
+        let start = beat * FRAMES_PER_BEAT;
+        let body = &audio[(start + 500) * 2..(start + 11_500) * 2];
+        assert!(body.chunks_exact(2).all(|frame| frame[0].abs() > 0.2), "beat {beat} sounds for an eighth");
+        let rest = &audio[(start + 12_000) * 2..(start + FRAMES_PER_BEAT) * 2];
+        assert!(peak(rest) < 1e-6, "beat {beat} then rests: {}", peak(rest));
+    }
 }

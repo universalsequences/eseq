@@ -6,7 +6,7 @@
 //! can answer synchronously. Lives in the `AudioSlotRegistry`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::SessionStatus;
 use crate::sequencer::{AudioClip, AudioClipId, MAX_TRACKS};
@@ -27,6 +27,7 @@ struct TrackBoard {
     clip_looping: AtomicBool,
     loading: AtomicBool,
     pitch_bits: AtomicU32,
+    slice_heads: crate::audio_track::SliceHeadsCell,
 }
 
 /// One clip as the natives see it.
@@ -74,6 +75,10 @@ pub struct AudioClipBoard {
     next_clip: AtomicU64,
     tracks: Box<[TrackBoard]>,
     index: Mutex<Vec<ClipIndexEntry>>,
+    /// Each decoded source's (sample rate, frames), by source.
+    source_infos: Mutex<std::collections::HashMap<String, (u32, usize)>>,
+    /// Each analysed source's sorted onset frames, by source.
+    source_onsets: Mutex<std::collections::HashMap<String, Arc<[u32]>>>,
 }
 
 impl Default for AudioClipBoard {
@@ -83,6 +88,8 @@ impl Default for AudioClipBoard {
             next_clip: AtomicU64::new(1),
             tracks: (0..MAX_TRACKS).map(|_| TrackBoard::default()).collect(),
             index: Mutex::new(Vec::new()),
+            source_infos: Mutex::new(std::collections::HashMap::new()),
+            source_onsets: Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -137,6 +144,24 @@ impl AudioClipBoard {
         board.loading.store(loading, Ordering::Relaxed);
     }
 
+    /// The App's per-frame copy of `track`'s currently sounding slice voices.
+    pub fn publish_slice_heads(&self, track: usize, heads: &[crate::audio_track::ActiveSliceHead]) {
+        if let Some(board) = self.tracks.get(track) {
+            board.slice_heads.write(heads);
+        }
+    }
+
+    /// Currently sounding slice voices on `track` (newest first).
+    pub fn slice_heads(
+        &self,
+        track: usize,
+    ) -> ([crate::audio_track::ActiveSliceHead; crate::audio_track::MAX_REPORTED_SLICE_HEADS], usize) {
+        self.tracks
+            .get(track)
+            .map(|board| board.slice_heads.read())
+            .unwrap_or_default()
+    }
+
     /// Forget `track`'s status and pitch (its slot changed: a track
     /// deleted, a project loaded).
     pub fn reset_track(&self, track: usize) {
@@ -144,6 +169,7 @@ impl AudioClipBoard {
             let requested = board.requested.load(Ordering::Relaxed);
             board.applied.fetch_max(requested, Ordering::Relaxed);
             board.pitch_bits.store(0, Ordering::Relaxed);
+            board.slice_heads.write(&[]);
             self.publish(track, &SessionStatus::default(), 0, false);
         }
     }
@@ -195,6 +221,42 @@ impl AudioClipBoard {
             .iter()
             .find(|entry| entry.track == track && entry.source == source)
             .map(|entry| entry.id)
+    }
+
+    /// Read every clip of every track under the index lock.
+    pub fn with_index<R>(&self, read: impl FnOnce(&[ClipIndexEntry]) -> R) -> R {
+        read(&self.index.lock().unwrap())
+    }
+
+    /// Read clip `id` of `track` under the index lock, without cloning it
+    /// (the scheduler resolves every slice it schedules this way).
+    pub fn with_clip<R>(&self, track: usize, id: u64, read: impl FnOnce(&AudioClip) -> R) -> Option<R> {
+        self.index
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| entry.track == track && entry.id == id)
+            .map(|entry| read(&entry.clip))
+    }
+
+    /// The App's decoded sources, as (sample rate, frames) by source.
+    pub fn replace_source_infos(&self, infos: std::collections::HashMap<String, (u32, usize)>) {
+        *self.source_infos.lock().unwrap() = infos;
+    }
+
+    /// `source`'s sample rate and length in frames, once it is decoded.
+    pub fn source_info(&self, source: &str) -> Option<(u32, usize)> {
+        self.source_infos.lock().unwrap().get(source).copied()
+    }
+
+    /// Replace the analysed sources' sorted onset tables.
+    pub fn replace_source_onsets(&self, onsets: std::collections::HashMap<String, Arc<[u32]>>) {
+        *self.source_onsets.lock().unwrap() = onsets;
+    }
+
+    /// `source`'s detected onset frames, once analysed.
+    pub fn source_onsets(&self, source: &str) -> Option<Arc<[u32]>> {
+        self.source_onsets.lock().unwrap().get(source).cloned()
     }
 
     /// A native made clip `id`: index it at once (pending).

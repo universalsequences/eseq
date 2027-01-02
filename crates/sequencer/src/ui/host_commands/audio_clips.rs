@@ -41,7 +41,7 @@ use eseqlisp::{Editor, HostEvent, NativeContext, Runtime};
 use sequencer::app::{self, audio_clips::ClipLaunchOptions};
 use sequencer::instruments::warp_map::{normalize_markers, WarpMarker};
 use sequencer::quantized_launch::LaunchQuantize;
-use sequencer::sequencer::{AudioClip, AudioClipId, ClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
+use sequencer::sequencer::{AudioClip, AudioClipId, ClipFollowAction, ClipId, EdgeMode, FadeDirection, SequencerState, SliceWarpMode, WarpMode};
 
 use super::{map_number, map_string, map_usize};
 use crate::LoopCtx;
@@ -89,7 +89,7 @@ pub(super) const COMMANDS: &[&str] = &[
 /// The `audio-clip-set!` keys a playing voice hears: an edit with any of
 /// them relaunches the clip in place when it plays.
 const SOUND_KEYS: &[&str] = &[
-    "start", "loop", "looping", "sample-bpm", "anchor", "warp", "preserve", "fill", "decay", "transpose", "gain-db",
+    "start", "loop", "looping", "follow", "sample-bpm", "anchor", "warp", "preserve", "fill", "decay", "transpose", "gain-db",
 ];
 
 type Map = HashMap<String, Rc<RefCell<Value>>>;
@@ -168,6 +168,29 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
     }
     if let Some(looping) = map_flag(map, "looping") {
         edit.looping = looping;
+    }
+    if let Some(follow_val) = map.get("follow").map(|cell| cell.borrow().clone()) {
+        match follow_val {
+            Value::Nil | Value::Bool(false) => edit.follow = ClipFollowAction::None,
+            Value::Number(id) => {
+                edit.follow = if id >= 1.0 {
+                    ClipFollowAction::Clip(AudioClipId(id as u64))
+                } else {
+                    ClipFollowAction::None
+                };
+            }
+            Value::Keyword(s) | Value::Symbol(s) | Value::String(s) => {
+                match s.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+                    "none" | "off" | "" => edit.follow = ClipFollowAction::None,
+                    "next" => edit.follow = ClipFollowAction::Next,
+                    "prev" | "previous" => edit.follow = ClipFollowAction::Previous,
+                    "first" => edit.follow = ClipFollowAction::First,
+                    "last" => edit.follow = ClipFollowAction::Last,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
     }
     let explicit_markers = map_warp_markers(map, "warp-marker-frames");
     let prev_bpm = edit.warp.sample_bpm.filter(|b| b.is_finite() && *b > 0.0);
@@ -263,6 +286,15 @@ fn clip_value(clip: &AudioClip) -> Value {
         cell(Value::List(vec![num(clip.loop_start as f64), num(clip.loop_end as f64)])),
     );
     map.insert("looping".into(), cell(Value::Bool(clip.looping)));
+    let follow_val = match clip.follow {
+        ClipFollowAction::None => Value::Nil,
+        ClipFollowAction::Next => Value::Keyword("next".into()),
+        ClipFollowAction::Previous => Value::Keyword("prev".into()),
+        ClipFollowAction::First => Value::Keyword("first".into()),
+        ClipFollowAction::Last => Value::Keyword("last".into()),
+        ClipFollowAction::Clip(id) => Value::Number(id.0 as f64),
+    };
+    map.insert("follow".into(), cell(follow_val));
     map.insert("anchor".into(), num(clip.warp.anchor_frame as f64));
     let markers = clip.warp.markers.iter().map(|marker| cell(Value::List(vec![num(marker.frame), num(marker.beat)])));
     map.insert("warp-marker-frames".into(), cell(Value::List(markers.collect())));
@@ -1057,11 +1089,13 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
     let s = Arc::clone(&state);
     runtime.register_native_with_docs(
         "audio-clip-set!",
-        "(audio-clip-set! track clip :start f :loop (start end) :looping b :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :warp-marker-frames ((f beat) ...) :transpose st :gain-db db :name s :scene n)",
+        "(audio-clip-set! track clip :start f :loop (start end) :looping b :follow clip-id|:next|:prev|:first|:last|:none :sample-bpm b|nil :warp :beats|:repitch|:off :anchor f :warp-marker-frames ((f beat) ...) :transpose st :gain-db db :name s :scene n)",
         "Edit an audio clip. Frames are source frames. A launch waiting for \
          its boundary keeps what it resolved; the clip a track plays (or, \
          stopped, the one Play will start) takes the edit at once, keeping \
-         its launch's overrides. :warp-marker-frames pins source frames to the \
+         its launch's overrides. :follow specifies what clip plays next when a \
+         non-looping clip reaches its end (ignored while :looping is true). \
+         :warp-marker-frames pins source frames to the \
          clip's beats (0 = 1.1.1); two or more warp the audio between them \
          (docs/warp-markers-spec.md), and a playing clip follows at once.",
         move |args, ctx| {
@@ -1118,8 +1152,10 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
         "Audio track `track`'s clips: a list of {:id :source :name :scene \
          :sample-bpm (nil: the project tempo) :warp (\"beats\" \"complex\" \
          \"repitch\" \"off\") :transpose :gain-db :start :loop (start end) \
-         :looping :anchor} (frames are source frames). An `audio-clip-set!` \
-         reads back at once.",
+         :looping :anchor :frames :sample-rate} (frames are source frames; \
+         a :loop end of 0 is the source's end). :frames and :sample-rate are \
+         the source's length and rate, nil until it is decoded \
+         (audio-clip-preload). An `audio-clip-set!` reads back at once.",
         move |args, _ctx| {
             let track = arg_track("audio-clips", &args)?;
             let clips = s
@@ -1127,7 +1163,16 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
                 .board
                 .clips(track)
                 .into_iter()
-                .map(|entry| cell(clip_value(&entry.clip)))
+                .map(|entry| {
+                    let mut value = clip_value(&entry.clip);
+                    if let Value::Map(map) = &mut value {
+                        let info = s.audio_player_slots().board.source_info(&entry.source);
+                        let number = |n: Option<f64>| cell(n.map_or(Value::Nil, Value::Number));
+                        map.insert("frames".into(), number(info.map(|(_, frames)| frames as f64)));
+                        map.insert("sample-rate".into(), number(info.map(|(rate, _)| f64::from(rate))));
+                    }
+                    cell(value)
+                })
                 .collect();
             Ok(Value::List(clips))
         },
@@ -1222,6 +1267,86 @@ pub(crate) fn register_natives(runtime: &mut Runtime, state: Arc<SequencerState>
             kw.insert("source".into(), cell(Value::String(source)));
             enqueue(ctx, "audio-clip-preload", kw);
             Ok(Value::Bool(true))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-audition-slice",
+        "(audio-clip-audition-slice track clip :offset frames :len frames :dur-sec secs :rate ratio :pitch st :gain g :fade ms)",
+        "Immediately audition a slice of `clip` on audio track `track` \
+         (plays on the next audio block even while transport is stopped).",
+        move |args, ctx| {
+            let track = arg_track("audio-clip-audition-slice", &args)?;
+            let clip_id = arg_clip("audio-clip-audition-slice", &args)?;
+            let kw = keyword_args(&args[2..]);
+            let offset = map_number(&kw, "offset").unwrap_or(0.0).max(0.0);
+            let frames = map_number(&kw, "len").filter(|v| *v > 0.0).unwrap_or(0.0);
+            let max_seconds = map_number(&kw, "dur-sec").filter(|v| *v > 0.0).unwrap_or(0.0) as f32;
+            let raw_rate = map_number(&kw, "rate").filter(|v| *v != 0.0).unwrap_or(1.0);
+            let pitch = map_number(&kw, "pitch").unwrap_or(0.0);
+            let gain = map_number(&kw, "gain").unwrap_or(1.0).max(0.0) as f32;
+            let fade_s = map_number(&kw, "fade")
+                .map(|ms| (ms.max(0.0) / 1000.0) as f32)
+                .unwrap_or(sequencer::audio_track::slices::DEFAULT_SLICE_FADE_SECONDS);
+            let slots = s.audio_player_slots();
+            let resolved = slots.board.with_clip(track, clip_id, |clip| {
+                let start_frame = clip.start_frame as f64 + offset;
+                let end = clip.loop_end as f64;
+                let slice = sequencer::audio_track::SliceStart {
+                    sample_time: 0,
+                    clip: clip_id,
+                    start_frame,
+                    frames,
+                    limit_frame: end,
+                    max_host_frames: 0,
+                    max_seconds,
+                    audition: true,
+                    rate: (raw_rate * 2f64.powf(pitch / 12.0)) as f32 * 2f32.powf(clip.transpose / 12.0),
+                    gain: gain * 10f32.powf(clip.gain_db / 20.0),
+                    fade_in_seconds: fade_s,
+                    fade_out_seconds: fade_s,
+                    source_slot: 0,
+                    cut: false,
+                };
+                (slice, clip.source.clone())
+            });
+            let Some((slice, source)) = resolved else {
+                return Ok(Value::Bool(false));
+            };
+            if slots.board.source_info(&source).is_none() {
+                let mut preload = HashMap::new();
+                preload.insert("source".into(), cell(Value::String(source)));
+                enqueue(ctx, "audio-clip-preload", preload);
+            }
+            Ok(Value::Bool(slots.push_slice(track, slice)))
+        },
+    );
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs(
+        "audio-clip-onsets",
+        "(audio-clip-onsets track clip)",
+        "Detected onset positions of `clip` on audio track `track`, as a list \
+         of source frames relative to the clip's start (empty until analysed).",
+        move |args, _ctx| {
+            let track = arg_track("audio-clip-onsets", &args)?;
+            let clip_id = arg_clip("audio-clip-onsets", &args)?;
+            let board = &s.audio_player_slots().board;
+            let clip_meta = board.with_clip(track, clip_id, |clip| {
+                (clip.source.clone(), clip.start_frame, clip.loop_end)
+            });
+            let Some((source, start, end)) = clip_meta else {
+                return Ok(Value::List(Vec::new()));
+            };
+            let Some(onsets) = board.source_onsets(&source) else {
+                return Ok(Value::List(Vec::new()));
+            };
+            let items = onsets
+                .iter()
+                .map(|&f| u64::from(f))
+                .filter(|&f| f > start && (end == 0 || f < end))
+                .map(|f| cell(Value::Number((f - start) as f64)))
+                .collect();
+            Ok(Value::List(items))
         },
     );
 }

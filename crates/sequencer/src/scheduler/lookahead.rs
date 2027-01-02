@@ -49,6 +49,11 @@ pub(super) struct SchedulerLookaheadState {
     /// `:before-steps` generators already told a graph gate overrides it;
     /// cleared with `parked_generators` when definitions re-sync.
     pub(super) gate_conflicts_reported: std::collections::HashSet<u64>,
+    /// Generators already told one of their clip slices names a track or
+    /// clip that cannot play it (docs/audio-slice-events-spec.md §2): the
+    /// slice is dropped, the generator runs on. Cleared with
+    /// `parked_generators`.
+    pub(super) slice_errors_reported: std::collections::HashSet<u64>,
     /// Last line emitted by the ESEQ_DEBUG_SCENE_SLOTS trace, so the seam
     /// reports changes rather than one line per chunk boundary.
     pub(super) last_scene_slot_debug: Option<(usize, usize, usize, String)>,
@@ -244,6 +249,7 @@ impl SchedulerLookaheadState {
             song: None,
             roll: RollState::new(),
             parked_generators: std::collections::HashSet::new(),
+            slice_errors_reported: std::collections::HashSet::new(),
             generator_owner_racks: std::collections::HashMap::new(),
             generator_before_steps: std::collections::HashSet::new(),
             gate_conflicts_reported: std::collections::HashSet::new(),
@@ -406,6 +412,17 @@ pub(crate) fn build_scheduler_scratch_runtime(
     // needs editor natives this runtime lacks; its import failing would
     // fail the whole scratch, and an offline render with it. It gives the
     // scheduler nothing, so leave it to the UI runtime.
+    // A kind whose module needs the editor but which plays (alez/spores'
+    // Hit generator) registers from its `def-kind` form's playing slots
+    // alone: the live UI already holds the full definition; a headless
+    // render has only this.
+    for module in lisp_host::headless_kind_modules(user_source) {
+        if let Some(stub) = lisp_host::headless_kind_source(&module) {
+            if let Err(err) = runtime.eval(&stub) {
+                errors.push(format!("kind module {module}: {err}"));
+            }
+        }
+    }
     let user_source = &lisp_host::without_imports(user_source, lisp_host::scheduler_may_skip_import);
     if !user_source.trim().is_empty() {
         match runtime.eval_source_at_path(crate::paths::project_scratch_source_path(), user_source)
@@ -523,6 +540,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
     let mut debug_accum_invocations = scheduler.debug_accum_invocations;
     let song_playback = &mut scheduler.song;
     let parked_generators = &mut scheduler.parked_generators;
+    let slice_errors_reported = &mut scheduler.slice_errors_reported;
     let generator_owner_racks = &scheduler.generator_owner_racks;
     let generator_before_steps = &scheduler.generator_before_steps;
     let gate_conflicts_reported = &mut scheduler.gate_conflicts_reported;
@@ -1591,6 +1609,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 recent_track_events,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -2954,6 +2973,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 recent_track_events,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3147,6 +3167,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 recent_track_events,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3359,6 +3380,129 @@ fn feed_track_output_reads(
     *cursor = events.len();
 }
 
+/// Resolve an emitted slice against its clip as the board holds it now: the
+/// clip's start is the slice's origin, its end bounds it, and its gain and
+/// transpose apply. Fails when `track` is not an audio track or has no such
+/// clip. Returns the track that plays it: `track` itself, or for a slice
+/// emitted into a combo the pool voice its chop claims
+/// (docs/voice-pool-spec.md).
+fn resolve_slice(
+    state: &SequencerState,
+    emission: &crate::generator::SliceEmission,
+    host_rate: f64,
+) -> Result<(usize, crate::audio_track::SliceStart), String> {
+    let slice = &emission.slice;
+    let slots = state.audio_player_slots();
+    if !slots.track_has_slot(slice.track) {
+        return Err(format!("seq-emit-slice: track {} is not an audio track", slice.track));
+    }
+    let (mut start, source) = slots
+        .board
+        .with_clip(slice.track, slice.clip, |clip| {
+            let start_frame = clip.start_frame as f64 + slice.source_offset_frames;
+            let end = clip.loop_end as f64;
+            let start = crate::audio_track::SliceStart {
+                sample_time: emission.sample_time,
+                clip: slice.clip,
+                start_frame,
+                frames: slice.source_frames.unwrap_or(0.0),
+                // 0 only for a clip with no end of its own (`loop_end` 0:
+                // the source's end): a start past the clip's end plays nothing.
+                limit_frame: end.max(0.0),
+                max_host_frames: emission.max_host_frames,
+                max_seconds: 0.0,
+                audition: false,
+                rate: slice.rate * 2f32.powf(clip.transpose / 12.0),
+                gain: slice.gain * 10f32.powf(clip.gain_db / 20.0),
+                fade_in_seconds: slice.fade_in_seconds,
+                fade_out_seconds: slice.fade_out_seconds,
+                source_slot: 0,
+                cut: false,
+            };
+            (start, clip.source.clone())
+        })
+        .ok_or_else(|| format!("seq-emit-slice: track {} has no clip {}", slice.track, slice.clip))?;
+    let Some(voice) = &slice.voice else {
+        return Ok((slice.track, start));
+    };
+    let combo = match &voice.combo {
+        crate::generator::ComboRef::Id(id) => *id,
+        crate::generator::ComboRef::Name(name) => slots
+            .pool
+            .combo_named(name)
+            .ok_or_else(|| format!("seq-emit-slice: there is no combo \"{name}\" (combo-ensure)"))?,
+    };
+    // When the slice is over, where that can be told: its `:dur`, else its
+    // span at its rate once the source is decoded. The pool frees a
+    // one-shot's voice for anything that starts after it.
+    let span_frames = slots.board.source_info(&source).map(|(source_rate, frames)| {
+        let total = frames as f64;
+        let lo = start.start_frame.clamp(0.0, total);
+        let limit = if start.limit_frame > 0.0 { start.limit_frame.min(total) } else { total };
+        let hi = if start.frames > 0.0 { (lo + start.frames).min(limit) } else { limit };
+        let step = f64::from(start.rate.abs()) * f64::from(source_rate.max(1)) / host_rate.max(1.0);
+        if !(hi - lo >= 1.0) || !step.is_finite() || step < 1e-6 {
+            0
+        } else {
+            ((hi - lo) / step).ceil() as u64
+        }
+    });
+    // A decoded slice with zero playable span will be dropped by `voice_for`;
+    // skip claiming (or stealing) a pool voice for silence.
+    if span_frames == Some(0) {
+        return Ok((slice.track, start));
+    }
+    let host_frames = match (span_frames, start.max_host_frames) {
+        (Some(span), 0) => Some(span),
+        (Some(span), cap) => Some(span.min(cap)),
+        (None, 0) => None,
+        (None, cap) => Some(cap),
+    };
+    let claim = slots
+        .pool
+        .claim(
+            combo,
+            &voice.key,
+            start.sample_time,
+            host_frames.map(|frames| start.sample_time.saturating_add(frames)),
+            state.audio_rendered_sample(),
+            |track| slots.slice_activity(track),
+        )
+        .map_err(|error| format!("seq-emit-slice: {error}"))?;
+    // What the chop plays now, for "save what's playing"
+    // (docs/combo-values-spec.md §4): the span as emitted, to the clip's
+    // end (or its source's) when the slice names no length.
+    let end_frame = if start.limit_frame > 0.0 {
+        start.limit_frame
+    } else {
+        slots.board.source_info(&source).map_or(0.0, |(_, frames)| frames as f64)
+    };
+    let frames = match slice.source_frames {
+        Some(frames) if end_frame > 0.0 => frames.min(end_frame - start.start_frame),
+        Some(frames) => frames,
+        None => end_frame - start.start_frame,
+    };
+    slots.pool.note_played(
+        combo,
+        &voice.key,
+        start.sample_time,
+        state.audio_rendered_sample(),
+        crate::audio_track::voice_pool::PlayedChop {
+            track: slice.track,
+            clip: slice.clip,
+            source,
+            start_frame: start.start_frame,
+            frames: frames.max(0.0),
+            rate: slice.rate,
+            gain: slice.gain,
+        },
+    );
+    // The voice reads the clip from the slot of the track that owns it.
+    start.source_slot = if claim.track == slice.track { 0 } else { slots.track_source_slot(slice.track) };
+    start.cut = claim.cut;
+    Ok((claim.track, start))
+}
+
 /// Re-enqueue the graph emissions a mid-play resync cleared with the queue
 /// (docs/rack-groove-spec.md §Early hits, eseq-groove.8). The resync rewinds
 /// the step clock to `rendered` but not the graph runtimes, which already
@@ -3413,6 +3557,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
     graph_runtimes: &mut [crate::graph::GraphRuntime],
     recent_track_events: &[Vec<crate::lisp_host::GeneratorTrackEvent>],
     parked_generators: &mut std::collections::HashSet<u64>,
+    slice_errors_reported: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
     state: &SequencerState,
@@ -3483,6 +3628,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
                 process_runtime,
                 graph_runtimes,
                 parked_generators,
+                slice_errors_reported,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3521,6 +3667,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     process_runtime: &mut crate::process::ProcessRuntime,
     graph_runtimes: &mut [crate::graph::GraphRuntime],
     parked_generators: &mut std::collections::HashSet<u64>,
+    slice_errors_reported: &mut std::collections::HashSet<u64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
     state: &SequencerState,
@@ -3544,6 +3691,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     let mut generator_emissions = Vec::new();
     let mut generator_control_emissions = Vec::new();
     let mut generator_lock_emissions = Vec::new();
+    let mut generator_slice_emissions = Vec::new();
     if let Some(scratch) = scratch_runtime.as_mut() {
         // Naming a generator means locking the definition registry
         // and cloning every name; failures are rare, so collect ids
@@ -3563,6 +3711,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 let empty = crate::generator::GeneratorTickResult {
                     emitted: Vec::new(),
                     controls: Vec::new(),
+                    slices: Vec::new(),
                     locks: Vec::new(),
                     random_state,
                     state: fallback_state,
@@ -3633,7 +3782,40 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
             &mut generator_emissions,
             &mut generator_control_emissions,
             &mut generator_lock_emissions,
+            &mut generator_slice_emissions,
         );
+        // Clip slices ride the event queue to their track's region player,
+        // which starts each on its own sample
+        // (docs/audio-slice-events-spec.md). One the track cannot play is
+        // dropped and reported once: a clip can go between the edit that
+        // removed it and the sequencer hearing of it, and the rest of what
+        // the generator plays is still wanted.
+        let mut slice_queue_full = false;
+        for emission in generator_slice_emissions.drain(..) {
+            if parked_generators.contains(&emission.generator_id) {
+                continue;
+            }
+            let host_rate = samples_per_quarter * f64::from(snapshot.transport.bpm) / 60.0;
+            match resolve_slice(state, &emission, host_rate) {
+                Ok((track, slice)) => {
+                    let event = ScheduledEvent {
+                        audition_generation: 0,
+                        pattern_epoch,
+                        sample_time: emission.sample_time,
+                        kind: ScheduledEventKind::AudioSlice { track, slice },
+                    };
+                    if queue.push(event).is_err() {
+                        slice_queue_full = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    if slice_errors_reported.insert(emission.generator_id) {
+                        tick_failures.push((emission.generator_id, error));
+                    }
+                }
+            }
+        }
         if !tick_failures.is_empty() {
             let generator_names: std::collections::HashMap<u64, String> = scratch
                 .sequencer_defs()
@@ -3684,7 +3866,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 }
             }
         }
-        if !chunk_enqueued {
+        if !chunk_enqueued || slice_queue_full {
             return false;
         }
     } else if debug_routing_enabled() {

@@ -249,17 +249,20 @@
       (rig/start! self)))
 
 ;; Which held key steers the orb: (mode card), mode one of :fx :pick :fade
-;; :warp.
+;; :warp :chop :push.
 (def held-card (a b c)
   (cond ((key-held? a) :rhythm) ((key-held? b) :vocals) ((key-held? c) :synths) (else nil)))
 
 (def key-mode (self)
   (let ((fade (key-held? "v"))
         (pick (held-card "z" "x" "c"))
-        (warp (held-card "1" "2" "3")))
+        (warp (held-card "1" "2" "3"))
+        (exp self.expanded)
+        (exp-hit (and exp (play/hit-on? (play/card-of self exp)))))
     (cond ((fx/any-engaged? self) (list :push nil))
           ((and fade pick) (list :fade pick))
           (pick (list :pick pick))
+          ((and exp-hit self.hit-orb) (list :chop exp))
           (warp (list :warp warp))
           (else (list :fx nil)))))
 
@@ -304,17 +307,72 @@
     (play/set-warp! self card w)
     (overlay! self (str (ss/card-label card) " warp " (ss/warp-label w)))))
 
+;; Spore orb X-scrub over the expanded Hit card: picks which chop plays on
+;; the next quantized beat (never retriggering on pixel moves). With Punch on
+;; (default), moving the orb prints directly into the brick sequence — on each
+;; quantized step while playing, or as you cross chops while stopped.
+(def last-orb-punch-slot -1)
+(def last-orb-stop-pad -1)
+
+(def steer-chop! (self card)
+  (let ((c (play/card-of self card))
+        (h (play/hit-of c))
+        (t (clamp (/ (+ (orb-nx self) 1) 2) 0 0.9999))
+        (pad (clamp (floor (* t h.chops)) 0 (- h.chops 1))))
+    (do
+      (play/set-hit-scrub! self card pad)
+      (when (not (= self.hit-slice pad)) (set! self.hit-slice pad))
+      (when self.hit-punch
+        (if transport.playing
+          (let ((slot (if (< last-orb-punch-slot 0)
+                        (play/hit-quantized-slot self card)
+                        (play/hit-play-slot c))))
+            (when (and (>= slot 0) (not (= slot last-orb-punch-slot)))
+              (do (set! last-orb-punch-slot slot)
+                  (play/stamp-hit-pad! self card slot pad)
+                  (when (not (= self.hit-slot slot)) (set! self.hit-slot slot)))))
+          (when (not (= pad last-orb-stop-pad))
+            (let ((slot (mod (max 0 (round self.hit-slot)) (max 1 h.len))))
+              (do (set! last-orb-stop-pad pad)
+                  (play/audition-hit-pad! self card pad)
+                  (play/stamp-hit-pad! self card slot pad)
+                  (set! self.hit-slot (mod (+ slot 1) (max 1 h.len)))))))))))
+
+(def clear-chop-scrub! (self)
+  (do (set! last-orb-punch-slot -1)
+      (set! last-orb-stop-pad -1)
+      (for-each |card| (play/set-hit-scrub! self card nil) ss/cards)))
+
+;; Trigger chop `pad-idx` on `card`: audition immediately, highlight on the
+;; zoomed waveform, and stamp into the brick sequence (quantized while
+;; Punching in play, else at cursor + advance).
+(def hit-trigger-chop! (self card pad-idx)
+  (let ((c (play/card-of self card))
+        (h (play/hit-of c))
+        (pad (mod (round pad-idx) (max 1 h.chops))))
+    (do
+      (play/audition-hit-pad! self card pad)
+      (set! self.hit-slice pad)
+      (if (and transport.playing self.hit-punch)
+        (let ((slot (play/hit-quantized-slot self card)))
+          (do (play/stamp-hit-pad! self card slot pad)
+              (set! self.hit-slot slot)))
+        (let ((slot (mod (max 0 (round self.hit-slot)) (max 1 h.len))))
+          (do (play/stamp-hit-pad! self card slot pad)
+              (set! self.hit-slot (mod (+ slot 1) (max 1 h.len))))))
+      (instance-tick-wake self))))
+
 ;; The orb's FX: each quadrant's |x|·|y| amount through its curve while the
 ;; orb is held, the Shift pin holding its own quadrant on. Let go, they are
 ;; 0 at once, as a joystick springs back: the release spring's jiggle is
 ;; only for the eye (through the steep curves its overshoot would flash the
-;; opposite quadrant, gate and roll at 90%). A push move owns the orb, so
-;; they rest while one is engaged.
+;; opposite quadrant, gate and roll at 90%). A push move or chop scrub owns
+;; the orb, so they rest while one is engaged.
 (def fx-amounts (self)
-  (let ((push (= self.mode :push))
-        (now (if (and (= self.press 1) (not push))
+  (let ((owned (or (= self.mode :push) (= self.mode :chop)))
+        (now (if (and (= self.press 1) (not owned))
                  (ss/quadrant-amounts self.orb-x self.orb-y) (list 0 0 0 0)))
-        (pin (if (and (= self.pin 1) (not push)) (ss/quadrant-amounts self.pin-x self.pin-y) (list 0 0 0 0))))
+        (pin (if (and (= self.pin 1) (not owned)) (ss/quadrant-amounts self.pin-x self.pin-y) (list 0 0 0 0))))
     (map |n| (ss/curved-amount n (max (nth now (- n 1)) (nth pin (- n 1)))) (list 1 2 3 4))))
 
 (def last-fx-driven nil)
@@ -352,15 +410,24 @@
         ((= mode :warp)
          (do (when (not (= self.last-pick -1)) (set! self.last-pick -1))
              (when (not (= self.fade-start -1)) (set! self.fade-start -1))
+             (clear-chop-scrub! self)
              (when (= self.press 1) (steer-warp! self card))))
+        ((= mode :chop)
+         (do (when (not (= self.last-pick -1)) (set! self.last-pick -1))
+             (when (not (= self.fade-start -1)) (set! self.fade-start -1))
+             (if (= self.press 1)
+               (steer-chop! self card)
+               (clear-chop-scrub! self))))
         (else
           (let ((rg (max 0 (- self.release-guard dt))))
             (do (when (not (= self.release-guard rg)) (set! self.release-guard rg))
                 (when (not (= self.last-pick -1)) (set! self.last-pick -1))
-                (when (not (= self.fade-start -1)) (set! self.fade-start -1))))))
+                (when (not (= self.fade-start -1)) (set! self.fade-start -1))
+                (clear-chop-scrub! self)))))
       (when (= self.press 0)
         (do (when (not (= self.fade-start -1)) (set! self.fade-start -1))
-            (when (not (= self.last-pick -1)) (set! self.last-pick -1))))
+            (when (not (= self.last-pick -1)) (set! self.last-pick -1))
+            (clear-chop-scrub! self)))
       ;; Always drive the orb's FX quadrants, including during key+orb combos
       ;; (e.g. holding v + z/x/c to crossfade while sweeping into Throw/Filter).
       (when (rig/rig-ready? self) (drive-fx! self))
@@ -375,22 +442,32 @@
   (cond ((= card :rhythm) self.sec-rhythm) ((= card :vocals) self.sec-vocals) (else self.sec-synths)))
 
 (def tick-positions! (self)
-  (for-each |card| (let ((c (play/card-of self card))
-                         (st (play/card-tick-state self c))
-                         (v (nth st 0))
-                         (sec-n (nth st 1))
-                         (old (cond ((= card :rhythm) self.pos-rhythm) ((= card :vocals) self.pos-vocals) (else self.pos-synths)))
-                         (old-sec (card-sec self card)))
-                     (do
-                       (when (> (abs (- old v)) 0.008)
-                         (cond ((= card :rhythm) (set! self.pos-rhythm v))
-                               ((= card :vocals) (set! self.pos-vocals v))
-                               (else (set! self.pos-synths v))))
-                       (when (not (= old-sec sec-n))
-                         (cond ((= card :rhythm) (set! self.sec-rhythm sec-n))
-                               ((= card :vocals) (set! self.sec-vocals sec-n))
-                               (else (set! self.sec-synths sec-n))))))
-            ss/cards))
+  (do
+    (for-each |card| (let ((c (play/card-of self card))
+                           (st (play/card-tick-state self c))
+                           (v (nth st 0))
+                           (sec-n (nth st 1))
+                           (old (cond ((= card :rhythm) self.pos-rhythm) ((= card :vocals) self.pos-vocals) (else self.pos-synths)))
+                           (old-sec (card-sec self card)))
+                       (do
+                         (when (> (abs (- old v)) 0.008)
+                           (cond ((= card :rhythm) (set! self.pos-rhythm v))
+                                 ((= card :vocals) (set! self.pos-vocals v))
+                                 (else (set! self.pos-synths v))))
+                         (when (not (= old-sec sec-n))
+                           (cond ((= card :rhythm) (set! self.sec-rhythm sec-n))
+                                 ((= card :vocals) (set! self.sec-vocals sec-n))
+                                 (else (set! self.sec-synths sec-n))))))
+              ss/cards)
+    (let ((exp self.expanded))
+      (when exp
+        (let ((c (play/card-of self exp)))
+          (when (play/hit-on? c)
+            (let ((ps (play/hit-play-slot c))
+                  (ap (play/hit-active-pad c)))
+              (do (when (not (= self.hit-play ps)) (set! self.hit-play ps))
+                  (when (and (= (play/hit-scrub-of exp) nil) (not (= self.hit-slice ap)))
+                    (set! self.hit-slice ap))))))))))
 
 ;; :on-tick — build the rig, follow the transport, steer by keys and orb,
 ;; spring the orb home. Awake while anything moves or a session can play.
@@ -410,11 +487,16 @@
               (play/start-all! self)))
         (when (rig/rig-ready? self)
           (play/sync-repitch-bpm! self))
+        (when (play/hits-dirty?) (play/sync-hits! self))
         (set! fx-building (fx/tick-fx! self dt))
         (let ((sig (push-signature self)))
           (when (not (= self.push-live sig)) (set! self.push-live sig)))
         (when (not (= playing self.was-playing))
           (do (set! self.was-playing playing)
+              (when (not playing)
+                (do (set! self.hit-play -1)
+                    (set! self.hit-slice -1)
+                    (clear-chop-scrub! self)))
               (play/on-play-edge! self playing)))
         (tick-keys! self dt)
         (when playing (do (tick-positions! self) (play/tick-sections! self)))
@@ -426,6 +508,8 @@
               (when (and (>= overlay-timer 2.5) (not (= self.overlay "")))
                 (set! self.overlay ""))))
         (or building springing playing (= self.press 1) fx-building (= self.mode :push)
+            ;; Stay up until a pending Hit projection is written.
+            (and (play/hits-dirty?) (rig/rig-tracks-ready? self))
             (not (empty? (keys-held)))
             (not (empty? wave-pending))
             (< overlay-timer 3))))))
@@ -479,6 +563,20 @@
           ((and pressed (= key "l")) (do (play/toggle-playhead-loop! self pressed) true))
           ((and pressed (= key "f")) (do (star-card! self pressed) true))
           ((= key "ESC") (do (set! self.pressed-card nil) (set! self.expanded nil) true))
+          ;; When expanded in Hit mode, 1..8 play & stamp chops A..H, BS/Delete
+          ;; clears the selected step to a rest, and Left/Right walks steps.
+          ((and self.expanded (not pressed) (play/hit-on? (play/card-of self self.expanded))
+                (or (= key "BS") (= key "Delete")))
+           (do (play/clear-hit-step! self self.expanded self.hit-slot) true))
+          ((and self.expanded (not pressed) (play/hit-on? (play/card-of self self.expanded))
+                (or (= key "LEFT") (= key "RIGHT")))
+           (let ((h (play/hit-of (play/card-of self self.expanded)))
+                 (d (if (= key "LEFT") -1 1)))
+             (do (set! self.hit-slot (mod (+ (max 0 (round self.hit-slot)) d h.len) (max 1 h.len)))
+                 true)))
+          ((and self.expanded (not pressed) (play/hit-on? (play/card-of self self.expanded))
+                (>= (digit-section key) 0) (< (digit-section key) 8))
+           (do (hit-trigger-chop! self self.expanded (digit-section key)) true))
           (shuffle (do (play/shuffle! self shuffle) true))
           ((= key "r") (do (toggle-reverse! self) true))
           ((or (= key "z") (= key "x") (= key "c") (= key "v")
@@ -626,48 +724,97 @@
       (nth secs idx)
       (play/ui-shown-section self c c.active))))
 
+;; 16 distinct chop colors (shared between zoomed waveform slices and bricks).
+(def chop-rgbs
+  (list (list 0.90 0.28 0.30) (list 0.97 0.42 0.08) (list 0.90 0.63 0.00) (list 0.19 0.64 0.42)
+        (list 0.00 0.64 0.78) (list 0.23 0.51 0.96) (list 0.55 0.36 0.96) (list 0.85 0.27 0.94)
+        (list 0.94 0.27 0.27) (list 0.98 0.57 0.24) (list 0.92 0.70 0.03) (list 0.06 0.73 0.51)
+        (list 0.02 0.71 0.83) (list 0.39 0.40 0.95) (list 0.66 0.33 0.97) (list 0.93 0.28 0.60)))
+
+(def chop-letters
+  (list "A" "B" "C" "D" "E" "F" "G" "H" "I" "J" "K" "L" "M" "N" "O" "P"))
+
+(def chop-rgba (i a)
+  (let ((rgb (nth chop-rgbs (mod (max 0 (round i)) (len chop-rgbs)))))
+    (list 'rgba (nth rgb 0) (nth rgb 1) (nth rgb 2) a)))
+
+(def chop-letter (i)
+  (nth chop-letters (mod (max 0 (round i)) (len chop-letters))))
+
 (def card-wave (self c height &key (thumb false) (hash nil))
   ;; Stable key per card slot so swapping stems updates this waveform subtree in
   ;; place instead of creating a fresh subtree key on every quadrant crossing.
   ;; Playhead binds reactively via `#'self.pos-*` (GPU-only, zero rebuilds).
-  (subtree :key (str "spores-wave-" c.card "-" (if (= height :fill) "exp" "card") "-" thumb)
-    (let ((_wrev (play/ui-wave-rev))
-          (c (play/ui-card-of c.card))
-          (stems (play/ui-slot-stems c c.active))
-          (h (if hash hash (first stems)))
-          (buf (wave-of self h))
-          (dur (if buf (get buf :duration) 1)))
-      (if buf
-        (let ((secs (if thumb (list) (play/ui-slot-sections c c.active)))
-              (sec (if thumb nil (shown-section self c)))
-              (lp (if thumb nil (get c (if (= c.active :base) :base-loop :alt-loop))))
-              (sel-start (cond (lp (nth lp 0)) (sec sec.downbeat) (else 0)))
-              (sel-end (cond (lp (+ (nth lp 0) (nth lp 1))) (sec sec.loop-end) (thumb dur) (else 0))))
-          (waveform :debug-name (if thumb "spores-thumb-wave" (str "spores-wave-" (ss/card-label c.card)))
-            :width :fill :height height :header-height 0
-            :bg :transparent :background-color :transparent
-            :grid-major-color :transparent :grid-minor-color :transparent
-            :waveform-color (card-color c.card)
-            :inactive-waveform-color (if thumb (card-tint c.card 0.75) ink-faint)
-            :marker-color :border-active
-            :active-marker-color ink-dim
-            :playhead-color ink
-            :view-start 0 :view-duration dur
-            :selection-start sel-start
-            :selection-end sel-end
-            :slices (if thumb (list) (map |s| s.downbeat secs))
-            :slice-select (not thumb)
-            :slices-editable false
-            :playhead-time (if thumb -1 (card-pos-binding self c.card))
-            ;; Every segment is marked as a clickable slice region; clicking
-            ;; selects that segment (or toggles its 4-bar loop when already active).
-            :on-action (if thumb nil
-                         |e| (cond ((= e.type :select-slice) (play/set-section! self c.card e.index))
-                                   ((= e.type :set-cursor) (play/section-at-time! self c.card e.time))))
-            :buffer buf))
-        (box :width :fill :height height :corner-radius 4 :background-color well-bg
-          :h-align :center :v-align :center
-          (label (if thumb "" (if h "" "drop a song")) :font-size card-font :color ink-faint :bg :transparent :width 10 :h-align :center))))))
+  (let ((hit-zoom (and (= height :fill) (not thumb) (play/hit-on? c))))
+    (subtree :key (str "spores-wave-" c.card "-" (if (= height :fill) "exp" "card") "-" thumb "-" hit-zoom)
+      (let ((_wrev (play/ui-wave-rev))
+            (c (play/ui-card-of c.card))
+            (stems (play/ui-slot-stems c c.active))
+            (h (if hash hash (first stems)))
+            (buf (wave-of self h))
+            (dur (if buf (get buf :duration) 1)))
+        (if buf
+          (let ((secs (if thumb (list) (play/ui-slot-sections c c.active)))
+                (sec (if thumb nil (shown-section self c)))
+                (lp (if thumb nil (get c (if (= c.active :base) :base-loop :alt-loop))))
+                (sel-start (cond (lp (nth lp 0)) (sec sec.downbeat) (else 0)))
+                (sel-end (cond (lp (+ (nth lp 0) (nth lp 1))) (sec sec.loop-end) (thumb dur) (else dur))))
+            (if hit-zoom
+              (let ((info (play/hit-slice-times self c sel-start sel-end))
+                    (z0 (nth info 0))
+                    (z1 (nth info 1))
+                    (times (nth info 2))
+                    (n (len times))
+                    (cols (map |i| (chop-rgba i 1.0) (range 0 n)))
+                    (lbls (map |i| (chop-letter i) (range 0 n))))
+                (waveform :debug-name (str "spores-wave-" (ss/card-label c.card))
+                  :width :fill :height :fill :header-height 0
+                  :bg :transparent :background-color :transparent
+                  :grid-major-color :transparent :grid-minor-color :transparent
+                  :waveform-color (card-color c.card)
+                  :inactive-waveform-color ink-faint
+                  :marker-color :border-active
+                  :active-marker-color (card-color c.card)
+                  :playhead-color ink
+                  :view-start z0 :view-duration (max 0.05 (- z1 z0))
+                  :selection-start -1 :selection-end -1
+                  :slices times
+                  :slice-end z1
+                  :slice-colors cols
+                  :slice-labels lbls
+                  :active-slice #'self.hit-slice
+                  :playhead-slice false
+                  :slice-select true
+                  :slices-editable false
+                  :playhead-time -1
+                  :on-action |e| (when (= e.type :select-slice)
+                                   (hit-trigger-chop! self c.card e.index))
+                  :buffer buf))
+              (waveform :debug-name (if thumb "spores-thumb-wave" (str "spores-wave-" (ss/card-label c.card)))
+                :width :fill :height height :header-height 0
+                :bg :transparent :background-color :transparent
+                :grid-major-color :transparent :grid-minor-color :transparent
+                :waveform-color (card-color c.card)
+                :inactive-waveform-color (if thumb (card-tint c.card 0.75) ink-faint)
+                :marker-color :border-active
+                :active-marker-color ink-dim
+                :playhead-color ink
+                :view-start 0 :view-duration dur
+                :selection-start sel-start
+                :selection-end sel-end
+                :slices (if thumb (list) (map |s| s.downbeat secs))
+                :slice-select (not thumb)
+                :slices-editable false
+                :playhead-time (if thumb -1 (card-pos-binding self c.card))
+                ;; Every segment is marked as a clickable slice region; clicking
+                ;; selects that segment (or toggles its 4-bar loop when already active).
+                :on-action (if thumb nil
+                             |e| (cond ((= e.type :select-slice) (play/set-section! self c.card e.index))
+                                       ((= e.type :set-cursor) (play/section-at-time! self c.card e.time))))
+                :buffer buf)))
+          (box :width :fill :height height :corner-radius 4 :background-color well-bg
+            :h-align :center :v-align :center
+            (label (if thumb "" (if h "" "drop a song")) :font-size card-font :color ink-faint :bg :transparent :width 10 :h-align :center)))))))
 
 ;; Right-click context menu for an occupied stem slot inside any card.
 (def-kind slot-menu
@@ -1002,6 +1149,15 @@
       :step 1 :drag :relative :drag-step 12 :drag-snap 12 :drag-snap-origin auto :unit " st"
       :on-change |v| (set-to (round v)))))
 
+;; Hit mode: the card fires short slices of its section instead of looping it.
+(def hit-pill (self c &key (suffix nil))
+  (pill "Hit" (play/hit-on? c) (card-color c.card)
+        |e| (do (play/toggle-hit! self c.card)
+                (overlay! self (str (ss/card-label c.card) (if (play/hit-on? (play/card-of self c.card)) " · hit" " · loop")))
+                (instance-tick-wake self))
+        :width 3.0
+        :debug (str "spores-hit-" (if suffix (str suffix "-") "") (ss/card-label c.card))))
+
 (def card-title-row (self c)
   (let ((pressed (= self.pressed-card c.card))
         (open (= self.expanded c.card)))
@@ -1010,6 +1166,7 @@
       (label (ss/card-label c.card) :font-size card-font :bold true
         :color (if pressed (card-color c.card) ink) :bg :transparent :width 6.8)
       (box :flex 1)
+      (hit-pill self c)
       (transpose-control self c)
       (box :key (str "spores-card-menu-" c.card)
         :debug-name (str "spores-card-menu-" (ss/card-label c.card))
@@ -1202,6 +1359,141 @@
        (get (if self.push self.push (dict)) :latched)))
 
 
+;; One colored brick in the Hit sequence.
+(def hit-brick-tag (b)
+  (str (if b.rev "◀" "")
+       (if b.stutter "×2" "")
+       (if (> b.pitch 0) (str "+" b.pitch) (if (< b.pitch 0) (str b.pitch) ""))))
+
+(def hit-brick (self c h i)
+  (let ((b (nth h.steps i))
+        (sel (= (mod (max 0 (round self.hit-slot)) (max 1 h.len)) i))
+        (playing (= self.hit-play i))
+        (is-chop (= b.type "chop"))
+        (is-tie (= b.type "tie"))
+        (bg (if is-chop (chop-rgba b.pad (cond (playing 0.55) (sel 0.34) (else 0.22))) well-bg))
+        (bd (cond (sel ink)
+                  (playing (if is-chop (chop-rgba b.pad 1.0) ink-dim))
+                  (is-chop (chop-rgba b.pad 0.65))
+                  (else border-subtle)))
+        (fg (if is-chop '(rgba 0.98 0.98 1.0 0.98) ink-faint))
+        (tag-fg '(rgba 0.95 0.95 0.98 0.85))
+        (main (cond (is-chop (chop-letter b.pad)) (is-tie "→") (else "·")))
+        (tag (if is-chop (hit-brick-tag b) "")))
+    (box :key (str "spores-hit-brick-" c.card "-" i)
+      :debug-name (str "spores-hit-brick-" (ss/card-label c.card) "-" i)
+      :width 0 :flex 1 :height 1.7 :padding 0.35 :corner-radius 7
+      :background-color bg
+      :border-width (if sel 2 1) :border-color bd
+      :on-click |e| (do (set! self.hit-slot i)
+                        (when is-chop
+                          (do (set! self.hit-slice b.pad)
+                              (play/audition-hit-pad! self c.card b.pad :rev b.rev :pitch b.pitch))))
+      :on-right-click |e| (do (set! self.hit-slot i)
+                              (play/toggle-hit-step-type! self c.card i "rest"))
+      (h-stack :gap 0.2 :align :center :width :fill :height :fill
+        (label (str " " main) :font-size 9.5 :bold true :color fg :bg :transparent :width 0 :flex 1 :height :fill :v-align :center)
+        (when (> (len tag) 0)
+          (label (str tag " ") :font-size 7.8 :bold true :color tag-fg :bg :transparent :width 3.6 :height :fill :v-align :center :h-align :end))))))
+
+(def hit-bricks-row (self c)
+  (let ((h (play/hit-of c))
+        (n h.len)
+        (split (if (> n 8) (if (= n 12) 6 8) n)))
+    (if (<= n 8)
+      (apply h-stack :debug-name (str "spores-hit-bricks-" (ss/card-label c.card))
+        :gap 0.35 :align :center :width :fill :height 1.75
+        (map |i| (hit-brick self c h i) (range 0 n)))
+      (v-stack :debug-name (str "spores-hit-bricks-" (ss/card-label c.card))
+        :gap 0.3 :width :fill :height 3.8
+        (apply h-stack :gap 0.35 :align :center :width :fill :height 1.75
+          (map |i| (hit-brick self c h i) (range 0 split)))
+        (apply h-stack :gap 0.35 :align :center :width :fill :height 1.75
+          (map |i| (hit-brick self c h i) (range split n)))))))
+
+(def hit-row (self c)
+  (let ((lbl (ss/card-label c.card)))
+    (if (not (play/hit-on? c))
+      (h-stack :gap 0.45 :align :center :width :fill :height 1.3
+        (hit-pill self c :suffix "exp"))
+      (let ((h (play/hit-of c))
+            (slot (mod (max 0 (round self.hit-slot)) (max 1 h.len)))
+            (b (nth h.steps slot))
+            (acc (card-color c.card)))
+        (h-stack :gap 0.3 :align :center :width :fill :height 1.35
+          (hit-pill self c :suffix "exp")
+          (pill "Orb" self.hit-orb acc
+                |e| (do (set! self.hit-orb (not self.hit-orb))
+                        (when (not self.hit-orb) (clear-chop-scrub! self)))
+                :width 3.2 :debug (str "spores-hit-orb-" lbl))
+          (pill "● Punch" self.hit-punch '(rgba 0.90 0.25 0.28 1.0)
+                |e| (set! self.hit-punch (not self.hit-punch))
+                :width 5.6 :debug (str "spores-hit-punch-" lbl))
+          (dropdown :key (str "spores-hit-rate-" c.card)
+            :debug-name (str "spores-hit-rate-" lbl)
+            :options play/hit-rate-options
+            :value (play/hit-label :rate h.rate)
+            :width 5.8 :height 1.2 :font-size card-font
+            :on-change |v| (play/set-hit-rate-label! self c.card v))
+          (dropdown :key (str "spores-hit-len-" c.card)
+            :debug-name (str "spores-hit-len-" lbl)
+            :options play/hit-len-options
+            :value (play/hit-label :len h.len)
+            :width 8.2 :height 1.2 :font-size card-font
+            :on-change |v| (play/set-hit-len-label! self c.card v))
+          (dropdown :key (str "spores-hit-chops-" c.card)
+            :debug-name (str "spores-hit-chops-" lbl)
+            :options play/hit-chop-options
+            :value (play/hit-chop-label h)
+            :width 9.4 :height 1.2 :font-size card-font
+            :on-change |v| (play/set-hit-chop-label! self c.card v))
+          (number-picker :key (str "spores-hit-swing-" c.card)
+            :debug-name (str "spores-hit-swing-" lbl)
+            :width 4.8 :height 1.2 :font-size card-font
+            :value h.swing :min 50 :max 66 :decimals 0 :step 1 :unit "%"
+            :on-change |v| (play/set-hit-swing! self c.card (round v)))
+          (box :flex 1)
+          ;; Selected brick modifiers
+          (pill "·" (= b.type "rest") acc
+                |e| (play/toggle-hit-step-type! self c.card slot "rest")
+                :width 2.0 :debug (str "spores-hit-rest-" lbl))
+          (pill "→" (= b.type "tie") acc
+                |e| (play/toggle-hit-step-type! self c.card slot "tie")
+                :width 2.0 :debug (str "spores-hit-tie-" lbl))
+          (pill "◀" (and (= b.type "chop") b.rev) acc
+                |e| (play/toggle-hit-step-flag! self c.card slot :rev)
+                :width 2.0 :debug (str "spores-hit-rev-" lbl))
+          (pill "×2" (and (= b.type "chop") b.stutter) acc
+                |e| (play/toggle-hit-step-flag! self c.card slot :stutter)
+                :width 2.5 :debug (str "spores-hit-stutter-" lbl))
+          (pill "−" false acc
+                |e| (play/nudge-hit-step-pitch! self c.card slot -1)
+                :width 1.8 :debug (str "spores-hit-pitch-down-" lbl))
+          (label (if (> b.pitch 0) (str "+" b.pitch) (str b.pitch))
+            :font-size card-font :color ink-dim :bg :transparent :width 2.4 :h-align :center)
+          (pill "+" false acc
+                |e| (play/nudge-hit-step-pitch! self c.card slot 1)
+                :width 1.8 :debug (str "spores-hit-pitch-up-" lbl))
+          ;; Phrase moves
+          (pill "Deal" false acc
+                |e| (play/deal-hit-groove! self c.card)
+                :width 3.6 :debug (str "spores-hit-deal-" lbl))
+          (pill "~" false acc
+                |e| (play/mutate-hit-steps! self c.card)
+                :width 2.0 :debug (str "spores-hit-mutate-" lbl))
+          (pill "←" false acc
+                |e| (play/rotate-hit-steps! self c.card 1)
+                :width 2.0 :debug (str "spores-hit-rot-l-" lbl))
+          (pill "→" false acc
+                |e| (play/rotate-hit-steps! self c.card -1)
+                :width 2.0 :debug (str "spores-hit-rot-r-" lbl))
+          (pill "Flip" false acc
+                |e| (play/flip-hit-steps! self c.card)
+                :width 3.2 :debug (str "spores-hit-flip-" lbl))
+          (pill "Clr" false acc
+                |e| (play/clear-hit-steps! self c.card)
+                :width 2.8 :debug (str "spores-hit-clear-" lbl)))))))
+
 (def stem-card (self card)
   (let ((c (play/ui-card-of card))
         (open (= self.expanded card))
@@ -1267,9 +1559,13 @@
 (def expanded-card (self card)
   (let ((c (play/ui-card-of card))
         (song (play/ui-slot-song c c.active))
-        (secs (play/ui-slot-sections c c.active)))
+        (secs (play/ui-slot-sections c c.active))
+        (hit-on (play/hit-on? c))
+        (h (if hit-on (play/hit-of c) nil))
+        (tall (and hit-on (> h.len 8)))
+        (exp-h (cond (tall 15.8) (hit-on 13.8) (else 11.4))))
     (box :key "spores-expanded" :debug-name "spores-expanded"
-      :width :fill :height 10.6 :padding 0.65 :corner-radius (eseq.seq-core-state/radius 16)
+      :width :fill :height exp-h :padding 0.65 :corner-radius (eseq.seq-core-state/radius 16)
       :background-color panel
       :border-width 2 :border-color (card-tint card 0.65)
       (h-stack :gap 0.7 :width :fill :height :fill
@@ -1278,13 +1574,32 @@
             (box :width 0.35 :height 1.05 :corner-radius 2 :background-color (card-color card))
             (label (ss/card-label card) :font-size card-font :bold true :color ink :bg :transparent :width 6.8)
             (label (song-title-of self c) :font-size card-font :color ink-dim :bg :transparent :width 0 :flex 1 :truncate true)
+            (pill "‹" false (card-color card) |e| (play/step-section! self card -1)
+                  :width 1.6 :debug (str "spores-exp-sec-prev-" (ss/card-label card)))
             (subtree :key (str "spores-exp-sec-text-" card)
-              (label (section-text self (play/ui-card-of card)) :font-size card-font :color (card-color card) :bg :transparent :width 11 :h-align :end :truncate true))
+              (let ((c-live (play/ui-card-of card))
+                    (live-secs (play/ui-slot-sections c-live c-live.active))
+                    (cur-sec (shown-section self c-live))
+                    (sec-opt |s| (str (+ s.n 1) " " (if (and (string? s.label) (> (len s.label) 0)) s.label "seg"))))
+                (if (empty? live-secs)
+                  (label "—" :font-size card-font :color (card-color card) :bg :transparent :width 11 :h-align :center :truncate true)
+                  (dropdown :key (str "spores-exp-sec-dd-" card)
+                    :debug-name (str "spores-exp-sec-dd-" (ss/card-label card))
+                    :options (map sec-opt live-secs)
+                    :value (if cur-sec (sec-opt cur-sec) (sec-opt (first live-secs)))
+                    :width 12.5 :height 1.2 :font-size card-font
+                    :text-color (card-color card)
+                    :on-change |v| (let ((hit (first (filter |s| (= (sec-opt s) v) live-secs))))
+                                     (when hit (play/set-section! self card hit.n)))))))
+            (pill "›" false (card-color card) |e| (play/step-section! self card 1)
+                  :width 1.6 :debug (str "spores-exp-sec-next-" (ss/card-label card)))
             (button "×" :debug-name "spores-expanded-close" :width 2.0 :height 1.2 :font-size card-font
               :on-click |e| (set! self.expanded nil)))
-          (box :width :fill :flex 1 :corner-radius 10 :background-color well-bg
+          (box :width :fill :height 4.8 :corner-radius 10 :background-color well-bg
             :border-width 1 :border-color border-subtle :padding 0.1
             (card-wave self c :fill))
+          (when hit-on (hit-bricks-row self c))
+          (hit-row self c)
           (h-stack :gap 0.45 :align :center :width :fill :height 1.3
             (warp-pills self c)
             (warp-mode-pills self c)
@@ -1378,6 +1693,7 @@
     ((= self.mode :pick) (str "pick " (ss/card-label self.mode-card) " · NW NE SW SE"))
     ((= self.mode :fade) (str "crossfade " (ss/card-label self.mode-card) " · drag sideways"))
     ((= self.mode :warp) (str "warp " (ss/card-label self.mode-card) " · drag up / down  ¼x ½x 1x 2x 4x"))
+    ((= self.mode :chop) (str (ss/card-label self.mode-card) (if self.hit-punch " · punch" "")))
     ((= self.mode :push)
      (let ((ms (fx/engaged-moves self)))
        (str (join-with " + " (map |m| m.label ms)) " · "
@@ -2022,7 +2338,12 @@
       (sdf/fill (sdf/translate 0.52 0.48 (sdf/rounded-rect 0.36 0.4 0.08)) ink))))
 
 (def-kind spores
-  :document ()
+  ;; Hit mode (docs/audio-slice-events-spec.md §6): the generator fires
+  ;; slices of each card listed in `hits`, which play/sync-hits! writes.
+  :generator (:resolution :16
+              :requires (alez.spores.hits)
+              :tick (alez.spores.hits/hit-tick self))
+  :document ((hits (list)))
   :state ((orb-x 0) (orb-y 0) (press-x 0) (press-y 0) (press 0)
           (grab-x 0) (grab-y 0) (pin-x 0) (pin-y 0) (pin 0) (vel-x 0) (vel-y 0)
           (session :any :default nil)
@@ -2030,6 +2351,7 @@
           (was-playing false)
           (mode :fx) (mode-card :any :default nil) (last-pick -1) (fade-start -1) (release-guard 0)
           (pressed-card :any :default nil) (expanded :any :default nil)
+          (hit-slot 0) (hit-punch true) (hit-orb true) (hit-play -1) (hit-slice -1)
           (overlay "") (overlay-age 9)
           (pos-rhythm -1) (pos-vocals -1) (pos-synths -1)
           (sec-rhythm -1) (sec-vocals -1) (sec-synths -1)

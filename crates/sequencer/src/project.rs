@@ -1974,6 +1974,70 @@ pub struct ProjectInstances {
     /// with it, in the same undo step. Keyed by instance id; saved.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub owned: BTreeMap<u64, ProjectInstanceResources>,
+    /// The slice voice pool and its combos (docs/voice-pool-spec.md):
+    /// structure edited, undone and saved with the instances, since an
+    /// instance usually owns the pool's tracks and the combos' buses.
+    #[serde(default, skip_serializing_if = "ProjectVoicePool::is_empty")]
+    pub voice_pool: ProjectVoicePool,
+}
+
+/// The project's slice voice pool: hidden audio tracks handed out to the
+/// chops of combos, and the combos with their submix buses. Which voice
+/// plays what is playback state and not saved. Each combo's strips, and the
+/// chops and combos saved as values (docs/combo-values-spec.md), are.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProjectVoicePool {
+    /// The pool's audio tracks (stable `TrackId`s), in voice order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voices: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub combos: Vec<ProjectCombo>,
+    /// Next combo id to hand out (ids are never reused).
+    #[serde(default)]
+    pub next_combo_id: u64,
+    /// "quietest" to steal the quietest one-shot; anything else, the oldest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub steal: String,
+    /// The chops and combos saved as values, and their names.
+    #[serde(default, skip_serializing_if = "crate::combo_values::ComboLibrary::is_empty")]
+    pub values: crate::combo_values::ComboLibrary,
+}
+
+impl ProjectVoicePool {
+    pub fn is_empty(&self) -> bool {
+        self.voices.is_empty()
+            && self.combos.is_empty()
+            && self.next_combo_id == 0
+            && self.steal.is_empty()
+            && self.values.is_empty()
+    }
+}
+
+/// A combo: chops that play together through one submix bus.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectCombo {
+    pub id: u64,
+    pub name: String,
+    /// The `BusId` of its submix bus.
+    pub bus: u64,
+    /// The strips set on its chops (`combo-voice-set!` from the UI, a
+    /// recall), by voice key. A chop with none has the default strip.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strips: Vec<ProjectComboStrip>,
+    /// The saved value it was last recalled from or saved as: a reference
+    /// (a name, or `#hash`), never a copy of the value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// The saved strip of one chop of a combo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectComboStrip {
+    pub voice: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mute: bool,
+    /// Fader position 0..1.
+    pub level: f32,
 }
 
 /// Tracks (stable `TrackId`s) and buses (`BusId`s) one instance owns.
@@ -1993,7 +2057,10 @@ impl ProjectInstanceResources {
 
 impl PartialEq for ProjectInstances {
     fn eq(&self, other: &Self) -> bool {
-        self.list == other.list && self.next_id == other.next_id && self.owned == other.owned
+        self.list == other.list
+            && self.next_id == other.next_id
+            && self.owned == other.owned
+            && self.voice_pool == other.voice_pool
     }
 }
 
@@ -2006,7 +2073,7 @@ impl ProjectInstances {
     /// was, `next_id` is saved even with an empty list, so a reload never
     /// hands a deleted instance's id out again.
     pub fn is_unused(&self) -> bool {
-        self.list.is_empty() && self.next_id <= 1 && self.owned.is_empty()
+        self.list.is_empty() && self.next_id <= 1 && self.owned.is_empty() && self.voice_pool.is_empty()
     }
 
     pub fn get(&self, id: u64) -> Option<&ProjectInstance> {

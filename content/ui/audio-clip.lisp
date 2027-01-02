@@ -1685,6 +1685,10 @@
             ;; see where Cmd+Shift+V / Paste Mix will land.
             :cursor-time (when (= audio-clip.view-clip c.id) audio-clip.cursor)
             :playhead-time (if r nil #'t.shown-session-position)
+            :slice-playhead-time (if r -1 #'t.shown-slice-position)
+            :slice-playhead-start (if r -1 #'t.shown-slice-start)
+            :slice-playhead-end (if r -1 #'t.shown-slice-end)
+            :slice-playhead-rate (if r 1 #'t.shown-slice-rate)
             ;; Only while the song plays, and only while it is inside this
             ;; region. loop-start/-end are 0 when it does not loop, which
             ;; the widget reads as no loop.

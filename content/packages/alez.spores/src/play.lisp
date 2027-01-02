@@ -21,6 +21,8 @@
 ;;   (dict :card :rhythm :options (…) :alt -1 :active :base :xfade 0
 ;;         :base-sec n :alt-sec n :base-loop nil :alt-loop nil
 ;;         :transpose 0 :gain 1 :quantize true :mute false)
+;; :hit, when a card has one, is its Hit mode (hit-of): (dict :on :every
+;; :len :chance :pick :held).
 ;; :alt is the option the alt slot plays (-1: none); :base-loop / :alt-loop
 ;; holds a narrowed custom loop (start len) in seconds when toggled on.
 
@@ -29,6 +31,7 @@
 (import eseq.kinds :refer (transport))
 (import alez.spores.session :as ss)
 (import alez.spores.rig :as rig)
+(import eseq.chop :as chop)
 
 (export empty-session song-of card-of card-index card-slot card-base-slot
         slot-active? occupied-slots first-other-slot option-song ui-option-song
@@ -42,9 +45,18 @@
         repitch? toggle-repitch! set-bpm! sync-repitch-bpm! varispeed-semitones
         encode-session decode-saved-row reset-launch-memo!
         add-song! add-song-to-card! move-slot! remove-card-slot! remove-song! set-base!
+        release-orphan-clips! live-clip-sources
         choose-option! shuffle! set-section! section-at-time! step-section!
         set-tape-speed! tape-of toggle-loop! set-loop! card-loop-lengths card-loop-index card-loop-label toggle-playhead-loop! loop-at-playhead! set-card-loop-length! stars refresh-stars! star-record starred? toggle-star! recall-star! star-card set-warp! set-transpose! set-fader! set-xfade! set-quantize! toggle-mute!
-        start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections! slot-semitones slot-warp slot-clips
+        hit-of hit-on? set-hit! toggle-hit! cycle-hit-rate! cycle-hit-len! cycle-hit-chops! set-hit-swing!
+        hit-rates hit-lens hit-chop-modes hit-rate-options hit-len-options hit-chop-options
+        set-hit-rate-label! set-hit-len-label! set-hit-chop-label!
+        hit-label hit-chop-label sync-hits!
+        hit-slice-times hit-play-slot hit-quantized-slot audition-hit-pad!
+        hit-scrub-of set-hit-scrub! hit-active-pad
+        stamp-hit-pad! clear-hit-step! toggle-hit-step-type! toggle-hit-step-flag! nudge-hit-step-pitch!
+        deal-hit-groove! mutate-hit-steps! rotate-hit-steps! flip-hit-steps! clear-hit-steps!
+        hits-dirty? start-all! apply-gains! on-play-edge! slot-position playing-section shown-section tick-sections! slot-semitones slot-warp slot-clips
         card-tick-state
         analysis-cache load-song)
 
@@ -109,6 +121,10 @@
           (vocals :any :default nil)
           (synths :any :default nil)
           (wave-rev 0)))
+
+;; Whether the session moved since `sync-hits!` last projected the cards in
+;; Hit mode into the instance's document.
+(def hits-dirty true)
 
 ;; Non-reactive mirrors of `self.session :clips` as O(1) hash maps so hot
 ;; 60 Hz ticks (`tick-positions!`, `tick-sections!`) and read-only view helpers
@@ -181,8 +197,21 @@
         (when (not (= spores-ui.vocals v)) (set! spores-ui.vocals v))
         (when (not (= spores-ui.synths sy)) (set! spores-ui.synths sy)))))
 
+;; Whether the instance's Hit projection (`self.hits`) can be stale after a
+;; session edit: a card is in Hit mode, or one still is in the projection.
+(def hits-in-play? (self s)
+  (or (not (empty? self.hits))
+      (and (map? s) (list? (get s :cards))
+           (not (empty? (filter |c| (and (map? c) (map? (get c :hit)) (= (get (get c :hit) :on) true))
+                                (get s :cards)))))))
+
+;; The tick re-projects the hits (sync-hits!), and it sleeps while nothing
+;; moves: an edit made while stopped wakes it, so Play never starts on the
+;; section or transpose from before the edit.
 (def set-session! (self s)
   (do (set! self.session s)
+      (set! hits-dirty true)
+      (when (hits-in-play? self s) (instance-tick-wake self))
       (sync-ui-session! s)))
 
 (def bump-wave-rev! ()
@@ -457,11 +486,13 @@
 (def sr-cache (dict))
 
 (def sample-rate-of (doc hash orig)
-  (if (and orig (string? hash))
+  (if (string? hash)
     (let ((hit (get sr-cache hash)))
       (if (number? hit)
         hit
-        (let ((buf (seq-sample-waveform (str "samples/" hash ".wav")))
+        (let ((buf (if orig
+                     (seq-sample-waveform (str "samples/" hash ".wav"))
+                     (seq-sample-waveform (str "samples/" hash ".wav") :async true)))
               (bsr (if (map? buf) (get buf :sample-rate) nil))
               (sr (if (and (number? bsr) (> bsr 0)) bsr (sr-of doc))))
           (do (when (and (number? bsr) (> bsr 0))
@@ -550,7 +581,7 @@
           (audio-clip-set! ti id
             :start spec.start
             :loop (list spec.loop-start spec.loop-end)
-            :looping true
+            :looping false
             :warp :beats
             :preserve preserve-transients
             :anchor spec.anchor
@@ -559,7 +590,7 @@
           (audio-clip-set! ti id
             :start spec.start
             :loop (list spec.loop-start spec.loop-end)
-            :looping true
+            :looping false
             :warp :complex
             :anchor spec.anchor
             :sample-bpm spec.sample-bpm
@@ -599,7 +630,9 @@
           start (range (+ (len used) 1))))
 
 ;; Populate every playable segment clip of one rig track in a single
-;; `(audio-clips ti)` pass and one batched `put-clip-ids!` session update.
+;; `(audio-clips ti)` pass and one batched `put-clip-ids!` session update,
+;; wiring each segment clip's engine-level `:follow` to the next segment
+;; (wrapping the last segment back to the first).
 (def populate-track-clips! (self role-idx ti song hash doc secs orig wm)
   (let ((items (if (empty? secs) (list nil) secs))
         (first-sec (first items)))
@@ -609,18 +642,36 @@
             (res (reduce |acc sec|
                    (let ((used (nth acc 0))
                          (added (nth acc 1))
+                         (ids (nth acc 2))
                          (key (clip-key role-idx hash sec))
                          (name (segment-clip-name song sec orig))
                          (saved (lookup-clip-id self key))
                          (slot-row (next-free-in used 0))
                          (existing (find-in-clips ti clips saved hash name slot-row)))
                      (if existing
-                       (list used (if (= saved existing) added (cons (list key existing) added)))
+                       (list used
+                             (if (= saved existing) added (cons (list key existing) added))
+                             (append ids (list (list existing false))))
                        (let ((id (create-segment-clip! ti song hash doc sec orig wm slot-row name)))
-                         (list (cons slot-row used) (cons (list key id) added)))))
-                   (list used0 (list))
-                   items)))
+                         (list (cons slot-row used)
+                               (cons (list key id) added)
+                               (append ids (list (list id true)))))))
+                   (list used0 (list) (list))
+                   items))
+            (entries (nth res 2))
+            (n (len entries)))
         (do (put-clip-ids! self (nth res 1))
+            (for-each |i|
+              (let ((cur-id (nth (nth entries i) 0))
+                    (created (nth (nth entries i) 1))
+                    (next-id (nth (nth entries (mod (+ i 1) n)) 0)))
+                (if created
+                  (audio-clip-set! ti cur-id :follow next-id)
+                  ;; Upgrade legacy clips saved before engine follow actions.
+                  (let ((clip (first (filter |x| (= x.id cur-id) clips))))
+                    (when (and clip (= (get clip :follow) nil))
+                      (audio-clip-set! ti cur-id :follow next-id :looping false)))))
+              (range n))
             (mark-slot-populated! role-idx hash orig))))))
 
 ;; Eagerly populate every playable segment clip of `(c, slot)`'s current
@@ -640,6 +691,400 @@
                       (when (and t hash)
                         (populate-track-clips! self role-idx t.index song hash doc secs orig wm)))
                 (slot-track-offsets c.card)))))
+
+;; ── Hit mode ──────────────────────────────────────────────────────────────
+
+;; A card in Hit mode stops looping its section and steps through a sequence
+;; of chops cut from that section:
+;;   :rate        sixteenths per brick (1 = 1/16, 2 = 1/8, 4 = 1/4)
+;;   :len         pattern length in bricks (4, 6, 8, 12, 16)
+;;   :chops       chop bank size (8 or 16)
+;;   :slice-mode  "grid" (equal cuts) or "onsets" (detected transients)
+;;   :swing       50..66 percent (50 = straight)
+;;   :steps       list of brick dicts (:type "chop"|"rest"|"tie", :pad, :rev, :stutter, :pitch)
+(def hit-rates (list 1 2 4))
+(def hit-lens (list 4 6 8 12 16))
+(def hit-chop-modes
+  (list (list 8 "grid") (list 16 "grid") (list 8 "onsets") (list 16 "onsets")))
+
+(def hit-step-brick (pad)
+  (dict :type "chop" :pad pad :rev false :stutter false :pitch 0))
+
+(def normalize-hit-step (b chops)
+  (if (not (map? b))
+    (hit-step-brick 0)
+    (let ((t (get b :type))
+          (kind (cond ((= t "rest") "rest") ((= t "tie") "tie") (else "chop")))
+          (p (ss/num-or (get b :pad) 0)))
+      (dict :type kind
+            :pad (chop/chop-wrap p (max 1 chops))
+            :rev (= (get b :rev) true)
+            :stutter (= (get b :stutter) true)
+            :pitch (clamp (round (ss/num-or (get b :pitch) 0)) -12 12)))))
+
+(def default-hit-steps (n chops)
+  (map |i| (hit-step-brick (mod i (max 1 chops))) (range 0 (max 1 n))))
+
+(def pad-hit-steps (steps target chops)
+  (let ((norm (if (list? steps) (map |b| (normalize-hit-step b chops) steps) (list)))
+        (have (len norm)))
+    (if (>= have target)
+      norm
+      (append norm (map |i| (hit-step-brick (mod i (max 1 chops))) (range have target))))))
+
+(def hit-of (c)
+  (let ((h (if (map? c) (get c :hit) nil))
+        (g |k d| (let ((v (if (map? h) (get h k) nil))) (if (= v nil) d v)))
+        (rate (let ((r (round (ss/num-or (g :rate 2) 2)))) (if (or (= r 1) (= r 2) (= r 4)) r 2)))
+        (n (let ((l (round (ss/num-or (g :len 8) 8)))) (if (or (= l 4) (= l 6) (= l 8) (= l 12) (= l 16)) l 8)))
+        (chops (if (= (round (ss/num-or (g :chops 8) 8)) 16) 16 8))
+        (mode (if (= (g :slice-mode "grid") "onsets") "onsets" "grid"))
+        (swing (clamp (round (ss/num-or (g :swing 57) 57)) 50 66))
+        (raw-steps (g :steps nil))
+        (steps (if (and (list? raw-steps) (not (empty? raw-steps)))
+                 (pad-hit-steps raw-steps (max 16 n) chops)
+                 (default-hit-steps 16 chops))))
+    (dict :on (= (g :on false) true)
+          :rate rate :len n :chops chops :slice-mode mode :swing swing
+          :steps steps)))
+
+(def hit-on? (c) (get (hit-of c) :on))
+
+(def hits-dirty? () hits-dirty)
+
+(def hit-label (key v)
+  (cond ((= key :rate) (cond ((= v 1) "1/16") ((= v 2) "1/8") (else "1/4")))
+        ((= key :len) (str v " steps"))
+        ((= key :swing) (str (round v) "%"))
+        (else (str v))))
+
+(def hit-chop-label (h)
+  (str h.chops " " h.slice-mode))
+
+(def hit-rate-options (map |v| (hit-label :rate v) hit-rates))
+(def hit-len-options (map |v| (hit-label :len v) hit-lens))
+(def hit-chop-options (map |m| (str (nth m 0) " " (nth m 1)) hit-chop-modes))
+
+(def set-hit-rate-label! (self card lbl)
+  (let ((hit (first (filter |v| (= (hit-label :rate v) lbl) hit-rates))))
+    (when hit (set-hit! self card :rate hit))))
+
+(def set-hit-len-label! (self card lbl)
+  (let ((hit (first (filter |v| (= (hit-label :len v) lbl) hit-lens))))
+    (when hit (set-hit! self card :len hit))))
+
+(def set-hit-chop-label! (self card lbl)
+  (let ((hit (first (filter |m| (= (str (nth m 0) " " (nth m 1)) lbl) hit-chop-modes))))
+    (when hit
+      (let ((c (card-of self card))
+            (h (hit-of c))
+            (c2 (merge c :hit (hit-of (dict :hit (merge h :chops (nth hit 0) :slice-mode (nth hit 1)))))))
+        (do (put-card! self c2)
+            (sync-hits! self))))))
+
+;; Deterministic-friendly LCG seeded from wall-clock ms for Deal / Mutate.
+(def hit-rng-seed 1337)
+
+(def hit-rand-int (bound)
+  (let ((seed (mod (+ (* (+ hit-rng-seed (mod (round (now-ms)) 65521)) 1103515245) 12345) 2147483647)))
+    (do (set! hit-rng-seed seed)
+        (if (<= bound 1) 0 (mod (floor (/ seed 65536)) bound)))))
+
+;; Update one field of a card's Hit config; toggling :on stops/relaunches loops.
+(def set-hit! (self card key value)
+  (let ((c (card-of self card))
+        (h (hit-of c))
+        (h2 (merge h key value))
+        (c2 (merge c :hit (hit-of (dict :hit h2)))))
+    (do (if (= key :on) (refresh-card! self c2 nil) (put-card! self c2))
+        (sync-hits! self))))
+
+(def toggle-hit! (self card)
+  (set-hit! self card :on (not (hit-on? (card-of self card)))))
+
+(def cycle-in (choices cur)
+  (let ((at (reduce |acc i| (if (= (nth choices i) cur) i acc) -1 (range 0 (len choices)))))
+    (nth choices (mod (+ at 1) (len choices)))))
+
+(def cycle-hit-rate! (self card)
+  (set-hit! self card :rate (cycle-in hit-rates (get (hit-of (card-of self card)) :rate))))
+
+(def cycle-hit-len! (self card)
+  (set-hit! self card :len (cycle-in hit-lens (get (hit-of (card-of self card)) :len))))
+
+(def cycle-hit-chops! (self card)
+  (let ((c (card-of self card))
+        (h (hit-of c))
+        (next (cycle-in hit-chop-modes (list h.chops h.slice-mode)))
+        (c2 (merge c :hit (hit-of (dict :hit (merge h :chops (nth next 0) :slice-mode (nth next 1)))))))
+    (do (put-card! self c2)
+        (sync-hits! self))))
+
+(def set-hit-swing! (self card pct)
+  (set-hit! self card :swing (clamp (round pct) 50 66)))
+
+;; Update brick `slot` inside a card's Hit sequence.
+(def update-hit-steps! (self card f)
+  (let ((c (card-of self card))
+        (h (hit-of c))
+        (next-steps (f h)))
+    (set-hit! self card :steps next-steps)))
+
+(def stamp-hit-pad! (self card slot pad-idx)
+  (update-hit-steps! self card |h|
+    (let ((idx (chop/chop-wrap slot h.len)))
+      (set-nth h.steps idx (hit-step-brick (chop/chop-wrap pad-idx h.chops))))))
+
+(def clear-hit-step! (self card slot)
+  (update-hit-steps! self card |h|
+    (let ((idx (chop/chop-wrap slot h.len)))
+      (set-nth h.steps idx (dict :type "rest" :pad 0 :rev false :stutter false :pitch 0)))))
+
+(def toggle-hit-step-type! (self card slot target)
+  (update-hit-steps! self card |h|
+    (let ((idx (chop/chop-wrap slot h.len))
+          (cur (nth h.steps idx))
+          (next-type (if (= cur.type target) "chop" target)))
+      (set-nth h.steps idx (merge cur :type next-type)))))
+
+(def toggle-hit-step-flag! (self card slot key)
+  (update-hit-steps! self card |h|
+    (let ((idx (chop/chop-wrap slot h.len))
+          (cur (nth h.steps idx)))
+      (set-nth h.steps idx (merge cur :type "chop" key (not (= (get cur key) true)))))))
+
+(def nudge-hit-step-pitch! (self card slot delta)
+  (update-hit-steps! self card |h|
+    (let ((idx (chop/chop-wrap slot h.len))
+          (cur (nth h.steps idx))
+          (next (clamp (+ cur.pitch delta) -12 12)))
+      (set-nth h.steps idx (merge cur :type "chop" :pitch next)))))
+
+;; Deal a musical groove biased toward 3-4 hero chops with repeats, ties & rests.
+(def deal-hit-groove! (self card)
+  (update-hit-steps! self card |h|
+    (let ((n h.len)
+          (ch h.chops)
+          (pool (list 0
+                      (hit-rand-int ch)
+                      (hit-rand-int ch)
+                      (hit-rand-int ch)))
+          (built (reduce |acc i|
+                   (let ((prev (if (empty? acc) nil (nth acc (- i 1))))
+                         (r (hit-rand-int 100))
+                         (brick
+                           (cond
+                             ((= i 0) (hit-step-brick (first pool)))
+                             ((< r 14) (dict :type "rest" :pad 0 :rev false :stutter false :pitch 0))
+                             ((and (< r 24) prev (= prev.type "chop"))
+                              (dict :type "tie" :pad 0 :rev false :stutter false :pitch 0))
+                             (else
+                               (let ((pad (if (and prev (= prev.type "chop") (< (hit-rand-int 100) 25))
+                                            prev.pad
+                                            (nth pool (hit-rand-int (len pool)))))
+                                     (rev (and (= i (- n 1)) (< (hit-rand-int 100) 45)))
+                                     (stut (< (hit-rand-int 100) 12)))
+                                 (dict :type "chop" :pad pad :rev rev :stutter stut :pitch 0))))))
+                     (append acc (list brick)))
+                   (list) (range 0 n))))
+      (pad-hit-steps built 16 ch))))
+
+;; Nudge one brick so a phrase evolves while keeping its hook.
+(def mutate-hit-steps! (self card)
+  (update-hit-steps! self card |h|
+    (let ((idx (hit-rand-int h.len))
+          (cur (nth h.steps idx))
+          (r (hit-rand-int 100))
+          (next (cond
+                  ((< r 50)
+                   (let ((d (if (= (hit-rand-int 2) 0) 1 -1)))
+                     (merge cur :type "chop" :pad (chop/chop-wrap (+ cur.pad d) h.chops))))
+                  ((< r 72)
+                   (merge cur :type (if (= cur.type "rest") "chop" "rest")))
+                  ((< r 88)
+                   (merge cur :type "chop" :rev (not cur.rev)))
+                  (else
+                   (merge cur :type "chop" :stutter (not cur.stutter))))))
+      (set-nth h.steps idx next))))
+
+(def rotate-hit-steps! (self card dir)
+  (update-hit-steps! self card |h|
+    (let ((n h.len)
+          (rot (map |i| (nth h.steps (chop/chop-wrap (+ i dir) n)) (range 0 n)))
+          (tail (map |i| (nth h.steps i) (range n (len h.steps)))))
+      (append rot tail))))
+
+(def flip-hit-steps! (self card)
+  (update-hit-steps! self card |h|
+    (let ((n h.len)
+          (rev (map |i| (nth h.steps (- (- n 1) i)) (range 0 n)))
+          (tail (map |i| (nth h.steps i) (range n (len h.steps)))))
+      (append rev tail))))
+
+(def clear-hit-steps! (self card)
+  (update-hit-steps! self card |h|
+    (let ((rest (dict :type "rest" :pad 0 :rev false :stutter false :pitch 0)))
+      (append (map |_| rest (range 0 h.len))
+              (map |i| (nth h.steps i) (range h.len (len h.steps)))))))
+
+;; Pick `count - 1` evenly spaced interior onset frames from `onsets`,
+;; or nil when too few onsets exist in the chop.
+(def pick-onset-cuts (onsets count)
+  (let ((m (len onsets))
+        (need (- count 1)))
+    (if (or (< need 1) (< m need))
+      nil
+      (map |k| (nth onsets (min (- m 1) (floor (/ (* (+ k 1) m) count)))) (range 0 need)))))
+
+;; Build a chop bank of `count` pads for one stem's section chop (`full`).
+(def chop-bank-for (full count mode)
+  (if (= mode "onsets")
+    (let ((cuts (pick-onset-cuts (audio-clip-onsets full.track full.clip) count)))
+      (if cuts (chop/chop-cuts full cuts) (chop/chop-split full count)))
+    (chop/chop-split full count)))
+
+;; The currently sounding brick index while transport plays (else -1).
+(def hit-play-slot (c)
+  (let ((b (audio-clip-clock-beat))
+        (h (hit-of c)))
+    (if (and h.on (number? b))
+      (chop/chop-wrap (floor (/ (* 4 b) (max 1 h.rate))) h.len)
+      -1)))
+
+;; The nearest quantized brick index right now (for live Punch-In recording).
+(def hit-quantized-slot (self card)
+  (let ((b (audio-clip-clock-beat))
+        (h (hit-of (card-of self card))))
+    (if (number? b)
+      (chop/chop-wrap (round (/ (* 4 b) (max 1 h.rate))) h.len)
+      0)))
+
+;; Zoomed segment waveform chop times: `(sel-start sel-end (t0 t1 ...))` in seconds.
+(def hit-slice-times (self c sel-start sel-end)
+  (let ((h (hit-of c))
+        (n h.chops)
+        (span (max 0.05 (- sel-end sel-start)))
+        (grid (map |i| (+ sel-start (* (/ i n) span)) (range 0 n))))
+    (if (not (= h.slice-mode "onsets"))
+      (list sel-start sel-end grid)
+      (let ((song (ui-slot-song c c.active))
+            (sec (ui-slot-section c c.active))
+            (stems (ui-slot-stems c c.active))
+            (role-idx (rig/slot-track c.card c.active 0))
+            (ti (rig/rig-track-index self role-idx))
+            (hash (if (> (len stems) 0) (first stems) nil))
+            (cid (if hash (lookup-cached-clip-id (clip-key role-idx hash sec)) nil))
+            (clips (if (and (>= ti 0) (number? cid)) (audio-clips ti) (list)))
+            (clip (first (filter |x| (= x.id cid) clips)))
+            (sr (if (and clip (number? (get clip :sample-rate)) (> (get clip :sample-rate) 0))
+                  (get clip :sample-rate)
+                  (if song (sample-rate-of (song-doc song.hash) hash (ui-slot-original? c c.active)) 44100)))
+            (onsets (if (and (>= ti 0) (number? cid)) (audio-clip-onsets ti cid) (list)))
+            (cuts (pick-onset-cuts onsets n)))
+        (if (and clip cuts)
+          (list sel-start sel-end
+                (cons sel-start (map |f| (/ (+ clip.start f) sr) cuts)))
+          (list sel-start sel-end grid))))))
+
+;; Immediately audition pad `pad-idx` of `card` across its active stem tracks.
+(def audition-hit-pad! (self card pad-idx &key (rev false) (pitch 0))
+  (let ((c (card-of self card))
+        (h (hit-of c))
+        (bpm (max 20 (ss/num-or transport.bpm 120)))
+        (dur-sec (* (/ 60 bpm) (* h.rate 0.25) 0.95))
+        (st (+ (slot-semitones self c c.active) pitch))
+        (pairs (slot-clips self c c.active)))
+    (for-each |p|
+      (let ((full (chop/clip-chop (nth p 0) (nth p 1))))
+        (when full
+          (let ((pads (chop-bank-for full h.chops h.slice-mode))
+                (pad (chop/chop-nth pads pad-idx)))
+            (when pad
+              (let ((span (if rev pad (chop/chop-sub full (- pad.offset full.offset) (- full.len (- pad.offset full.offset))))))
+                (audio-clip-audition-slice span.track span.clip
+                  :offset span.offset :len span.len :dur-sec dur-sec
+                  :rate (if rev -1 1) :pitch st))))))
+      pairs)))
+
+;; Transient live orb scrub pad per card (`dict` card -> pad-idx-or-nil).
+;; Kept out of `self.session` so gliding the orb never rebuilds the UI tree
+;; or dirties saved session state; only discrete chop crossings call `sync-hits!`.
+(def hit-scrub (dict))
+
+(def hit-scrub-of (card)
+  (let ((v (get hit-scrub card)))
+    (if (number? v) v nil)))
+
+(def set-hit-scrub! (self card pad)
+  (let ((cur (hit-scrub-of card))
+        (next (if (number? pad) (round pad) nil)))
+    (when (not (= cur next))
+      (do (set! hit-scrub (merge hit-scrub card next))
+          (sync-hits! self)))))
+
+;; The chop pad currently highlighted on `card`'s zoomed waveform: the orb's
+;; scrub pad while held, else the playing brick's pad while transport plays,
+;; else -1.
+(def hit-active-pad (c)
+  (let ((scrub (hit-scrub-of c.card)))
+    (if (number? scrub)
+      scrub
+      (let ((slot (hit-play-slot c)))
+        (if (< slot 0)
+          -1
+          (let ((h (hit-of c))
+                (b (nth h.steps slot)))
+            (if (and (map? b) (= b.type "chop"))
+              b.pad
+              ;; If this slot is a tie, walk backwards to the chop that owns it.
+              (if (and (map? b) (= b.type "tie"))
+                (reduce |acc k|
+                  (if (>= acc 0)
+                    acc
+                    (let ((prev (nth h.steps (chop/chop-wrap (- slot k) h.len))))
+                      (if (and (map? prev) (= prev.type "chop")) prev.pad -1)))
+                  -1 (range 1 h.len))
+                -1))))))))
+
+;; What the generator needs to fire a card's hits (alez.spores.hits): its
+;; settings, its steps, and one chop bank per stem track.
+(def hit-entry (self c)
+  (let ((h (hit-of c))
+        (scrub (hit-scrub-of c.card))
+        (banks (filter |x| (not (= x nil))
+                 (map |p|
+                   (let ((full (chop/clip-chop (nth p 0) (nth p 1))))
+                     (if full
+                       (dict :full full :pads (chop-bank-for full h.chops h.slice-mode))
+                       nil))
+                   (slot-clips self c c.active)))))
+    (dict :on h.on
+          :rate h.rate
+          :len h.len
+          :swing h.swing
+          :pitch (slot-semitones self c c.active)
+          :scrub scrub
+          :steps (map |i| (nth h.steps i) (range 0 h.len))
+          :banks banks)))
+
+;; Project the cards in Hit mode into the instance's document (`self.hits`),
+;; which its generator reads. Written only when it changed: a document edit
+;; is a project edit.
+;; Waits for the rig's tracks to be in place: a hit names the track it plays
+;; on. (Not for the whole rig: the tracks' effects and the orb's mapping
+;; come later and move no track.)
+(def sync-hits! (self)
+  (when (rig/rig-tracks-ready? self)
+    (let ((want (map |card| (hit-entry self (card-of self card))
+                     (filter |card| (hit-on? (card-of self card)) ss/cards))))
+      (do (set! hits-dirty false)
+          (when (not (= self.hits want)) (set! self.hits want))))))
+
+;; Load the audio of a slot's section clips (a launch would; a hit does not).
+(def preload-slot-clips! (self c slot)
+  (for-each |p| (let ((hit (first (filter |x| (= x.id (nth p 1)) (audio-clips (nth p 0))))))
+                  (when (and hit (string? hit.source)) (audio-clip-preload hit.source)))
+            (slot-clips self c slot)))
 
 ;; ── Launching ─────────────────────────────────────────────────────────────
 
@@ -726,6 +1171,13 @@
         (quant (if q q :bar))
         (in-phase (or force-in-phase (and (= q nil) (not (waits-for-bar? c))))))
     (when (and o song)
+      (if (hit-on? c)
+        ;; Hit mode: the section's clips stay in their slots for the
+        ;; generator to cut from, and nothing loops. No launch decodes the
+        ;; stems, so they are loaded here: the first hit sounds.
+        (do (populate-slot-clips! self c slot)
+            (preload-slot-clips! self c slot)
+            (stop-slot! self c slot :now))
       (do
         (populate-slot-clips! self c slot)
         (let ((beat (if (number? from-beat) from-beat (audio-clip-clock-beat))))
@@ -746,7 +1198,7 @@
                                (when (or st.clip st.armed-clip st.pending)
                                  (do (audio-clip-stop t.index :quantize quant)
                                      (forget-launch! t.index)))))))
-                    (slot-track-offsets c.card)))))))
+                    (slot-track-offsets c.card))))))))
 
 ;; The speed (pitch) each slot's tracks play at: the card's transpose plus,
 ;; for a song other than the base, the key match (getTransposeDiff).
@@ -919,26 +1371,30 @@
          (replaces-base
           (let ((c1 (merge c :options opts2 :active :base :xfade 0 :base-loop nil :base-sec -1))
                 (c2 (merge c1 :base-sec (default-sec self c1 :base -1))))
-            (refresh-card! self c2 nil beat)))
+            (do (restore-slot-loop! self c :base)
+                (refresh-card! self c2 nil beat))))
          (replaces-alt
           (let ((c1 (merge c :options opts2 :active :alt :xfade 1 :alt-loop nil :alt-sec -1))
                 (c2 (merge c1 :alt-sec (default-sec self c1 :alt -1))))
-            (refresh-card! self c2 nil beat)))
+            (do (restore-slot-loop! self c :alt)
+                (refresh-card! self c2 nil beat))))
          (else
           (do (put-card! self (merge c :options opts2))
               (choose-option! self card idx)))))
       (replaces-base
        (let ((c1 (merge c :options opts2 :base-loop nil :base-sec -1))
              (c2 (merge c1 :base-sec (default-sec self c1 :base -1))))
-         (if (slot-audible? c2 :base)
-           (refresh-card! self c2 nil beat)
-           (put-card! self c2))))
+         (do (restore-slot-loop! self c :base)
+             (if (slot-audible? c2 :base)
+               (refresh-card! self c2 nil beat)
+               (put-card! self c2)))))
       (replaces-alt
        (let ((c1 (merge c :options opts2 :alt-loop nil :alt-sec -1))
              (c2 (merge c1 :alt-sec (default-sec self c1 :alt -1))))
-         (if (slot-audible? c2 :alt)
-           (refresh-card! self c2 nil beat)
-           (put-card! self c2))))
+         (do (restore-slot-loop! self c :alt)
+             (if (slot-audible? c2 :alt)
+               (refresh-card! self c2 nil beat)
+               (put-card! self c2)))))
       (else
        (put-card! self (merge c :options opts2))))))
 
@@ -964,8 +1420,10 @@
                   :alt (if hit-alt -1 c.alt)
                   :alt-sec (if hit-alt -1 c.alt-sec)
                   :alt-loop (if hit-alt nil c.alt-loop))))
-        (cond
-          ((and (not base-was-audible) (not alt-was-audible))
+        (do (when hit-base (restore-slot-loop! self c :base))
+            (when hit-alt (restore-slot-loop! self c :alt))
+            (cond
+              ((and (not base-was-audible) (not alt-was-audible))
            (do (put-card! self c1)
                (when hit-base (stop-slot! self c1 :base :now))
                (when hit-alt (stop-slot! self c1 :alt :now))
@@ -1000,7 +1458,7 @@
                        (apply-gains! self c2)
                        (stop-slot! self c2 :base :now)
                        (stop-slot! self c2 :alt :now)
-                       true)))))))))))
+                       true))))))))))))
 
 (def song-referenced? (cards hash)
   (not (empty?
@@ -1037,6 +1495,51 @@
             (when base-changed
               (for-each |card| (apply-pitch! self (card-of self card)) ss/cards)))))))
 
+;; Every sample hash a card slot can still play: each option's stems and its
+;; song's own audio (the slot toggled to the original mix).
+(def live-clip-sources (self)
+  (reduce |acc c|
+    (reduce |a o|
+      (if (map? o)
+        (let ((song (option-song self o))
+              (stems (let ((st (get o :stems))) (if (list? st) st (list)))))
+          (append a (if song (cons song.hash stems) stems)))
+        a)
+      acc
+      (normalize-options-4 c.options))
+    (list)
+    (get (session-of self) :cards)))
+
+;; Delete the rig clips of stems no card slot holds any more, and forget
+;; their ids. A clip keeps its decoded stem in memory for as long as it
+;; exists (the host frees a source when its last clip goes), so without
+;; this every song ever dragged in stays resident after it is swapped out.
+;; Only clips Spores made (the session's :clips) are touched; a stem put
+;; back later gets fresh clips from `populate-slot-clips!`. Returns how
+;; many clips were deleted.
+(def release-orphan-clips! (self)
+  (if (not (rig/rig-tracks-ready? self))
+    0
+    (let ((live (live-clip-sources self))
+          (found (reduce |acc t|
+                   (reduce |a x| (merge a (str x.id) (list t.index x.source)) acc (audio-clips t.index))
+                   (dict)
+                   (rig/rig-tracks self)))
+          (orphan? (lambda (p)
+                     (let ((hit (get found (str (nth p 1)))))
+                       (and hit (empty? (filter |h| (= h (nth hit 1)) live))))))
+          (entries (filter |p| (and (list? p) (>= (len p) 2)) (session-clips self)))
+          (gone (filter orphan? entries)))
+      (if (empty? gone)
+        0
+        (let ((kept (filter |p| (not (orphan? p)) entries)))
+          (do (for-each |p| (audio-clip-delete! (nth (get found (str (nth p 1))) 0) (nth p 1)) gone)
+              (set! populated-slots (list))
+              (set! warp-cache (dict))
+              (rebuild-clip-indexes! kept)
+              (set! self.session (merge (session-of self) :clips kept))
+              (len gone)))))))
+
 ;; Add a song (hash) to the session and place its stem into ALL three cards
 ;; (used when dropping a song onto the Spore orb or activating from the sidebar).
 ;; Places into each card's next empty slot (or replaces slot 3 when full),
@@ -1059,7 +1562,8 @@
                          any))
                      false
                      ss/cards)))
-        added))))
+        (do (when added (release-orphan-clips! self))
+            added)))))
 
 ;; Add a song's stem ONLY to `card`:
 ;; - When `target-slot` is 0..3: place directly in that exact slot (replaces it
@@ -1081,6 +1585,7 @@
           (do (status "Spores: that song has no usable stem") false)
           (if (and (number? target-slot) (>= target-slot 0) (< target-slot 4))
             (do (place-option-in-card! self card opt target-slot false beat)
+                (release-orphan-clips! self)
                 true)
             (let ((existing (find-matching-slot c opt)))
               (if (>= existing 0)
@@ -1088,6 +1593,7 @@
                 (let ((empty (next-empty-slot c))
                       (slot-idx (if (= empty nil) 3 empty)))
                   (do (place-option-in-card! self card opt slot-idx true beat)
+                      (release-orphan-clips! self)
                       true))))))))))
 
 (def remap-swap (idx a b)
@@ -1127,6 +1633,7 @@
           (do (clear-card-slot! self src-card src-slot false)
               (place-option-in-card! self dst-card adapted target was-playing beat)
               (prune-unused-songs! self)
+              (release-orphan-clips! self)
               true))))))
 
 ;; Delete one slot from `card` (right-click -> Remove Stem), preserving
@@ -1134,7 +1641,7 @@
 ;; if no card references it anymore.
 (def remove-card-slot! (self card i)
   (let ((ok (clear-card-slot! self card i true)))
-    (do (when ok (prune-unused-songs! self))
+    (do (when ok (do (prune-unused-songs! self) (release-orphan-clips! self)))
         ok)))
 
 ;; Make song i the base: its tempo and key lead, the others refold.
@@ -1143,17 +1650,18 @@
 
 ;; After refolding tempos (set-base!), update any already-created segment
 ;; clips whose song's fold changed so their sample-bpm, warp markers and
-;; whole-bar loop match the new fold.
+;; segment bounds match the new fold without altering their `:looping` state.
 (def refold-track-clips! (self role-idx ti doc song hash secs orig)
   (let ((sr (sample-rate-of doc hash orig))
         (clips (audio-clips ti)))
     (for-each |sec|
-      (let ((cid (lookup-clip-id self (clip-key role-idx hash sec))))
-        (when (and (number? cid)
-                   (first (filter |x| (= x.id cid) clips)))
+      (let ((cid (lookup-clip-id self (clip-key role-idx hash sec)))
+            (hit (if (number? cid) (first (filter |x| (= x.id cid) clips)) nil)))
+        (when hit
           (let ((spec (segment-clip-spec doc song sec sr)))
             (audio-clip-set! ti cid
               :loop (list spec.loop-start spec.loop-end)
+              :looping (= (get hit :looping) true)
               :sample-bpm spec.sample-bpm
               :warp-marker-frames spec.markers))))
       secs)))
@@ -1221,7 +1729,8 @@
                              s2.cards)))
             (do (set-session! self (merge s2 :songs songs2 :base base2 :cards cards2))
                 (when base-changed
-                  (for-each |card| (apply-pitch! self (card-of self card)) ss/cards)))))))))
+                  (for-each |card| (apply-pitch! self (card-of self card)) ss/cards))
+                (release-orphan-clips! self))))))))
 
 ;; ── Cards ─────────────────────────────────────────────────────────────────
 
@@ -1260,7 +1769,8 @@
       ((= (slot-option c :base) nil)
        (let ((c2 (merge c :base-slot i :active :base :xfade 0 :base-loop nil :base-sec -1))
              (c3 (merge c2 :base-sec (default-sec self c2 :base -1))))
-         (do (put-card! self c3)
+         (do (restore-slot-loop! self c :base)
+             (put-card! self c3)
              (invalidate-warp-cache! card :base)
              (apply-gains! self c3)
              (apply-pitch! self c3)
@@ -1270,7 +1780,8 @@
       (else
         (let ((c2 (merge c :alt i :active :alt :xfade 1 :alt-loop nil :alt-sec -1))
               (c3 (merge c2 :alt-sec (default-sec self c2 :alt -1))))
-          (do (put-card! self c3)
+          (do (restore-slot-loop! self c :alt)
+              (put-card! self c3)
               (invalidate-warp-cache! card :alt)
               (apply-gains! self c3)
               (apply-pitch! self c3)
@@ -1288,25 +1799,49 @@
             (pos-hit (first (filter |k| (= (nth occ k) cur) (range (len occ)))))
             (pos (if (= pos-hit nil) 0 pos-hit))
             (next (nth occ (mod (+ pos 1) (len occ))))
-            (label (let ((sec (slot-section self c c.active))) (if sec sec.label ""))))
+            (label (let ((sec (or (playing-section self c c.active) (slot-section self c c.active))))
+                     (if sec sec.label ""))))
         (if (= next (card-base-slot c))
           (choose-option! self card next)
           (let ((c2 (merge c :alt next :active :alt :xfade 1 :alt-loop nil :alt-sec -1))
                 (secs (slot-sections self c2 :alt))
                 (same (first (filter |s| (= s.label label) secs)))
                 (n (if same same.n (default-sec self c2 :alt -1))))
-            (refresh-card! self (merge c2 :alt-sec n) nil)))))))
+            (do (restore-slot-loop! self c :alt)
+                (refresh-card! self (merge c2 :alt-sec n) nil))))))))
+
+;; Restore `(c, slot)`'s looped segment clip back to its full segment bounds
+;; with `:looping false` so engine follow actions resume whenever Loop is
+;; cleared or the user navigates away from a looped segment.
+(def restore-slot-loop! (self c slot)
+  (when (not (= (get c (slot-loop-key slot)) nil))
+    (let ((song (slot-song self c slot))
+          (doc (if song (song-doc song.hash) nil))
+          (orig (slot-original? self c slot))
+          (sr (sample-rate-of doc (if song song.hash nil) orig))
+          (sec (or (playing-section self c slot) (slot-section self c slot))))
+      (when (and song sec)
+        (let ((spec (segment-clip-spec doc song sec sr))
+              (c-sec (merge c (slot-sec-key slot) sec.n)))
+          (for-each |p| (audio-clip-set! (nth p 0) (nth p 1)
+                          :start spec.start
+                          :loop (list spec.loop-start spec.loop-end)
+                          :looping false)
+                    (slot-clips self c-sec slot)))))))
 
 ;; Jump the selected slot to section n (q/w/e + digit, or a click on the
 ;; waveform). Clicking the section that plays again toggles a tight 4-bar loop.
 (def set-section! (self card n)
   (let ((c (card-of self card))
         (slot c.active)
-        (secs (slot-sections self c slot)))
+        (secs (slot-sections self c slot))
+        (cur (or (playing-section self c slot) (slot-section self c slot)))
+        (cur-n (if cur cur.n (get c (slot-sec-key slot)))))
     (when (and (>= n 0) (< n (len secs)))
-      (if (and (= n (get c (slot-sec-key slot))) (= (get c (slot-loop-key slot)) nil))
+      (if (and (= n cur-n) (= (get c (slot-loop-key slot)) nil))
         (toggle-loop! self card)
-        (refresh-slot! self (merge c (slot-sec-key slot) n (slot-loop-key slot) nil) slot)))))
+        (do (restore-slot-loop! self c slot)
+            (refresh-slot! self (merge c (slot-sec-key slot) n (slot-loop-key slot) nil) slot))))))
 
 ;; A click on the card's waveform at `t` seconds of the slot's audio jumps to
 ;; the section under it (the same rules as set-section!).
@@ -1323,12 +1858,15 @@
 ;; Arrows step the active section (wrapping).
 (def step-section! (self card d)
   (let ((c (card-of self card)) (slot c.active)
-        (secs (slot-sections self c slot)) (n (get c (slot-sec-key slot))))
+        (secs (slot-sections self c slot))
+        (cur (or (playing-section self c slot) (slot-section self c slot)))
+        (n (if cur cur.n (get c (slot-sec-key slot)))))
     (when (> (len secs) 0)
       (let ((m (mod (+ (max n 0) d (len secs)) (len secs))))
-        (refresh-slot! self
-          (merge c (slot-sec-key slot) m (slot-loop-key slot) nil)
-          slot)))))
+        (do (restore-slot-loop! self c slot)
+            (refresh-slot! self
+              (merge c (slot-sec-key slot) m (slot-loop-key slot) nil)
+              slot))))))
 
 ;; A bar-aligned loop of `bars` transport bars inside `sec`, using the clip's
 ;; live warp markers (so ÷2 / ×2 and user marker edits stay bar-accurate).
@@ -1350,8 +1888,8 @@
         (list spec.loop-start (max (+ spec.loop-start 1) hi))))))
 
 ;; Narrow the active segment clip to a 4-bar loop (updating the clip itself,
-;; so Clip View's loop brace moves live), or restore its full bar-aligned
-;; segment loop.
+;; so Clip View's loop brace moves live), or restore its full unlooped
+;; segment so engine follow actions resume.
 (def toggle-loop! (self card)
   (let ((c (card-of self card)) (slot c.active)
         (lp (get c (slot-loop-key slot)))
@@ -1359,25 +1897,25 @@
         (doc (if song (song-doc song.hash) nil))
         (orig (slot-original? self c slot))
         (sr (sample-rate-of doc (if song song.hash nil) orig))
-        (sec (or (slot-section self c slot) (playing-section self c slot))))
+        (sec (or (playing-section self c slot) (slot-section self c slot))))
     (when (and song sec)
       (if lp
         (let ((spec (segment-clip-spec doc song sec sr))
-              (c2 (merge c (slot-loop-key slot) nil)))
+              (c2 (merge c (slot-sec-key slot) sec.n (slot-loop-key slot) nil)))
           (do (put-card! self c2)
               (for-each |p| (audio-clip-set! (nth p 0) (nth p 1)
                               :start spec.start
                               :loop (list spec.loop-start spec.loop-end)
-                              :looping true)
+                              :looping false)
                         (slot-clips self c2 slot))))
-        (let ((active-clips (slot-clips self c slot))
+        (let ((c-sec (merge c (slot-sec-key slot) sec.n))
+              (active-clips (slot-clips self c-sec slot))
               (first-pair (first active-clips))
               (ms (if first-pair (clip-markers (nth first-pair 0) (nth first-pair 1)) (list)))
               (frames (section-loop-frames doc song sec 4 ms sr))
               (lo (nth frames 0))
               (hi (nth frames 1))
-              (c2 (merge c (slot-sec-key slot) sec.n
-                           (slot-loop-key slot) (list (/ lo sr) (/ (- hi lo) sr)))))
+              (c2 (merge c-sec (slot-loop-key slot) (list (/ lo sr) (/ (- hi lo) sr)))))
           (do (put-card! self c2)
               (for-each |p| (audio-clip-set! (nth p 0) (nth p 1)
                               :start lo
@@ -1392,10 +1930,13 @@
         (doc (if song (song-doc song.hash) nil))
         (orig (slot-original? self c slot))
         (sr (sample-rate-of doc (if song song.hash nil) orig))
+        (sec (or (playing-section self c slot) (slot-section self c slot)))
         (dur (max 0.25 len))
         (lo (round (* (max 0 start) sr)))
         (hi (round (* (+ (max 0 start) dur) sr)))
-        (c2 (merge c (slot-loop-key slot) (list (max 0 start) dur))))
+        (c2 (merge c
+              (slot-sec-key slot) (if sec sec.n (get c (slot-sec-key slot)))
+              (slot-loop-key slot) (list (max 0 start) dur))))
     (when song
       (do (put-card! self c2)
           (for-each |p| (audio-clip-set! (nth p 0) (nth p 1)
@@ -1464,8 +2005,9 @@
         (sec (or (playing-section self c slot) (slot-section self c slot)))
         (pos (slot-position self c slot)))
     (when (and song sec)
-      (let ((spec (segment-clip-spec doc song sec sr))
-            (clips (slot-clips self c slot))
+      (let ((c-sec (merge c (slot-sec-key slot) sec.n))
+            (spec (segment-clip-spec doc song sec sr))
+            (clips (slot-clips self c-sec slot))
             (first-pair (first clips))
             (ms (if first-pair (clip-markers (nth first-pair 0) (nth first-pair 1)) (list)))
             (raw (if (number? pos) (round (* pos sr)) spec.loop-start))
@@ -1473,8 +2015,7 @@
             (frames (playhead-loop-frames spec ms pf (card-loop-beats c) sr song.bpm))
             (lo (nth frames 0))
             (hi (nth frames 1))
-            (c2 (merge c (slot-sec-key slot) sec.n
-                         (slot-loop-key slot) (list (/ lo sr) (/ (- hi lo) sr)))))
+            (c2 (merge c-sec (slot-loop-key slot) (list (/ lo sr) (/ (- hi lo) sr)))))
         (do (put-card! self c2)
             (for-each |p| (audio-clip-set! (nth p 0) (nth p 1)
                             :start lo
@@ -1560,7 +2101,8 @@
             (secs (slot-sections self c slot))
             (hit (first (filter |sec| (< (abs (- sec.downbeat rec.start)) 0.05) secs))))
         (do (when hit
-              (refresh-slot! self (merge c (slot-sec-key slot) hit.n (slot-loop-key slot) nil) slot))
+              (do (restore-slot-loop! self c slot)
+                  (refresh-slot! self (merge c (slot-sec-key slot) hit.n (slot-loop-key slot) nil) slot)))
             (when (and hit (number? (get rec :loop-start)) (number? (get rec :loop-len)))
               (set-loop! self card (get rec :loop-start) (get rec :loop-len)))
             (if hit true false))))))
@@ -1738,9 +2280,13 @@
             (origs (if now-orig
                      (cons song.hash (card-orig-songs c))
                      (filter |h| (not (= h song.hash)) (card-orig-songs c))))
-            (c2 (merge c :orig-songs origs))
+            (cur-sec (or (playing-section self c slot) (slot-section self c slot)))
+            (c2 (merge c
+                  :orig-songs origs
+                  (slot-sec-key slot) (if cur-sec cur-sec.n (get c (slot-sec-key slot)))))
             (lp (get c2 (slot-loop-key slot))))
-        (do (put-card! self c2)
+        (do (restore-slot-loop! self c slot)
+            (put-card! self c2)
             (populate-slot-clips! self c2 slot)
             (when (not (= (slot-warp self c2 slot) prev-w))
               (apply-slot-warp! self c2 slot prev-w))
@@ -1993,48 +2539,39 @@
 ;; Transport edges: Play starts every track's current clip from the top on
 ;; its own; the edge only brings gains and pitch up to date.
 (def on-play-edge! (self playing)
+  (do (set! hits-dirty true)
   (when playing
     (for-each |card| (let ((c (card-of self card)))
                        (do (apply-gains! self c) (apply-pitch! self c)))
-              ss/cards)))
+              ss/cards))))
 
-;; When Loop is off, queue the next segment on the bar as the active segment
-;; enters its final bar so playback flows naturally from segment to segment.
-(def advance-slot-if-ending! (self c slot)
-  (when (and (slot-audible? c slot) (= (get c (slot-loop-key slot)) nil))
+;; Mirror audio-thread follow transitions back into the card's section index
+;; and launch memo (O(1) per slot while the playing clip is unchanged).
+;; The audio engine itself drives all segment-to-segment follow transitions.
+(def sync-followed-slot! (self c slot)
+  (when (slot-audible? c slot)
     (let ((song (slot-song self c slot))
           (role-idx (rig/slot-track c.card slot 0))
           (ti (rig/rig-track-index self role-idx))
           (st (if (and song (>= ti 0)) (audio-clip-status ti) nil)))
-      (when (and st (not st.pending) (number? st.clip) (> st.sample-rate 0))
+      (when (and st (not st.pending) (number? st.clip))
         (let ((entry (slot-tick-entry self c slot role-idx song st.clip))
-              (cur (nth entry 1))
-              (w (nth entry 2))
-              (sbpm (nth entry 3))
-              (n-secs (nth entry 4)))
-          (when (and cur (> n-secs 1))
-            (let ((pos (/ st.position st.sample-rate))
-                  (bar-s (/ 240 (max 20 (* sbpm (ss/warp-ratio w))))))
-              ;; Fast check against cached segment end so `(audio-clips ti)`
-              ;; is only queried during the final ~1.25 bars of a segment.
-              (when (and (> (- pos cur.downbeat) (* 0.15 bar-s))
-                         (< (- cur.loop-end pos) (* 1.25 bar-s)))
-                (let ((clip (first (filter |x| (= x.id st.clip) (audio-clips ti))))
-                      (lp (if clip (get clip :loop) nil))
-                      (l-start (if (and (list? lp) (= (len lp) 2)) (/ (nth lp 0) st.sample-rate) cur.downbeat))
-                      (l-end (if (and (list? lp) (= (len lp) 2)) (/ (nth lp 1) st.sample-rate) cur.loop-end)))
-                  (when (and (> (- pos l-start) (* 0.15 bar-s))
-                             (< (- l-end pos) (* 0.75 bar-s)))
-                    (let ((next-n (mod (+ cur.n 1) n-secs))
-                          (c2 (merge c (slot-sec-key slot) next-n))
-                          (beat (audio-clip-clock-beat)))
-                      (do (put-card! self c2)
-                          (play-slot! self c2 slot :bar beat)))))))))))))
+              (cur (nth entry 1)))
+          (when (and cur (not (= cur.n (get c (slot-sec-key slot)))))
+            (let ((c2 (merge c (slot-sec-key slot) cur.n)))
+              (do (put-card! self c2)
+                  (for-each |k|
+                    (let ((tk (rig/rig-track-index self (rig/slot-track c.card slot k))))
+                      (when (>= tk 0)
+                        (let ((stk (audio-clip-status tk)))
+                          (when (number? stk.clip)
+                            (remember-launch! tk stk.clip stk.requested)))))
+                    (slot-track-offsets c.card))))))))))
 
 (def tick-sections! (self)
   (for-each |card| (let ((c (card-of self card)))
-                     (do (advance-slot-if-ending! self c :base)
-                         (advance-slot-if-ending! self c :alt)))
+                     (do (sync-followed-slot! self c :base)
+                         (sync-followed-slot! self c :alt)))
             ss/cards))
 
 ;; ── Project persistence (eseq.views/def-saved-state) ──────────────────────
@@ -2072,6 +2609,45 @@
           (if (string? (get o :song-hash)) (get o :song-hash) "")
           (if (get o :source-card) (get o :source-card) (ss/type-card (get o :type))))))
 
+;; A card's Hit mode as a saved row: (:hit2 on rate len chops slice-mode swing steps).
+(def encode-hit-step (b)
+  (list (if (string? b.type) b.type "chop")
+        (ss/num-or b.pad 0)
+        (if b.rev 1 0)
+        (if b.stutter 1 0)
+        (ss/num-or b.pitch 0)))
+
+(def decode-hit-step (row chops)
+  (if (and (list? row) (>= (len row) 5))
+    (normalize-hit-step
+      (dict :type (if (string? (nth row 0)) (nth row 0) "chop")
+            :pad (ss/num-or (nth row 1) 0)
+            :rev (decode-bool (nth row 2) false)
+            :stutter (decode-bool (nth row 3) false)
+            :pitch (ss/num-or (nth row 4) 0))
+      chops)
+    (hit-step-brick 0)))
+
+(def encode-hit (c)
+  (let ((h (hit-of c)))
+    (list :hit2 (if h.on 1 0) h.rate h.len h.chops h.slice-mode h.swing
+          (map encode-hit-step h.steps))))
+
+(def decode-hit (row)
+  (cond
+    ((and (list? row) (>= (len row) 8) (= (nth row 0) :hit2))
+     (let ((chops (if (= (ss/num-or (nth row 4) 8) 16) 16 8)))
+       (hit-of (dict :hit (dict :on (decode-bool (nth row 1) false)
+                                :rate (ss/num-or (nth row 2) 2)
+                                :len (ss/num-or (nth row 3) 8)
+                                :chops chops
+                                :slice-mode (if (string? (nth row 5)) (nth row 5) "grid")
+                                :swing (ss/num-or (nth row 6) 57)
+                                :steps (map |s| (decode-hit-step s chops) (decode-list (nth row 7))))))))
+    ((and (list? row) (>= (len row) 1))
+     (hit-of (dict :hit (dict :on (decode-bool (nth row 0) false)))))
+    (else (hit-of nil))))
+
 (def encode-card (c)
   (list (get c :card)
         (map encode-option (normalize-options-4 (get c :options)))
@@ -2088,7 +2664,8 @@
         (if (decode-bool (get c :quantize) true) 1 0)
         (if (decode-bool (get c :mute) false) 1 0)
         (card-warp-mode c)
-        (card-base-slot c)))
+        (card-base-slot c)
+        (encode-hit c)))
 
 (def encode-song (s)
   (list (if (string? (get s :hash)) (get s :hash) "")
@@ -2138,7 +2715,8 @@
         :quantize (decode-bool (nth row 12) true)
         :mute (decode-bool (nth row 13) false)
         :warp-mode (if (>= (len row) 15) (normalize-warp-mode (nth row 14)) :complex)
-        :base-slot (if (>= (len row) 16) (ss/num-or (nth row 15) 0) 0)))
+        :base-slot (if (>= (len row) 16) (ss/num-or (nth row 15) 0) 0)
+        :hit (decode-hit (if (>= (len row) 17) (nth row 16) nil))))
 
 (def decode-v1-song (row)
   (dict :hash (if (string? (nth row 0)) (nth row 0) "")
@@ -2196,7 +2774,8 @@
             :gain (ss/num-or (get raw :gain) 1)
             :quantize (decode-bool (get raw :quantize) true)
             :mute (decode-bool (get raw :mute) false)
-            :warp-mode (normalize-warp-mode (get raw :warp-mode))))))
+            :warp-mode (normalize-warp-mode (get raw :warp-mode))
+            :hit (hit-of raw)))))
 
 (def normalize-song (s)
   (if (map? s)

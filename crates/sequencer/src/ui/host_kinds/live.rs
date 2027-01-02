@@ -694,6 +694,9 @@ pub(super) fn live_value<S: KindStore>(
                 f::TRACK_PEAK_R => number(shared.borrow().peaks.get(track)?[1]),
                 f::TRACK_PAN => number(params.heard_pan()),
                 f::TRACK_SOLOED => Value::Bool(params.is_solo()),
+                f::TRACK_POOL_VOICE => {
+                    Value::Bool(sources.state.audio_player_slots().pool.is_voice_track(track))
+                }
                 f::TRACK_COLLAPSED => Value::Bool(
                     sources
                         .track_collapsed

@@ -389,6 +389,13 @@ pub enum ScheduledEventKind {
         rack_macro_values: [Option<f32>; crate::sequencer::RACK_MACRO_COUNT],
         rack_slot_params: ScheduledRackSlotParams,
     },
+    /// A slice of one of an audio track's clips (`seq-emit-slice`,
+    /// docs/audio-slice-events-spec.md). The track's region player starts
+    /// it on `slice.sample_time`, the event's own sample.
+    AudioSlice {
+        track: usize,
+        slice: crate::audio_track::SliceStart,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

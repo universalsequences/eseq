@@ -47,6 +47,9 @@ impl App {
     /// muted and no stale hold fires after a restart.
     pub fn drain_due_mixer_controls(&mut self, rendered_sample: u64) -> MixerControlDrainOutcome {
         let mut outcome = MixerControlDrainOutcome::default();
+        // The voice pool's routing and strips ride the same control pass:
+        // the event loop's frame and an export's block both come here.
+        self.sync_voice_pool(rendered_sample);
         if !self.state.is_playing() {
             self.state.scheduled_mixer_controls().clear();
             self.release_all_mixer_control_holds(&mut outcome);

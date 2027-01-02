@@ -241,6 +241,71 @@ fn the_clip_view_keeps_its_waveform_while_the_clip_plays() {
         .expect("the Beats grain control");
     eprintln!("CLIPVIEW preserve widget {preserve:?}");
     assert!(format!("{preserve:?}").contains("1/16"), "the grain shows 1/16");
+
+    // End-to-end slice playhead telemetry: pushing a real reverse slice into
+    // the audio graph node updates both Clip View's bindable `t.shown-slice-*`
+    // fields and the mixer clip cell's `cell.slicing`, and clearing on stop
+    // resets both.
+    let clip_id = clip as u64;
+    let pushed = h.app.state.audio_player_slots().push_slice(
+        t,
+        sequencer::audio_track::SliceStart {
+            sample_time: rendered as u64,
+            clip: clip_id,
+            start_frame: 12_000.0,
+            frames: 24_000.0,
+            limit_frame: 0.0,
+            max_host_frames: 0,
+            max_seconds: 0.0,
+            rate: -1.0,
+            gain: 1.0,
+            fade_in_seconds: 0.002,
+            fade_out_seconds: 0.002,
+            audition: false,
+            source_slot: 0,
+            cut: false,
+        },
+    );
+    assert!(pushed, "slice should enqueue onto audio track slot");
+    for _ in 0..4 {
+        pump.render(&mut out);
+        rendered += block;
+    }
+    h.tick();
+    let slice_pos = num(h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.shown-slice-position)")));
+    let slice_start = num(h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.shown-slice-start)")));
+    let slice_end = num(h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.shown-slice-end)")));
+    let slice_rate = num(h.eval(&format!("(let ((x (eseq.kinds/track {t}))) x.shown-slice-rate)")));
+    assert!((slice_start - 0.25).abs() < 0.01, "slice start ~0.25s: {slice_start}");
+    assert!((slice_end - 0.75).abs() < 0.01, "slice end ~0.75s: {slice_end}");
+    assert!(slice_pos > 0.25 && slice_pos < 0.75, "slice playhead inside span: {slice_pos}");
+    assert_eq!(slice_rate, -1.0, "reverse slice reports negative direction");
+    assert_eq!(
+        h.eval(&format!("(let ((x (eseq.kinds/track {t})) (c (first x.cells))) c.slicing)")),
+        Value::Bool(true),
+        "cell.slicing lights up for the clip sounded by slice voices"
+    );
+
+    h.eval("(seq-set-playing false)");
+    h.drain();
+    h.tick();
+    for _ in 0..4 {
+        pump.render(&mut out);
+    }
+    h.tick();
+    assert_eq!(
+        h.eval(&format!(
+            "(let ((x (eseq.kinds/track {t}))) \
+               (list x.shown-slice-position x.shown-slice-start x.shown-slice-end x.shown-slice-rate))"
+        )),
+        h.eval("(list -1 -1 -1 1)"),
+        "shown-slice-* resets once transport stops"
+    );
+    assert_eq!(
+        h.eval(&format!("(let ((x (eseq.kinds/track {t})) (c (first x.cells))) c.slicing)")),
+        Value::Bool(false),
+        "cell.slicing clears once transport stops"
+    );
 }
 
 /// An audio track's clip area is Ableton's slot list: a slot per scene, and

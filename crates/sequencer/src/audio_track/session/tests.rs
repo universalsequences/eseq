@@ -797,3 +797,204 @@ fn a_looping_clip_follows_the_song_transports_loop_wrap() {
     let bar = rig.index_at(12.0, 0);
     assert!((rig.out[bar + 300] - 400.0).abs() < 1e-2, "{}", rig.out[bar + 300]);
 }
+
+#[test]
+fn non_looping_clip_follows_to_next_clip_on_exact_end_beat_and_chains() {
+    // Two 2-beat segments (48_000 frames each at 120 BPM / 48 kHz) chained
+    // via follow_clip: clip 1 -> clip 2 -> clip 1.
+    let mut rig = Rig::new();
+    let pcm = ramp_pcm(200_000);
+    rig.source(1, Arc::clone(&pcm));
+    rig.source(2, pcm);
+    let clip1 = SessionLaunch {
+        start_frame: 0.0,
+        loop_window: (0.0, 48_000.0),
+        looping: false,
+        follow_clip: 2,
+        ..launch(1, 1)
+    };
+    let clip2 = SessionLaunch {
+        start_frame: 48_000.0,
+        loop_window: (48_000.0, 96_000.0),
+        looping: false,
+        follow_clip: 1,
+        ..launch(0, 2)
+    };
+    rig.playback.follow_clips = vec![SessionLaunch { token: 0, ..clip1 }, clip2];
+    rig.playback.launch = Some(clip1);
+    rig.play(0.0);
+
+    // Beat 1.0: still in clip 1.
+    rig.run_until_beat(1.0);
+    assert_eq!(rig.status.read().playing_clip, 1);
+
+    // Beat 2.5: followed seamlessly into clip 2 at exact boundary beat 2.0.
+    rig.run_until_beat(2.5);
+    let status = rig.status.read();
+    assert_eq!(status.playing_clip, 2);
+    assert_eq!(status.applied, 1, "follow keeps the external launch token");
+    assert!((status.boundary_beat - 2.0).abs() < 1e-6, "boundary {}", status.boundary_beat);
+    assert!((status.anchor_beat - 2.0).abs() < 1e-6, "anchor {}", status.anchor_beat);
+    let at_2_5 = rig.index_at(2.5, 0);
+    assert!((rig.out[at_2_5] - 60_000.0).abs() < 2.0, "clip 2 audio at beat 2.5: {}", rig.out[at_2_5]);
+
+    // Beat 4.5: clip 2 followed back into clip 1 at exact boundary beat 4.0.
+    rig.run_until_beat(4.5);
+    let status = rig.status.read();
+    assert_eq!(status.playing_clip, 1);
+    assert!((status.boundary_beat - 4.0).abs() < 1e-6, "boundary {}", status.boundary_beat);
+    assert!((status.anchor_beat - 4.0).abs() < 1e-6, "anchor {}", status.anchor_beat);
+    let at_4_5 = rig.index_at(4.5, 0);
+    assert!((rig.out[at_4_5] - 12_000.0).abs() < 2.0, "clip 1 audio at beat 4.5: {}", rig.out[at_4_5]);
+}
+
+#[test]
+fn looping_clip_ignores_follow_until_looping_turns_off_mid_pass() {
+    // Clip 1 is 2 beats (48_000 frames) with follow_clip = 2 and looping = true.
+    let mut rig = Rig::new();
+    let pcm = ramp_pcm(200_000);
+    rig.source(1, Arc::clone(&pcm));
+    rig.source(2, pcm);
+    let clip1_looping = SessionLaunch {
+        start_frame: 0.0,
+        loop_window: (0.0, 48_000.0),
+        looping: true,
+        follow_clip: 2,
+        ..launch(1, 1)
+    };
+    let clip2 = SessionLaunch {
+        start_frame: 48_000.0,
+        loop_window: (48_000.0, 96_000.0),
+        looping: false,
+        follow_clip: 1,
+        ..launch(0, 2)
+    };
+    rig.playback.follow_clips = vec![SessionLaunch { token: 0, looping: false, ..clip1_looping }, clip2];
+    rig.playback.launch = Some(clip1_looping);
+    rig.play(0.0);
+
+    // Run 2.5 passes (beat 5.0): must STILL be looping clip 1, not clip 2.
+    rig.run_until_beat(5.0);
+    assert_eq!(rig.status.read().playing_clip, 1);
+
+    // Turn looping OFF in place (legato, immediate) at beat 5.0 (halfway through pass 3):
+    // it must finish pass 3 (beat 5.0 -> 6.0) without jumping, then follow to clip 2 at beat 6.0!
+    rig.playback.launch = Some(SessionLaunch {
+        token: 2,
+        quantize: LaunchQuantize::Off,
+        legato: true,
+        looping: false,
+        ..clip1_looping
+    });
+    rig.run_until_beat(5.5);
+    assert_eq!(rig.status.read().playing_clip, 1, "still finishing pass 3 at beat 5.5");
+    let at_5_5 = rig.index_at(5.5, 0);
+    assert!((rig.out[at_5_5] - 36_000.0).abs() < 20.0, "plays second half of pass 3: {}", rig.out[at_5_5]);
+
+    rig.run_until_beat(6.5);
+    let status = rig.status.read();
+    assert_eq!(status.playing_clip, 2, "followed into clip 2 right when pass 3 finished");
+    assert!((status.boundary_beat - 6.0).abs() < 0.01, "followed at beat 6.0, got {}", status.boundary_beat);
+}
+
+#[test]
+fn clearing_narrowed_playhead_loop_continues_through_second_half_and_follows() {
+    // Full segment is 4 beats [0, 96_000). Start with a narrowed playhead loop
+    // on beats 1..2 [24_000, 48_000) with looping = true.
+    let mut rig = Rig::new();
+    let pcm = ramp_pcm(200_000);
+    rig.source(1, Arc::clone(&pcm));
+    rig.source(2, pcm);
+    let narrowed = SessionLaunch {
+        start_frame: 24_000.0,
+        loop_window: (24_000.0, 48_000.0),
+        looping: true,
+        follow_clip: 2,
+        ..launch(1, 1)
+    };
+    let clip2 = SessionLaunch {
+        start_frame: 96_000.0,
+        loop_window: (96_000.0, 144_000.0),
+        looping: false,
+        follow_clip: 1,
+        ..launch(0, 2)
+    };
+    rig.playback.follow_clips = vec![
+        SessionLaunch {
+            token: 0,
+            start_frame: 0.0,
+            loop_window: (0.0, 96_000.0),
+            looping: false,
+            follow_clip: 2,
+            ..launch(0, 1)
+        },
+        clip2,
+    ];
+    rig.playback.launch = Some(narrowed);
+    rig.play(0.0);
+
+    // Run 2.5 beats into the 1-beat narrowed loop -> currently at frame 36_000 (beat 1.5 of segment).
+    rig.run_until_beat(2.5);
+    assert_eq!(rig.status.read().playing_clip, 1);
+
+    // Clear the narrowed loop back to full segment [0, 96_000) with looping = false.
+    rig.playback.launch = Some(SessionLaunch {
+        token: 2,
+        quantize: LaunchQuantize::Off,
+        legato: true,
+        start_frame: 0.0,
+        loop_window: (0.0, 96_000.0),
+        looping: false,
+        follow_clip: 2,
+        ..launch(2, 1)
+    });
+    // 1.5 beats later (beat 4.0) we should be at frame 72_000 (the latter half of segment 1!).
+    rig.run_until_beat(4.1);
+    assert_eq!(rig.status.read().playing_clip, 1);
+    let at_4_0 = rig.index_at(4.0, 0);
+    assert!((rig.out[at_4_0] - 72_000.0).abs() < 30.0, "plays latter half of segment: {}", rig.out[at_4_0]);
+
+    // 1.5 beats after that (beat 5.5 -> 0.5 beats past the segment's end at beat 5.0): followed to clip 2!
+    rig.run_until_beat(5.5);
+    assert_eq!(rig.status.read().playing_clip, 2);
+    assert!((rig.status.read().boundary_beat - 5.0).abs() < 0.01, "boundary {}", rig.status.read().boundary_beat);
+}
+
+#[test]
+fn complex_warped_follow_clip_primes_ahead_and_transitions_without_bridge() {
+    let mut rig = Rig::new();
+    rig.source(1, sine_pcm(200_000, 440.0, 0.0));
+    rig.source(2, sine_pcm(200_000, 660.0, 0.0));
+    let clip1 = SessionLaunch {
+        warp: SessionWarp::Complex,
+        start_frame: 0.0,
+        loop_window: (0.0, 48_000.0), // 2 beats
+        looping: false,
+        follow_clip: 2,
+        ..launch(1, 1)
+    };
+    let clip2 = SessionLaunch {
+        warp: SessionWarp::Complex,
+        start_frame: 0.0,
+        loop_window: (0.0, 48_000.0),
+        looping: false,
+        follow_clip: 1,
+        ..launch(0, 2)
+    };
+    rig.playback.follow_clips = vec![SessionLaunch { token: 0, ..clip1 }, clip2];
+    rig.playback.launch = Some(clip1);
+    rig.play(0.0);
+
+    // Run up to just past the 2-beat boundary where clip 1 follows into clip 2.
+    rig.run_until_beat(2.0 - 2.0 * BLOCK as f64 * BPF);
+    assert_eq!(rig.status.read().playing_clip, 1);
+    for _ in 0..5 {
+        rig.block();
+        if rig.state.voice.launch.clip == 2 {
+            break;
+        }
+    }
+    assert_eq!(rig.state.voice.launch.clip, 2, "followed into clip 2");
+    assert_eq!(rig.state.voice.complex.start, ComplexStart::Engine, "follow clip pre-primed ahead without Beats bridge");
+    assert!(rig.engines.voice.is_primed());
+}

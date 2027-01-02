@@ -51,6 +51,8 @@ pub use instances::{
     INSTANCE_KINDS_PROJECT_VERSION,
 };
 pub mod mixer_controls;
+pub mod voice_pool;
+pub mod combo_values;
 mod params;
 pub mod project_precompile;
 mod projects;
@@ -1180,6 +1182,8 @@ pub struct App {
     /// Engaged sequenced mute/solo holds keyed by resolved target
     /// (docs/jaki-mixer-control-routes-spec.md §3); values are release samples.
     pub(crate) mixer_control_holds: crate::mixer_control::MixerControlHolds<mixer_controls::MixerControlHoldKey>,
+    /// Fades and bookkeeping of the slice voice pool (docs/voice-pool-spec.md).
+    pub(crate) voice_pool_runtime: voice_pool::VoicePoolRuntime,
     pub sampler_paths: Vec<Option<PathBuf>>,
     /// Audio-track region players and their published snapshots.
     pub(crate) audio_players: crate::audio_track::AudioTrackPlayers,
@@ -3264,6 +3268,7 @@ impl App {
             grooves: Vec::new(),
             instances: crate::project::ProjectInstances::default(),
             mixer_control_holds: crate::mixer_control::MixerControlHolds::default(),
+            voice_pool_runtime: voice_pool::VoicePoolRuntime::default(),
             sampler_paths: Vec::new(),
             audio_players: Default::default(),
             audio_tracks: Default::default(),

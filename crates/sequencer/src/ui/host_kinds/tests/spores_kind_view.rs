@@ -223,6 +223,13 @@ fn the_spores_tab_lays_out_the_orb_over_three_stem_cards_and_the_library_sidebar
         assert_laid_out(find_debug(&layout, &format!("spores-orig-{card}")).expect("orig toggle"), "orig toggle");
         assert_laid_out(find_debug(&layout, &format!("spores-mute-{card}")).expect("mute button"), "mute button");
         assert_laid_out(find_debug(&layout, &format!("spores-solo-{card}")).expect("solo button"), "solo button");
+        assert_laid_out(find_debug(&layout, &format!("spores-hit-{card}")).expect("hit pill"), "hit pill");
+        // The Hit pill sits in the title row and pushes nothing off the card.
+        let card_rect = find_debug(&layout, &format!("spores-card-{card}")).unwrap().rect;
+        for name in ["spores-hit", "spores-sec", "spores-transpose", "spores-card-menu"] {
+            let r = find_debug(&layout, &format!("{name}-{card}")).unwrap().rect;
+            assert!(r.col >= card_rect.col && r.col + r.width <= card_rect.col + card_rect.width - 0.6, "{name}-{card} stays inside its card: {r:?} in {card_rect:?}");
+        }
         assert_laid_out(find_debug(&layout, &format!("spores-sec-{card}")).expect("section text"), "section text");
         assert_laid_out(find_debug(&layout, &format!("spores-card-menu-{card}")).expect("expand gear"), "expand gear");
         let tr_pick = find_debug(&layout, &format!("spores-transpose-{card}")).expect("transpose picker");
@@ -255,6 +262,50 @@ fn the_spores_tab_lays_out_the_orb_over_three_stem_cards_and_the_library_sidebar
     );
     assert_laid_out(find_debug(&layout, "spores-exp-orig-Vocals").expect("expanded orig toggle"), "expanded orig toggle");
     assert_laid_out(find_debug(&layout, "spores-quantize").expect("quantize"), "quantize");
+    assert_laid_out(find_debug(&layout, "spores-hit-exp-Vocals").expect("expanded hit pill"), "expanded hit pill");
+    // The expanded waveform box must never collapse to zero height.
+    let exp_wave_off = find_debug(&layout, "spores-expanded").unwrap().rect;
+    assert!(exp_wave_off.height >= 11.0, "expanded card reserves room for waveform: {exp_wave_off:?}");
+
+    // In Hit mode the zoomed waveform, brick sequence, and compact control
+    // strip all sit inside the expanded editor with finite, nonzero rects.
+    h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+    render(&mut h);
+    render(&mut h);
+    let layout = h.editor.widget_layout().expect("layout");
+    let editor = find_debug(&layout, "spores-expanded").unwrap().rect;
+    let bricks = find_debug(&layout, "spores-hit-bricks-Vocals").expect("hit bricks row");
+    assert_laid_out(bricks, "hit bricks row");
+    assert!(
+        bricks.rect.row >= editor.row && bricks.rect.row + bricks.rect.height <= editor.row + editor.height + 0.01,
+        "bricks row inside editor: {:?} in {editor:?}", bricks.rect
+    );
+    for i in 0..8 {
+        let b = find_debug(&layout, &format!("spores-hit-brick-Vocals-{i}")).unwrap_or_else(|| panic!("brick {i}"));
+        assert_laid_out(b, &format!("brick {i}"));
+    }
+    let quantize = find_debug(&layout, "spores-quantize").unwrap().rect;
+    assert!(quantize.row + quantize.height <= editor.row + editor.height + 0.01, "quantize row inside the editor: {quantize:?} in {editor:?}");
+    let mut right = {
+        let r = find_debug(&layout, "spores-hit-exp-Vocals").expect("hit pill, on").rect;
+        r.col + r.width
+    };
+    for control in ["orb", "punch", "rate", "len", "chops", "swing", "rest", "tie", "rev", "stutter", "deal", "clear"] {
+        let node = find_debug(&layout, &format!("spores-hit-{control}-Vocals")).unwrap_or_else(|| panic!("{control} control"));
+        assert_laid_out(node, control);
+        if matches!(control, "rate" | "len" | "chops") {
+            assert_eq!(node.widget_type, "dropdown", "{control} should be a dropdown widget");
+        }
+        let r = node.rect;
+        assert!(r.col >= right - 0.01, "{control} starts after its neighbour: {r:?} vs {right}");
+        assert!(
+            r.col + r.width <= editor.col + editor.width + 0.01 && r.row >= editor.row && r.row + r.height <= editor.row + editor.height + 0.01,
+            "{control} sits inside the editor: {r:?} in {editor:?}"
+        );
+        right = r.col + r.width;
+    }
+    h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+    render(&mut h);
 
     // The library sidebar uses native theme tokens, a native search input,
     // and a native tree widget with finite, nonzero measured geometry.
@@ -403,6 +454,8 @@ fn the_keymap_presses_cards_and_the_orb_drives_the_quadrant_macros_with_their_cu
 
 #[test]
 fn ending_segment_auto_advances_to_next_segment_unless_loop_is_on() {
+    use sequencer::sequencer::ClipFollowAction;
+
     let mut h = distro();
     let (id, _buffer) = create_spores(&mut h);
     run_until(&mut h, 240, |h| stage(h, id) == 5.0);
@@ -410,14 +463,48 @@ fn ending_segment_auto_advances_to_next_segment_unless_loop_is_on() {
     h.eval(&format!("(alez.spores.play/add-song! (instance-ref {id}) \"aaa\" \"Song A\")"));
     render(&mut h);
 
-    // Override audio-clip-status for Vocals A (track role 4) so it reports
-    // playing clip 0 near the end of its final bar (9.2s out of 0..10s, bar = 2s).
+    // Every segment clip on Vocals A is created unlooped (:looping false) with
+    // engine-level follow actions chained 0 -> 1 -> 2 -> 3 -> 0.
     let vocals_a_ti: usize = eval_str(&mut h, &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 4))) (str t.index))"))
         .parse()
         .unwrap();
     let vocals_a_id = h.app.audio_clip_track_id(vocals_a_ti).unwrap();
-    let clip0_id = h.app.audio_clip_store().clips(vocals_a_id)[0].id.0;
-    let clip1_id = h.app.audio_clip_store().clips(vocals_a_id)[1].id.0;
+    let clips = h.app.audio_clip_store().clips(vocals_a_id).to_vec();
+    assert_eq!(clips.len(), 4);
+    for i in 0..4 {
+        assert!(!clips[i].looping, "segment {i} should default to unlooped so follow actions advance");
+        assert_eq!(
+            clips[i].follow,
+            ClipFollowAction::Clip(clips[(i + 1) % 4].id),
+            "segment {i} follows into segment {}",
+            (i + 1) % 4
+        );
+    }
+
+    // Toggling Loop ON enables :looping true (suppressing engine follow);
+    // toggling Loop OFF restores :looping false and full segment bounds.
+    h.eval(&format!("(alez.spores.play/toggle-loop! (instance-ref {id}) :vocals)"));
+    render(&mut h);
+    let c0_looped = h.app.audio_clip_store().get(vocals_a_id, clips[0].id).unwrap();
+    assert!(c0_looped.looping, "Loop ON sets :looping true");
+    assert_eq!((c0_looped.loop_start, c0_looped.loop_end), (0, 8_000));
+
+    // Navigating away from a looped segment via set-section! restores the old
+    // clip's full bounds and :looping false so it never leaks a narrowed sub-loop.
+    h.eval(&format!("(alez.spores.play/set-section! (instance-ref {id}) :vocals 2)"));
+    render(&mut h);
+    let c0_after_leave = h.app.audio_clip_store().get(vocals_a_id, clips[0].id).unwrap();
+    assert!(!c0_after_leave.looping, "leaving looped segment restores :looping false");
+    assert_eq!(
+        (c0_after_leave.start_frame, c0_after_leave.loop_start, c0_after_leave.loop_end),
+        (0, 0, 10_000),
+        "leaving looped segment restores full segment bounds"
+    );
+
+    // When the audio engine follows from clip 2 -> clip 3 on the audio thread,
+    // tick-sections! mirrors the new section index into the card without issuing
+    // any Lisp audio-clip-launch.
+    let clip3_id = clips[3].id.0;
     h.editor.runtime_mut().register_native("audio-clip-status", move |args, _ctx| {
         let track = match args.first() {
             Some(Value::Number(n)) => *n as usize,
@@ -425,11 +512,11 @@ fn ending_segment_auto_advances_to_next_segment_unless_loop_is_on() {
         };
         if track == vocals_a_ti {
             Ok(map_value([
-                ("clip", Value::Number(clip0_id as f64)),
-                ("position", Value::Number(9200.0)),
+                ("clip", Value::Number(clip3_id as f64)),
+                ("position", Value::Number(31_000.0)),
                 ("sample-rate", Value::Number(1000.0)),
                 ("pending", Value::Bool(false)),
-                ("requested", Value::Number(0.0)),
+                ("requested", Value::Number(1.0)),
             ]))
         } else {
             Ok(map_value([
@@ -441,25 +528,14 @@ fn ending_segment_auto_advances_to_next_segment_unless_loop_is_on() {
             ]))
         }
     });
-
-    // With Loop ON, tick-sections! must NOT advance.
-    h.eval(&format!("(alez.spores.play/toggle-loop! (instance-ref {id}) :vocals)"));
-    render(&mut h);
     calls.borrow_mut().clear();
     h.eval(&format!("(alez.spores.play/tick-sections! (instance-ref {id}))"));
     render(&mut h);
-    assert!(calls.borrow().is_empty(), "locked Loop should not auto-advance: {:?}", calls.borrow());
-
-    // Turn Loop OFF: entering the final bar queues segment 1 on the bar.
-    h.eval(&format!("(alez.spores.play/toggle-loop! (instance-ref {id}) :vocals)"));
-    render(&mut h);
-    calls.borrow_mut().clear();
-    h.eval(&format!("(alez.spores.play/tick-sections! (instance-ref {id}))"));
-    render(&mut h);
-    let adv = calls.borrow().clone();
-    assert!(
-        adv.iter().any(|c| c.contains(&format!(", {clip1_id}, ")) && c.contains(":quantize, :bar, :in-phase, false")),
-        "expected segment 0 to auto-advance to segment 1 ({clip1_id}) on the bar, got {adv:?}"
+    assert!(calls.borrow().is_empty(), "engine follow drives playback; tick-sections! launches nothing: {:?}", calls.borrow());
+    assert_eq!(
+        eval_str(&mut h, &format!("(str (get (alez.spores.play/card-of (instance-ref {id}) :vocals) :base-sec))")),
+        "3",
+        "card section index mirrors engine-followed clip"
     );
 }
 
@@ -653,7 +729,14 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
         assert_eq!(clips.len(), 4, "track {k} gets one clip per segment");
         let slots: Vec<Option<usize>> = clips.iter().map(|c| c.slot).collect();
         assert_eq!(slots, vec![Some(0), Some(1), Some(2), Some(3)], "every segment sits in a slot");
-        assert!(clips.iter().all(|c| c.looping), "every segment clip loops");
+        assert!(clips.iter().all(|c| !c.looping), "every segment clip defaults to unlooped so follow actions advance");
+        for i in 0..4 {
+            assert_eq!(
+                clips[i].follow,
+                sequencer::sequencer::ClipFollowAction::Clip(clips[(i + 1) % 4].id),
+                "segment {i} chains to next segment"
+            );
+        }
         assert!(
             clips.iter().all(|c| c.warp.enabled && c.warp.mode == sequencer::sequencer::WarpMode::Complex),
             "every segment clip uses Complex warp"
@@ -716,7 +799,8 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     );
     let chorus = &vocals_b_clips[2];
     assert_eq!(chorus.name, "Song B · 3 chorus");
-    assert_eq!((chorus.start_frame, chorus.loop_start, chorus.loop_end, chorus.looping), (20_000, 20_000, 30_000, true));
+    assert_eq!((chorus.start_frame, chorus.loop_start, chorus.loop_end, chorus.looping), (20_000, 20_000, 30_000, false));
+    assert_eq!(chorus.follow, sequencer::sequencer::ClipFollowAction::Clip(vocals_b_clips[3].id));
     assert_eq!(chorus.warp.anchor_frame, 20_000);
     assert_eq!(chorus.warp.sample_bpm, Some(120.0));
     assert_eq!(
@@ -772,15 +856,17 @@ fn songs_give_cards_options_and_a_swap_crossfades_to_the_matched_alt_stem() {
     assert_eq!(warp(&mut h), "4", "the alt stem's ÷2 came back with it");
 
     // Toggling Loop narrows the active segment clip to a bar-aligned 4-bar
-    // loop directly on the clip; toggling off restores the full segment loop.
+    // loop directly on the clip; toggling off restores the full unlooped segment.
     h.eval(&format!("(alez.spores.play/toggle-loop! {s} :vocals)"));
     render(&mut h);
     let chorus_loop = &h.app.audio_clip_store().clips(vocals_b_id)[2];
+    assert!(chorus_loop.looping, "Loop ON enables clip looping");
     assert_eq!((chorus_loop.loop_start, chorus_loop.loop_end), (20_000, 24_000), "4-bar loop at ÷2 (16 beats = 2 source bars)");
     h.eval(&format!("(alez.spores.play/toggle-loop! {s} :vocals)"));
     render(&mut h);
     let chorus_restored = &h.app.audio_clip_store().clips(vocals_b_id)[2];
-    assert_eq!((chorus_restored.loop_start, chorus_restored.loop_end), (20_000, 30_000), "full segment loop restored");
+    assert!(!chorus_restored.looping, "Loop OFF restores unlooped follow playback");
+    assert_eq!((chorus_restored.loop_start, chorus_restored.loop_end), (20_000, 30_000), "full segment restored");
 
     // The card's loop button loops around the PLAYHEAD, not the segment
     // start: with the stem 25.5 s in (beat 22 of the ÷2 chorus, 250 frames
@@ -916,9 +1002,12 @@ fn drifting_songs_pin_every_downbeat_with_warp_markers_and_snap_loops_to_whole_b
 
     // Chorus: 20ms jitter on start (10.22 -> 10.20) did NOT skip the downbeat!
     // Markers record 4 + 4 + 2 = 10 beats (the 2-beat turnaround bar is 2 beats,
-    // not stretched to 4), and loop_end snaps back to beat 8 (15_200) so the
-    // loop is an exact 2-bar 4/4 loop that never wraps half a bar out of phase.
-    assert_eq!((clips[1].start_frame, clips[1].loop_start, clips[1].loop_end), (10_200, 10_200, 15_200));
+    // not stretched to 4), and loop_end spans the FULL segment (16_450) without
+    // truncating after the 2-beat bar, chaining via engine follow actions.
+    assert_eq!((clips[1].start_frame, clips[1].loop_start, clips[1].loop_end), (10_200, 10_200, 16_450));
+    assert!(!clips[1].looping);
+    assert_eq!(clips[0].follow, sequencer::sequencer::ClipFollowAction::Clip(clips[1].id));
+    assert_eq!(clips[1].follow, sequencer::sequencer::ClipFollowAction::Clip(clips[0].id));
     assert_eq!(
         clips[1].warp.markers.iter().map(|m| (m.frame, m.beat)).collect::<Vec<_>>(),
         vec![(10_200.0, 0.0), (12_700.0, 4.0), (15_200.0, 8.0), (16_450.0, 10.0)]
@@ -1101,7 +1190,23 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
     h.eval(&format!("(alez.spores.play/toggle-original! (instance-ref {id}) :rhythm)"));
     h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 3)"));
     h.eval(&format!("(alez.spores.play/toggle-loop! (instance-ref {id}) :synths)"));
+    h.eval(&format!(
+        "(let ((s (instance-ref {id})))
+           (do (alez.spores.play/toggle-hit! s :vocals)
+               (alez.spores.play/set-hit! s :vocals :every 2)
+               (alez.spores.play/set-hit! s :vocals :chance 0.5)
+               (alez.spores.play/set-hit! s :vocals :pick \"random\")))"
+    ));
     render(&mut h);
+    let hit_of = |h: &mut Harness, card: &str| {
+        eval_str(
+            h,
+            &format!(
+                "(let ((x (alez.spores.play/hit-of (alez.spores.play/card-of (instance-ref {id}) :{card}))))
+                   (str (list x.on x.every x.len x.chance x.pick x.held)))"
+            ),
+        )
+    };
 
     // 1. Print views state exactly as project save does, wipe live session, and restore quoted.
     let printed = eseqlisp::vm::format_lisp_value(&h.eval("(eseq.views/saved-state)"));
@@ -1130,6 +1235,9 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
         ),
     );
     assert_eq!(summary, "2 (\"aaa\" \"bbb\") 1 0.35 true 3 true true", "v1 round-trip: {summary}");
+    // A card's Hit mode saves with it.
+    assert_eq!(hit_of(&mut h, "vocals"), "(true 2 2 0.5 \"random\" 0)");
+    assert_eq!(hit_of(&mut h, "rhythm"), "(false 4 2 1 \"follow\" 0)");
 
     // 2. Legacy raw-dict `{:base ...}` recovery (projects saved before v1 encoding).
     let legacy = format!(
@@ -1161,6 +1269,7 @@ fn saved_spores_session_round_trips_through_printed_views_and_recovers_legacy_di
         "2 (\"Song A\" \"Song B\") :alt 1 2 1 2 true -2 true false true",
         "legacy raw-dict recovery: {legacy_summary}"
     );
+    assert_eq!(hit_of(&mut h, "vocals"), "(false 4 2 1 \"follow\" 0)", "an older session has no card in Hit mode");
 }
 
 #[test]
@@ -1910,4 +2019,209 @@ fn the_sidebar_browses_the_library_by_album_covers() {
 
     let layout = show(&mut h, "(do (set! s.album \"u1\") (set! s.lib-view \"list\") (set! s.album nil))");
     assert_eq!(tree_songs(&layout).len(), 3, "the list view lists every song again");
+}
+
+/// Hit mode (docs/audio-slice-events-spec.md §6): a card in Hit mode stops
+/// looping its section and its instance's generator fires short slices of
+/// that section's clips on the card's tracks instead. Turning it off
+/// relaunches the loop.
+#[test]
+fn a_card_in_hit_mode_stops_its_loop_and_the_generator_fires_slices_of_its_section() {
+    let mut h = distro();
+    let (id, _buffer) = create_spores(&mut h);
+    run_until(&mut h, 240, |h| stage(h, id) == 5.0);
+    let calls = stub_library(&mut h);
+    h.eval(&format!("(alez.spores.play/add-song! (instance-ref {id}) \"aaa\" \"Song A\")"));
+    render(&mut h);
+    run_until(&mut h, 3, |_| false);
+    let toggle = |h: &mut Harness| {
+        h.eval(&format!("(alez.spores.play/toggle-hit! (instance-ref {id}) :vocals)"));
+        render(h);
+        run_until(h, 3, |_| false);
+    };
+    let hits = |h: &mut Harness| eval_str(h, &format!("(let ((s (instance-ref {id}))) (str s.hits))"));
+    assert_eq!(hits(&mut h), "()", "no card hits until asked");
+
+    // The vocals card's track and its first section's clip (10 s of a
+    // 1 kHz-rate stub: frames 0..10 000, five bars).
+    let ti: usize = eval_str(&mut h, &format!("(let ((t (alez.spores.rig/rig-track (instance-ref {id}) 4))) (str t.index))"))
+        .parse()
+        .unwrap();
+    let stable = h.app.audio_clip_track_id(ti).unwrap();
+    let clip = h.app.audio_clip_store().clips(stable)[0].id.0;
+
+    calls.borrow_mut().clear();
+    toggle(&mut h);
+    let entry = eval_str(
+        &mut h,
+        &format!(
+            "(let ((s (instance-ref {id})) (e (first s.hits)))
+               (str (list e.on e.rate e.len e.swing (len e.steps) (len e.banks) (len (get (first e.banks) :pads)))))"
+        ),
+    );
+    assert_eq!(entry, "(true 2 8 57 8 1 8)");
+    assert!(calls.borrow().is_empty(), "a card in Hit mode launches no loop: {:?}", calls.borrow());
+
+    // Straight 1/8 pattern: 4 bricks: A (pad 0), D tied across slot 2 (pad 3, dur 1.0),
+    // rest on slot 3, F reversed (pad 5, rate -1) — and verify offsets, durations, rest & reverse.
+    h.eval(&format!(
+        "(let ((s (instance-ref {id})))
+           (do (alez.spores.play/set-hit-swing! s :vocals 50)
+               (alez.spores.play/set-hit! s :vocals :len 4)
+               (alez.spores.play/stamp-hit-pad! s :vocals 0 0)
+               (alez.spores.play/stamp-hit-pad! s :vocals 1 3)
+               (alez.spores.play/toggle-hit-step-type! s :vocals 2 \"tie\")
+               (alez.spores.play/stamp-hit-pad! s :vocals 3 5)
+               (alez.spores.play/toggle-hit-step-flag! s :vocals 3 :rev)))"
+    ));
+    let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 1).unwrap();
+    assert_eq!(run.failure, None);
+    assert!(run.hits.is_empty(), "slices, not notes: {:?}", run.hits);
+    // 1 bar = 4 beats = 8 eighths = 2 cycles of the 4-brick strand (3 hits per cycle = 6 slices).
+    // 10 000 frames / 8 chops = 1 250 frames per chop.
+    let fired: Vec<(f64, usize, u64, f64, Option<f32>, f32)> =
+        run.slices.iter().map(|s| (s.beat, s.track, s.clip, s.offset, s.duration, s.rate)).collect();
+    assert_eq!(
+        fired,
+        vec![
+            (0.0, ti, clip, 0.0, Some(0.5), 1.0),
+            (0.5, ti, clip, 3_750.0, Some(1.0), 1.0),
+            (1.5, ti, clip, 6_250.0, Some(0.5), -1.0),
+            (2.0, ti, clip, 0.0, Some(0.5), 1.0),
+            (2.5, ti, clip, 3_750.0, Some(1.0), 1.0),
+            (3.5, ti, clip, 6_250.0, Some(0.5), -1.0),
+        ]
+    );
+
+    // An edit made while stopped (the tick asleep) reaches the generator
+    // before Play: the session wakes the tick, which re-projects.
+    h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 3)"));
+    run_until(&mut h, 3, |_| false);
+    assert_eq!(eval_str(&mut h, &format!("(let ((s (instance-ref {id}))) (str (get (first s.hits) :pitch)))")), "3");
+    h.eval(&format!("(alez.spores.play/set-transpose! (instance-ref {id}) :vocals 0)"));
+    run_until(&mut h, 3, |_| false);
+    assert_eq!(eval_str(&mut h, &format!("(let ((s (instance-ref {id}))) (str (get (first s.hits) :pitch)))")), "0");
+
+    // Live Spore orb scrub overrides the fired chop on every quantized beat
+    // without touching the recorded brick sequence; releasing resumes it.
+    h.eval(&format!("(alez.spores.play/set-hit-scrub! (instance-ref {id}) :vocals 6)"));
+    let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 1).unwrap();
+    assert_eq!(run.slices.len(), 8);
+    assert!(run.slices.iter().all(|s| s.offset == 7_500.0 && s.rate == 1.0), "orb scrub held on chop G: {:?}", run.slices);
+    h.eval(&format!("(alez.spores.play/set-hit-scrub! (instance-ref {id}) :vocals nil)"));
+    let run = sequencer::agent::simulate::simulate_instance(&h.app.state, "alez/spores:spores", id, None, 1).unwrap();
+    assert_eq!(run.slices.len(), 6, "releasing orb resumes recorded brick sequence");
+
+    // Persistence: encode/decode round-trips Hit settings and brick sequence.
+    let roundtrip = eval_str(
+        &mut h,
+        &format!(
+            "(let ((s (instance-ref {id}))
+                   (enc (alez.spores.play/encode-session s.session))
+                   (dec (nth (alez.spores.play/decode-saved-row (list {id} enc)) 1))
+                   (vc (first (filter |c| (= c.card :vocals) dec.cards)))
+                   (h (alez.spores.play/hit-of vc)))
+               (str (list h.on h.rate h.len h.swing (get (nth h.steps 1) :pad) (get (nth h.steps 2) :type) (get (nth h.steps 3) :rev))))"
+        ),
+    );
+    assert_eq!(roundtrip, "(true 2 4 50 3 \"tie\" true)");
+
+    // Off again: nothing to fire, and the loop relaunches.
+    calls.borrow_mut().clear();
+    toggle(&mut h);
+    assert_eq!(hits(&mut h), "()");
+    assert!(calls.borrow().iter().any(|c| launched_source(&h, c) == "aaa-v"), "the loop is back: {:?}", calls.borrow());
+}
+
+/// Dragging song after song onto the orb swaps stems out of full cards.
+/// The clips of a swapped-out stem are deleted with it, so the rig holds
+/// the clips (and the host their decoded audio) of what the cards hold and
+/// no more. Before, every stem ever dragged in kept its clips, and each
+/// clip kept its source decoded.
+#[test]
+fn swapping_songs_through_full_cards_keeps_the_rigs_clips_flat() {
+    let mut h = distro();
+    let (id, _buffer) = create_spores(&mut h);
+    run_until(&mut h, 240, |h| stage(h, id) == 5.0);
+    // Any hash is a one-section song with four stems named after it.
+    h.eval(
+        r#"(do
+             (def song-analysis (h)
+               (dict :bpm 120 :key (dict :value "C major") :sample-rate 1000
+                     :downbeats (list 0 2 4)
+                     :segments (list (dict :start 0 :end 4 :label "verse"))
+                     :loudness (dict :drums (list -8) :bass (list -9) :vocals (list -8) :other (list -9))))
+             (def song-stems (h)
+               (list (list "drums" (str h "-d")) (list "bass" (str h "-b"))
+                     (list "vocals" (str h "-v")) (list "other" (str h "-o")))))"#,
+    );
+    let state = h.shared.state.clone();
+    let runtime = h.editor.runtime_mut();
+    runtime.register_native("seq-sample-waveform", |_args, _ctx| Ok(Value::Bool(false)));
+    runtime.register_native("audio-clip-launch", move |args, _ctx| {
+        let board = &state.audio_player_slots().board;
+        let token = board.next_token();
+        if let Some(Value::Number(track)) = args.first() {
+            board.note_requested(*track as usize, token);
+        }
+        Ok(Value::Number(token as f64))
+    });
+
+    // The rig's clips, their distinct sources, and the ids Spores remembers.
+    let census = |h: &mut Harness| -> (usize, Vec<String>, usize) {
+        let tracks = eval_str(
+            h,
+            &format!("(str (map |t| t.index (alez.spores.rig/rig-tracks (instance-ref {id}))))"),
+        );
+        let mut sources = Vec::new();
+        let mut clips = 0;
+        for track in tracks.trim_matches(|c| c == '(' || c == ')').split_whitespace() {
+            let track: usize = track.parse().unwrap();
+            let stable = h.app.audio_clip_track_id(track).unwrap();
+            for clip in h.app.audio_clip_store().clips(stable) {
+                clips += 1;
+                sources.push(clip.source.clone());
+            }
+        }
+        sources.sort();
+        sources.dedup();
+        let remembered =
+            eval_str(h, &format!("(let ((s (instance-ref {id}))) (str (len (get s.session :clips))))")).parse().unwrap();
+        (clips, sources, remembered)
+    };
+
+    let mut counts = Vec::new();
+    for song in 0..12 {
+        h.eval(&format!("(alez.spores.play/add-song! (instance-ref {id}) \"s{song}\" \"Song {song}\")"));
+        render(&mut h);
+        // Play the newcomer on every card: a stem gets its clips when it
+        // is first cued.
+        let slot = song.min(3);
+        for card in [":rhythm", ":vocals", ":synths"] {
+            h.eval(&format!("(alez.spores.play/choose-option! (instance-ref {id}) {card} {slot})"));
+        }
+        render(&mut h);
+        h.app.sync_audio_clips();
+        let (clips, sources, remembered) = census(&mut h);
+        // Whatever has clips is a stem some card slot still holds.
+        let held = eval_str(&mut h, &format!("(str (alez.spores.play/live-clip-sources (instance-ref {id})))"));
+        for source in &sources {
+            assert!(held.contains(&format!("\"{source}\"")), "song {song}: {source} has clips but no card: {held}");
+        }
+        assert_eq!(remembered, clips, "song {song}: an id remembered per clip");
+        counts.push((clips, sources.len()));
+    }
+    // Four slots a card: from the fourth song on every drop replaces one.
+    let full = counts[3];
+    assert!(full.0 > 0, "the songs made clips: {counts:?}");
+    assert!(counts[4..].iter().all(|count| *count <= full), "clips grow with every song: {counts:?}");
+
+    // Removing every stem empties the rig.
+    for card in [":rhythm", ":vocals", ":synths"] {
+        for slot in 0..4 {
+            h.eval(&format!("(alez.spores.play/remove-card-slot! (instance-ref {id}) {card} {slot})"));
+        }
+    }
+    render(&mut h);
+    assert_eq!(census(&mut h), (0, Vec::new(), 0));
 }

@@ -66,6 +66,7 @@ pub use audio::{audiograph, engine};
 pub mod audio_tap;
 pub mod audio_input;
 pub mod audio_track;
+pub mod combo_values;
 pub mod crash;
 pub mod custom_ui_codegen;
 pub mod groove;

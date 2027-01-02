@@ -23,3 +23,4 @@ pub mod process_library;
 pub mod process_natives;
 pub mod scratch_runtime;
 pub mod sequencer_natives;
+pub mod voice_pool_natives;

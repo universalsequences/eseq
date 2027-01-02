@@ -550,7 +550,7 @@ impl App {
 
     /// Ensure `clip`'s base source, referenced slice sources, active edit stack,
     /// and Beats-mode onset analysis are ready for synchronous dry rendering.
-    fn ensure_audio_clip_ready_for_dry_render(&mut self, clip: &AudioClip) -> Result<(), String> {
+    pub(super) fn ensure_audio_clip_ready_for_dry_render(&mut self, clip: &AudioClip) -> Result<(), String> {
         let mut sources = vec![clip.source.clone()];
         sources.extend(clip.slice_sources().map(str::to_string));
         let mut pending = false;

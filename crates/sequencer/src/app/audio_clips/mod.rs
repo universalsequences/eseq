@@ -17,7 +17,8 @@ use crate::audio_track::{
 };
 use crate::quantized_launch::LaunchQuantize;
 use crate::sequencer::{
-    AudioClip, AudioClipId, AudioClipStore, ProjectAudioClip, RegionWarp, SceneId, SliceWarpMode, TrackId, WarpMode,
+    AudioClip, AudioClipId, AudioClipStore, ClipFollowAction, ProjectAudioClip, RegionWarp, SceneId,
+    SliceWarpMode, TrackId, WarpMode,
 };
 
 use super::App;
@@ -75,6 +76,8 @@ struct PublishedSession {
     /// Each resident source's clip, onset count (onsets land later),
     /// warp markers ([`markers_key`]), edit revision, and live overlay revision.
     sources: Vec<(u64, usize, u64, u64, u64)>,
+    /// Pre-resolved follow-target launch templates for this track.
+    follow_clips: Vec<SessionLaunch>,
 }
 
 /// An immutable audio slice snapshot on the waveform sculpting clipboard
@@ -236,6 +239,15 @@ pub struct AudioClipRuntime {
     boarded: Vec<usize>,
     /// (store revision, track generation) the board's index was built at.
     indexed: Option<(u64, u64)>,
+    /// How many decodes have landed, and the count the board's source
+    /// lengths were last published at.
+    sources_landed: u64,
+    source_infos_published: Option<u64>,
+    /// (store revision, decodes landed) the decoded sources were last
+    /// checked against the clips at ([`App::release_unreferenced_clip_audio`]).
+    sources_swept: Option<(u64, u64)>,
+    analyses_landed: u64,
+    source_onsets_published: Option<u64>,
     /// Freshly decoded sources' mixdowns, to queue for analysis; then the
     /// sources queued, and what analysis found.
     to_analyze: Vec<(String, Arc<Vec<f32>>, u32)>,
@@ -286,6 +298,11 @@ impl Default for AudioClipRuntime {
             view_revision: 0,
             boarded: Vec::new(),
             indexed: None,
+            sources_landed: 0,
+            source_infos_published: None,
+            sources_swept: None,
+            analyses_landed: 0,
+            source_onsets_published: None,
             clipboard: None,
             capture: None,
             to_analyze: Vec::new(),
@@ -401,6 +418,7 @@ impl AudioClipRuntime {
                     self.to_analyze.push((decoded.source.clone(), Arc::new(mono), pcm.sample_rate));
                 }
                 self.pcm.insert(decoded.source, Arc::new(pcm));
+                self.sources_landed += 1;
             }
             Err(error) => {
                 self.failed_sources.insert(decoded.source);
@@ -610,12 +628,24 @@ impl App {
         let from_id = self.require_clip_track(from)?;
         let to_id = self.require_clip_track(to)?;
         let selection = self.audio_clips.selected;
+        let mut id_map: HashMap<AudioClipId, AudioClipId> = HashMap::new();
         for clip in self.audio_clips.store.clips(from_id).to_vec() {
+            let old_id = clip.id;
             let (slot, scenes) = (clip.slot, clip.scenes.clone());
             let id = self.insert_clip_copy(to_id, clip, slot)?;
+            id_map.insert(old_id, id);
             for scene in scenes {
                 self.audio_clips.store.tie_to_scene(to_id, id, scene);
             }
+        }
+        for &new_id in id_map.values() {
+            self.audio_clips.store.edit(to_id, new_id, |clip| {
+                if let ClipFollowAction::Clip(target) = clip.follow {
+                    if let Some(&mapped) = id_map.get(&target) {
+                        clip.follow = ClipFollowAction::Clip(mapped);
+                    }
+                }
+            });
         }
         self.audio_clips.selected = selection;
         Ok(())
@@ -628,6 +658,78 @@ impl App {
         self.audio_clip_set_selection(Some((track_id, id)));
         self.audio_clips.view_revision += 1;
         Ok(id)
+    }
+
+    /// Resolve `found` on `track_id` into a concrete [`SessionLaunch`].
+    fn resolve_clip_launch(
+        store: &AudioClipStore,
+        track_id: TrackId,
+        found: &AudioClip,
+        options: ClipLaunchOptions,
+        token: u64,
+        project_bpm: f64,
+    ) -> SessionLaunch {
+        let quantize = options.quantize.unwrap_or(LaunchQuantize::Bar);
+        let (loop_window, looping) = match options.loop_window {
+            Some((start, end)) => ((start.max(0.0), end.max(0.0)), true),
+            None => ((found.loop_start as f64, found.loop_end as f64), found.looping),
+        };
+        let follow_clip = store.resolve_follow(track_id, found).map_or(0, |id| id.0);
+        SessionLaunch {
+            token,
+            clip: found.id.0,
+            quantize,
+            legato: options.legato,
+            issued_beat: options.issued_beat,
+            sync_anchor: options.sync_anchor,
+            start_frame: options.start_frame.unwrap_or(found.start_frame as f64).max(0.0),
+            loop_window,
+            looping,
+            follow_clip,
+            sample_bpm: options
+                .sample_bpm
+                .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+                .unwrap_or_else(|| found.warp.effective_sample_bpm(project_bpm))
+                .clamp(20.0, 400.0),
+            anchor_frame: options.anchor_frame.unwrap_or(found.warp.anchor_frame as f64).max(0.0),
+            warp: match (found.warp.enabled, found.warp.mode) {
+                (false, _) => SessionWarp::Off,
+                (true, WarpMode::Beats) => SessionWarp::Beats,
+                (true, WarpMode::Complex) => SessionWarp::Complex,
+                (true, WarpMode::Repitch) => SessionWarp::Repitch,
+            },
+            preserve: found.warp.preserve,
+            fill: found.warp.fill,
+            decay: found.warp.decay,
+            transpose: found.transpose,
+            gain: gain_from_db(found.gain_db),
+        }
+    }
+
+    /// Ensure the source audio of every clip reachable via follow actions from
+    /// `start` is requested for decode, so follow transitions never stall.
+    fn request_follow_chain_decodes(&mut self, track_id: TrackId, start: AudioClipId) {
+        let mut visited = HashSet::new();
+        let mut sources = Vec::new();
+        let mut cursor = Some(start);
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(clip) = self.audio_clips.store.get(track_id, id) else {
+                break;
+            };
+            sources.push(clip.source.clone());
+            for slice in clip.slice_sources() {
+                sources.push(slice.to_string());
+            }
+            cursor = self.audio_clips.store.resolve_follow(track_id, clip);
+        }
+        for source in sources {
+            if !self.audio_clips.failed_sources.contains(&source) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
     }
 
     /// Launch clip `clip` on `track` (`None`: stop the track) at its
@@ -670,38 +772,8 @@ impl App {
                 return Err(format!("no audio clip {} on track {track}", id.0));
             };
             let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
-            let (loop_window, looping) = match options.loop_window {
-                Some((start, end)) => ((start.max(0.0), end.max(0.0)), true),
-                None => ((found.loop_start as f64, found.loop_end as f64), found.looping),
-            };
-            launch = SessionLaunch {
-                clip: id.0,
-                start_frame: options.start_frame.unwrap_or(found.start_frame as f64).max(0.0),
-                loop_window,
-                looping,
-                sample_bpm: options
-                    .sample_bpm
-                    .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
-                    .unwrap_or_else(|| found.warp.effective_sample_bpm(project_bpm))
-                    .clamp(20.0, 400.0),
-                anchor_frame: options.anchor_frame.unwrap_or(found.warp.anchor_frame as f64).max(0.0),
-                warp: match (found.warp.enabled, found.warp.mode) {
-                    (false, _) => SessionWarp::Off,
-                    (true, WarpMode::Beats) => SessionWarp::Beats,
-                    (true, WarpMode::Complex) => SessionWarp::Complex,
-                    (true, WarpMode::Repitch) => SessionWarp::Repitch,
-                },
-                preserve: found.warp.preserve,
-                fill: found.warp.fill,
-                decay: found.warp.decay,
-                transpose: found.transpose,
-                gain: gain_from_db(found.gain_db),
-                ..launch
-            };
-            self.audio_clips.request_decode(&found.source);
-            for slice in found.slice_sources() {
-                self.audio_clips.request_decode(slice);
-            }
+            launch = Self::resolve_clip_launch(&self.audio_clips.store, track_id, &found, options, token, project_bpm);
+            self.request_follow_chain_decodes(track_id, id);
             // Launching a clip selects it (Ableton: the Clip View follows).
             self.audio_clips.selected = Some((track_id, id));
             self.audio_clips.launch_options.insert(track_id, options);
@@ -923,9 +995,10 @@ impl App {
         let sounding = transport && status.playing_clip == id.0;
         let armed = transport && status.armed != 0 && self.audio_clips.launches.get(&track_id).is_some_and(|l| l.token == status.armed && l.clip == id.0);
         // Stopped, the current launch is what Play starts: re-resolve it.
-        // Playing, relaunch a sounding clip in place (legato, immediate) or
-        // re-resolve an armed launch of this clip keeping its quantize boundary.
-        if !current || (transport && !sounding && !armed) {
+        // Playing, relaunch a sounding clip in place (legato, immediate) —
+        // including one reached via a follow action — or re-resolve an armed
+        // launch of this clip keeping its quantize boundary.
+        if !(sounding || (current && (!transport || armed))) {
             return Ok(false);
         }
         let stored = self.audio_clips.launch_options.get(&track_id).copied().unwrap_or_default();
@@ -956,6 +1029,88 @@ impl App {
         self.audio_clips.request_decode(source);
     }
 
+    /// Make every audio track clip playable and publish it, waiting for
+    /// what the frame loop would otherwise land later (the export worker
+    /// has none): each clip's source and slice sources decoded and its edit
+    /// stack rendered, so a sequencer's slices sound from the first block
+    /// and an edited clip sounds edited (docs/audio-slice-events-spec.md).
+    /// A source that cannot be read is left to the clip-error report; edits
+    /// that do not finish rendering are an error, never silently dropped.
+    pub(crate) fn load_audio_clip_sources(&mut self) -> Result<(), String> {
+        let clips: Vec<AudioClip> = (0..self.graph.track_node_ids.len())
+            .filter_map(|track| self.audio_clip_track_id(track))
+            .flat_map(|track_id| self.audio_clips.store.clips(track_id))
+            .cloned()
+            .collect();
+        if clips.is_empty() {
+            return Ok(());
+        }
+        for clip in &clips {
+            for source in std::iter::once(clip.source.as_str()).chain(clip.slice_sources()) {
+                self.audio_clips.request_decode(source);
+            }
+        }
+        self.wait_for_audio_clip_decodes();
+        for clip in &clips {
+            self.ensure_audio_clip_ready_for_dry_render(clip)
+                .map_err(|error| format!("audio clip {:?}: {error}", clip.name))?;
+        }
+        self.sync_audio_clips();
+        Ok(())
+    }
+
+    /// Let go of decoded audio no clip names any more (spec §8: a source
+    /// is kept while a clip names it). Deleting a clip used to leave its
+    /// source decoded until the next project load, so a session that kept
+    /// swapping stems in and out only ever grew. Runs when the clips or the
+    /// decoded set changed; a decode that lands after its last clip went is
+    /// caught the same way. A source the whole-clip clipboard, the slice
+    /// clipboard or the staged stamp still names is kept. The region
+    /// players hold their own references and drop them when the track is
+    /// republished without the clip. Returns how many sources were freed.
+    pub(crate) fn release_unreferenced_clip_audio(&mut self) -> usize {
+        let key = (self.audio_clips.store.revision(), self.audio_clips.sources_landed);
+        if self.audio_clips.sources_swept == Some(key) {
+            return 0;
+        }
+        self.audio_clips.sources_swept = Some(key);
+        let runtime = &self.audio_clips;
+        let stamp = runtime.active_stamp.as_ref();
+        let named: HashSet<String> = runtime
+            .store
+            .all()
+            .chain(runtime.clipboard.as_ref())
+            .chain(stamp.and_then(|stamp| stamp.pre_fold_snapshot.as_ref()))
+            .flat_map(|clip| std::iter::once(clip.source.as_str()).chain(clip.slice_sources()))
+            .chain(stamp.and_then(|stamp| stamp.stamp.slice_source.as_deref()))
+            .chain(runtime.slice_clipboard.as_ref().and_then(|slice| slice.stored_ref.as_deref()))
+            .map(str::to_string)
+            .collect();
+        let before = self.audio_clips.pcm.len();
+        self.audio_clips.pcm.retain(|source, _| named.contains(source));
+        let freed = before - self.audio_clips.pcm.len();
+        let analyses = self.audio_clips.analyses.len();
+        self.audio_clips.analyses.retain(|source, _| named.contains(source));
+        self.audio_clips.analyzing.retain(|source, _| named.contains(source));
+        self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source));
+        self.audio_clips.failed_sources.retain(|source| named.contains(source));
+        if freed > 0 {
+            // `audio-clips` reports lengths from the decoded set.
+            self.audio_clips.source_infos_published = None;
+        }
+        if self.audio_clips.analyses.len() != analyses {
+            self.audio_clips.analyses_landed += 1;
+        }
+        freed
+    }
+
+    /// The decoded sources held and their size in bytes (diagnostics and
+    /// the memory tests).
+    pub fn audio_clip_resident_audio(&self) -> (usize, usize) {
+        let bytes = self.audio_clips.pcm.values().map(|pcm| pcm.samples.len() * std::mem::size_of::<f32>()).sum();
+        (self.audio_clips.pcm.len(), bytes)
+    }
+
     /// `track`'s latest launch.
     pub fn audio_clip_current_launch(&self, track: usize) -> Option<SessionLaunch> {
         self.audio_clip_track_id(track).and_then(|id| self.audio_clips.launches.get(&id).copied())
@@ -973,6 +1128,10 @@ impl App {
         // Track reorders and deletes move the bits; republish each frame.
         self.publish_audio_session_overrides();
         self.audio_clips.drain_decodes();
+        self.release_unreferenced_clip_audio();
+        // A snapshot retired by the last publish is otherwise only freed by
+        // the next one, and would hold its clips' audio until then.
+        self.audio_players.reclaim();
         self.poll_clip_bakes();
         self.sync_clip_analyses();
         let players: Vec<(usize, usize, TrackId)> = self
@@ -986,6 +1145,25 @@ impl App {
             })
             .collect();
         self.audio_clips.published.retain(|slot, _| players.iter().any(|&(_, live, _)| live == *slot));
+        // Where the audio callback sends each track's slices, and the
+        // sources slices asked for before they were resident
+        // (docs/audio-slice-events-spec.md).
+        self.state.audio_player_slots().set_track_slots(players.iter().map(|&(track, slot, _)| (track, slot)));
+        for &(_, slot, track_id) in &players {
+            let missing = self.audio_players.slice_report(slot).and_then(|report| report.take_missing());
+            // A pool voice plays other tracks' clips
+            // (docs/voice-pool-spec.md): the clip it missed is its owner's.
+            let source = missing
+                .and_then(|clip| {
+                    std::iter::once(track_id)
+                        .chain(players.iter().map(|&(_, _, other)| other))
+                        .find_map(|owner| self.audio_clips.store.get(owner, AudioClipId(clip)))
+                })
+                .map(|clip| clip.source.clone());
+            if let Some(source) = source.filter(|source| !self.audio_clips.failed_sources.contains(source)) {
+                self.audio_clips.request_decode(&source);
+            }
+        }
         // The selected clip decodes (along with any slice snapshots its edits
         // reference), so the Clip View draws its post-edit waveform.
         let shown_sources: Vec<String> = self
@@ -1018,10 +1196,64 @@ impl App {
         }
         self.sync_rendered_clip_edits(&players);
         self.sync_live_stamp_overlay(&players);
+        let project_bpm = f64::from(self.state.transport.bpm.load(Ordering::Relaxed).max(1));
+        let transport_playing = self.state.is_playing();
+        // If the audio thread advanced to a follow target under the active
+        // launch token, mirror that clip back into `launches` with the same
+        // token (so the audio thread does not re-fire) so Mixer, edits,
+        // arrangement capture, and Stop->Play all follow it.
+        if transport_playing {
+            for &(_, slot, track_id) in &players {
+                let status = self.audio_players.session_status(slot);
+                if status.playing_clip == 0 || status.armed != 0 {
+                    continue;
+                }
+                let followed = self
+                    .audio_clips
+                    .launches
+                    .get(&track_id)
+                    .copied()
+                    .filter(|l| l.token == status.applied && l.clip != status.playing_clip);
+                if let Some(prev) = followed {
+                    let next_id = AudioClipId(status.playing_clip);
+                    if let Some(clip) = self.audio_clips.store.get(track_id, next_id).cloned() {
+                        let mirrored = Self::resolve_clip_launch(
+                            &self.audio_clips.store,
+                            track_id,
+                            &clip,
+                            ClipLaunchOptions { quantize: Some(prev.quantize), ..ClipLaunchOptions::default() },
+                            prev.token,
+                            project_bpm,
+                        );
+                        self.audio_clips.launches.insert(track_id, mirrored);
+                        if let Some(opts) = self.audio_clips.launch_options.get_mut(&track_id) {
+                            *opts = ClipLaunchOptions { quantize: opts.quantize, ..ClipLaunchOptions::default() };
+                        }
+                        self.request_follow_chain_decodes(track_id, next_id);
+                    }
+                }
+            }
+        }
         let board = &self.state.audio_player_slots().board;
         for &(track, slot, track_id) in &players {
+            let status = self.audio_players.session_status(slot);
             let runtime = &self.audio_clips;
             let launch = runtime.launches.get(&track_id).copied();
+            let follow_clips: Vec<SessionLaunch> = runtime
+                .store
+                .clips(track_id)
+                .iter()
+                .map(|clip| {
+                    Self::resolve_clip_launch(
+                        &runtime.store,
+                        track_id,
+                        clip,
+                        ClipLaunchOptions::default(),
+                        0,
+                        project_bpm,
+                    )
+                })
+                .collect();
             let resident = || {
                 runtime.store.clips(track_id).iter().filter(|clip| {
                     runtime.rendered.contains_key(&clip.id) || runtime.resident(&clip.source).is_some()
@@ -1056,6 +1288,7 @@ impl App {
                         )
                     })
                     .collect(),
+                follow_clips: follow_clips.clone(),
             };
             if runtime.published.get(&slot) != Some(&key) {
                 let sources = resident()
@@ -1081,17 +1314,23 @@ impl App {
                         })
                     })
                     .collect();
-                self.audio_players.publish_session(slot, AudioSessionPlayback { launch, sources });
+                self.audio_players
+                    .publish_session(slot, AudioSessionPlayback { launch, sources, follow_clips });
                 self.audio_clips.published.insert(slot, key);
             }
             self.audio_players.set_session_pitch(slot, board.pitch(track));
-            let status = self.audio_players.session_status(slot);
             let launch_clip = |token: u64| launch.filter(|launch| launch.token == token).map_or(0, |launch| launch.clip);
             let loading = launch
                 .filter(|launch| launch.clip != 0 && launch.token > status.applied)
                 .and_then(|launch| self.audio_clips.store.get(track_id, AudioClipId(launch.clip)))
                 .is_some_and(|clip| self.audio_clips.source_loading(&clip.source));
             board.publish(track, &status, launch_clip(status.armed), loading);
+            if let Some(report) = self.audio_players.slice_report(slot) {
+                let (heads, count) = report.active_heads();
+                board.publish_slice_heads(track, &heads[..count]);
+            } else {
+                board.publish_slice_heads(track, &[]);
+            }
         }
         let live: Vec<usize> = players.iter().map(|&(track, ..)| track).collect();
         for track in std::mem::take(&mut self.audio_clips.boarded) {
@@ -1117,6 +1356,24 @@ impl App {
                 })
                 .collect();
             board.replace_index(entries);
+        }
+        // What `audio-clips` reports as each clip's :frames: its source's
+        // length, once decoded.
+        if self.audio_clips.source_infos_published != Some(self.audio_clips.sources_landed) {
+            self.audio_clips.source_infos_published = Some(self.audio_clips.sources_landed);
+            board.replace_source_infos(
+                self.audio_clips.pcm.iter().map(|(source, pcm)| (source.clone(), (pcm.sample_rate, pcm.frames()))).collect(),
+            );
+        }
+        if self.audio_clips.source_onsets_published != Some(self.audio_clips.analyses_landed) {
+            self.audio_clips.source_onsets_published = Some(self.audio_clips.analyses_landed);
+            board.replace_source_onsets(
+                self.audio_clips
+                    .analyses
+                    .iter()
+                    .map(|(source, analysis)| (source.clone(), Arc::clone(&analysis.onsets)))
+                    .collect(),
+            );
         }
         self.observe_clip_capture();
     }
@@ -1219,6 +1476,7 @@ impl App {
             };
             self.audio_clips.analyzing.remove(&source);
             self.audio_clips.analyses.insert(source, analysis);
+            self.audio_clips.analyses_landed += 1;
             self.audio_clips.view_revision += 1;
         }
         if !self.audio_clips.awaiting_tempo.is_empty() {
@@ -1337,6 +1595,7 @@ impl App {
             .collect();
         self.audio_clips.pcm.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.analyses.retain(|source, _| named.contains(source.as_str()));
+        self.audio_clips.analyses_landed += 1;
         self.audio_clips.analyzing.retain(|source, _| named.contains(source.as_str()));
         self.audio_clips.to_analyze.retain(|(source, ..)| named.contains(source.as_str()));
         self.audio_clips.awaiting_tempo.clear();
