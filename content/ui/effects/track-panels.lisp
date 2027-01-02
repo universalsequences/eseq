@@ -971,7 +971,7 @@
 (def strip-timebase-control (t)
   (subtree :key (list "strip-pattern-timebase" t.tid)
     (let ((lock (setting-lock t "timebase")))
-      (box :width 4.6 :height 1.1 :v-align :center :background-color :transparent
+      (box :width 5.6 :height 1.1 :v-align :center :background-color :transparent
         (dropdown :key "strip-pattern-timebase-dropdown"
           :value (if lock (get lock :value) t.timebase)
           :options st/seq-timebase-options
@@ -983,7 +983,7 @@
           :plock-color-r (pc/param-plock-color-r)
           :plock-color-g (pc/param-plock-color-g)
           :plock-color-b (pc/param-plock-color-b)
-          :width 4.6 :height 0.9 :font-size 10)))))
+          :width 5.6 :height 0.9 :font-size 10)))))
 
 (def strip-swing-control (t)
   (subtree :key (list "strip-pattern-swing" t.tid)

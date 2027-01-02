@@ -280,13 +280,15 @@ impl App {
         let Some(nodes) = self.graph.bus_node_ids.iter().find(|nodes| nodes.id == bus) else {
             return;
         };
+        let key = crate::macro_engine::MacroParamKey::BusVolume { bus };
+        let volume = self.macro_engine.effective_value(&key, channel.volume);
         unsafe {
             crate::audiograph::params_push_wrapper(
                 self.graph.lg.0,
                 crate::audiograph::ParamMsg {
                     idx: crate::effects::stereo_panner::STEREO_PANNER_PARAM_VOLUME,
                     logical_id: nodes.volume_id as u64,
-                    fvalue: crate::mixer_volume::fader_to_gain(channel.volume),
+                    fvalue: crate::mixer_volume::fader_to_gain(volume),
                 },
             );
         }

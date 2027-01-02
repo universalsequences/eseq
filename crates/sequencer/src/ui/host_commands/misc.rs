@@ -4,6 +4,7 @@ pub(super) const COMMANDS: &[&str] = &[
     "set-live-bpm",
     "set-record-quantize",
     "set-record-target",
+    "set-take-overdub",
     "set-metronome",
     "set-roll-mode",
     "set-scroll-inertia",
@@ -108,6 +109,13 @@ pub(super) fn handle(
             state.transport.record_into_takes.store(into_takes, Ordering::Release);
             // The next tick pushes `transport.record-target`.
             editor.mark_needs_redraw();
+        }
+        "set-take-overdub" => {
+            if let Some(on) = expect_bool(&payload, name, editor) {
+                state.transport.take_overdub.store(on, Ordering::Release);
+                // The next tick pushes `transport.take-overdub`.
+                editor.mark_needs_redraw();
+            }
         }
         "set-scroll-inertia" => {
             // App-side scroll momentum, for compositors that provide none

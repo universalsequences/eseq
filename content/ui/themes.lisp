@@ -69,7 +69,10 @@ Lists the curated themes, with the current one checked."
       (status (str "Unknown theme: " theme))
       (seq-apply-theme-file theme (get entry :file)))))
 
+;; A theme that sets no track colors gets the stock ones, not whatever the
+;; previous theme left behind.
 (def seq-load-theme-file (name file)
+  (apply-theme-slots (theme-slot-defaults "track-color-"))
   (load file)
   (set! seq-current-theme name))
 

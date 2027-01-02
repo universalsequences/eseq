@@ -1,45 +1,100 @@
-//! The automation lanes of the arrangement
-//! (docs/arrangement-automation-spec.md §6): `track.automation-open`,
-//! `automation` and `automation-options`. A lane that is not shown costs
-//! nothing; a shown one is read each tick and pushed when it changed.
+//! The automation shown in the arrangement
+//! (docs/arrangement-automation-spec.md §6): `automation-open`,
+//! `automation` and `automation-options` of a track or a group. The options
+//! are read again when a device or what is automated changed; a shown curve
+//! each tick, and pushed when it changed.
 
 use super::*;
-use sequencer::app::automation_lane::{AutomationLaneView, RECORDING};
-use sequencer::sequencer::AutomationShape;
+use sequencer::app::automation_lane::{AutomationLaneView, AutomationOption, RECORDING};
+use sequencer::process::ParamTarget;
+use sequencer::macro_engine::ParamScope;
+use sequencer::sequencer::{AutomationShape, BusId};
+
+/// Where a lane is pushed: a track's fields or a group's.
+struct LaneFields {
+    open: FieldKey,
+    lane: FieldKey,
+    options: FieldKey,
+}
+
+const TRACK_LANE: LaneFields = LaneFields {
+    open: f::TRACK_AUTOMATION_OPEN,
+    lane: f::TRACK_AUTOMATION,
+    options: f::TRACK_AUTOMATION_OPTIONS,
+};
+
+const GROUP_LANE: LaneFields = LaneFields {
+    open: f::GROUP_AUTOMATION_OPEN,
+    lane: f::GROUP_AUTOMATION,
+    options: f::GROUP_AUTOMATION_OPTIONS,
+};
 
 #[derive(Default)]
 pub(super) struct AutomationState {
-    shown: HashMap<InstanceId, Shown>,
-    /// Every track instance with a pushed `automation-open`.
-    known: HashSet<InstanceId>,
+    owners: HashMap<InstanceId, Owner>,
+    /// What is automated, as of this song revision and this many recorded
+    /// moves.
+    automated: Vec<(ParamScope, ParamTarget)>,
+    automated_at: Option<(u64, usize)>,
 }
 
-#[derive(Default, PartialEq)]
-struct Shown {
+#[derive(Default)]
+struct Owner {
+    open: bool,
     view: Option<AutomationLaneView>,
-    /// What the picker's list depends on.
+    options: Vec<AutomationOption>,
     options_key: Option<OptionsKey>,
+    /// A group's `automation-overridden`.
+    overridden: bool,
 }
 
-/// The committed song, and the devices (their shared descriptors).
-type OptionsKey = (u64, Vec<(usize, usize)>, Vec<String>);
+/// What the options depend on: a hash of the devices and of the names from
+/// elsewhere, and which parameters are automated.
+type OptionsKey = (u64, Vec<ParamTarget>);
 
-fn options_key(app: &app::App, track: usize) -> OptionsKey {
-    let device = |descriptor: &sequencer::effects::EffectDescriptor| {
-        (descriptor.params.as_ptr() as usize, descriptor.params.len())
+fn options_key(app: &app::App, scope: ParamScope, automated: &[(ParamScope, ParamTarget)]) -> OptionsKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut device = |descriptor: &sequencer::effects::EffectDescriptor| {
+        (descriptor.params.as_ptr() as usize, descriptor.params.len()).hash(&mut hasher);
+        descriptor.name.hash(&mut hasher);
     };
-    let devices = (app.graph.instrument_descriptors.get(track).into_iter().map(device))
-        .chain(app.graph.effect_descriptors.get(track).into_iter().flatten().map(device))
-        .collect();
-    let racks = app.state.pattern.rack_tracks.lock().unwrap();
-    let macros = (racks.get(track).into_iter().flatten())
-        .flat_map(|rack| rack.macros.iter().map(|rack_macro| rack_macro.name.clone()))
-        .chain(app.buses.iter().map(|bus| bus.name.clone()))
-        .collect();
-    (app.state.committed_song_revision(), devices, macros)
+    match scope {
+        ParamScope::Track(track) => {
+            app.graph.instrument_descriptors.get(track).into_iter().for_each(&mut device);
+            app.graph.effect_descriptors.get(track).into_iter().flatten().for_each(&mut device);
+            let racks = app.state.pattern.rack_tracks.lock().unwrap();
+            for rack_macro in racks.get(track).into_iter().flatten().flat_map(|rack| &rack.macros) {
+                rack_macro.name.hash(&mut hasher);
+            }
+            for bus in &app.buses {
+                (bus.id.0, &bus.name).hash(&mut hasher);
+            }
+        }
+        ParamScope::Bus(bus) => {
+            let bus = app.buses.iter().find(|entry| entry.id == bus);
+            bus.into_iter().flat_map(|bus| &bus.effect_descriptors).for_each(device);
+        }
+    }
+    let automated = automated.iter().filter(|(on, _)| *on == scope);
+    (hasher.finish(), automated.map(|(_, target)| target.clone()).collect())
 }
 
-fn view_value(view: &AutomationLaneView) -> Value {
+/// The options by device: `:device`, its `:params` and which of them are
+/// `:automated`.
+fn options_value(options: &[AutomationOption]) -> Value {
+    use crate::values::{list_value, map_value};
+    list_value(options.chunk_by(|a, b| a.device == b.device).map(|params| {
+        let automated = (params.iter().enumerate()).filter(|(_, param)| param.automated);
+        map_value([
+            ("device", Value::String(params[0].device.clone())),
+            ("params", list_value(params.iter().map(|param| Value::String(param.name.clone())))),
+            ("automated", list_value(automated.map(|(index, _)| number(index as f64)))),
+        ])
+    }))
+}
+
+fn view_value(view: &AutomationLaneView, shown: &AutomationOption) -> Value {
     use crate::values::{list_value, map_value};
     let keyword = |name: &str| Value::Keyword(name.to_string());
     let spans = view.spans.iter().map(|span| {
@@ -58,7 +113,8 @@ fn view_value(view: &AutomationLaneView) -> Value {
         list_value([number(base.start_beat), number(base.end_beat), number(base.value as f64)])
     });
     map_value([
-        ("label", Value::String(view.label.clone())),
+        ("device", Value::String(shown.device.clone())),
+        ("param", Value::String(shown.name.clone())),
         ("min", number(view.range.0 as f64)),
         ("max", number(view.range.1 as f64)),
         ("shape", keyword(match view.shape {
@@ -78,42 +134,55 @@ fn view_value(view: &AutomationLaneView) -> Value {
 
 impl HostKinds {
     pub(super) fn sync_automation_lanes(&mut self, pusher: &mut Pusher<'_>, app: &app::App) {
+        let tracks = (self.track_ids.iter().enumerate())
+            .filter_map(|(track, id)| Some(((*id)?, ParamScope::Track(track), &TRACK_LANE)));
+        let groups = app.groups.iter().filter_map(|group| {
+            let id = self.groups.get(&group.id).copied()?;
+            Some((id, ParamScope::Bus(BusId(group.bus_id)), &GROUP_LANE))
+        });
+        let lanes: Vec<_> = tracks.chain(groups).collect();
         let state = &mut self.automation;
-        let live: HashSet<InstanceId> = self.track_ids.iter().flatten().copied().collect();
-        state.known.retain(|id| live.contains(id));
-        state.shown.retain(|id, _| live.contains(id));
-        for (track, id) in self.track_ids.iter().enumerate() {
-            let Some(id) = *id else { continue };
-            let fresh = state.known.insert(id);
-            if !app.automation_lane_open(track) {
-                if state.shown.remove(&id).is_some() || fresh {
-                    pusher.push(id, f::TRACK_AUTOMATION_OPEN, Value::Bool(false));
-                    pusher.push(id, f::TRACK_AUTOMATION, Value::Nil);
+        let at = (app.state.committed_song_revision(), app.recorded_automation().1.len());
+        if state.automated_at != Some(at) {
+            state.automated = app.automated_targets();
+            state.automated_at = Some(at);
+        }
+        let live: HashSet<InstanceId> = lanes.iter().map(|(id, ..)| *id).collect();
+        state.owners.retain(|id, _| live.contains(id));
+        let head = crate::state_values::quantized_pending_head(app);
+        for (id, scope, fields) in lanes {
+            let fresh = !state.owners.contains_key(&id);
+            let owner = state.owners.entry(id).or_default();
+            if matches!(scope, ParamScope::Bus(_)) {
+                let by_hand = app.automation_overridden(scope);
+                if fresh || owner.overridden != by_hand {
+                    pusher.push(id, f::GROUP_AUTOMATION_OVERRIDDEN, Value::Bool(by_hand));
+                    owner.overridden = by_hand;
                 }
-                continue;
             }
-            let opened = !state.shown.contains_key(&id);
-            let shown = state.shown.entry(id).or_default();
-            let key = options_key(app, track);
-            if shown.options_key.as_ref() != Some(&key) {
-                let options = app.automation_options(track);
-                let options = options.iter().map(|option| {
-                    crate::values::map_value([
-                        ("label", Value::String(option.label.clone())),
-                        ("automated", Value::Bool(option.automated)),
-                    ])
+            let key = options_key(app, scope, &state.automated);
+            let renamed = owner.options_key.as_ref() != Some(&key);
+            if renamed {
+                let options = app.automation_options(scope);
+                if fresh || options != owner.options {
+                    pusher.push(id, fields.options, options_value(&options));
+                }
+                owner.options = options;
+                owner.options_key = Some(key);
+            }
+            let open = app.automation_lane_open(scope);
+            let view = open.then(|| app.automation_lane_view_among(scope, &owner.options, head)).flatten();
+            if fresh || owner.view != view || (renamed && view.is_some()) {
+                let shown = view.as_ref().and_then(|view| {
+                    let at = app.automation_option(scope, &owner.options, &view.target)?;
+                    Some(view_value(view, &owner.options[at]))
                 });
-                pusher.push(id, f::TRACK_AUTOMATION_OPTIONS, crate::values::list_value(options));
-                shown.options_key = Some(key);
+                pusher.push(id, fields.lane, shown.unwrap_or(Value::Nil));
+                owner.view = view;
             }
-            let head = crate::state_values::quantized_pending_head(app);
-            let view = app.automation_lane_view(track, head);
-            if opened || shown.view != view {
-                pusher.push(id, f::TRACK_AUTOMATION, view.as_ref().map_or(Value::Nil, view_value));
-                shown.view = view;
-            }
-            if opened {
-                pusher.push(id, f::TRACK_AUTOMATION_OPEN, Value::Bool(true));
+            if fresh || owner.open != open {
+                pusher.push(id, fields.open, Value::Bool(open));
+                owner.open = open;
             }
         }
     }

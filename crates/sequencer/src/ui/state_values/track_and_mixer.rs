@@ -17,7 +17,10 @@ pub(crate) fn track_display_color(
 
 /// Track groups share the track display tint, not a separate authored palette.
 pub(crate) fn themed_track_rgb(color: [f32; 3]) -> [f32; 3] {
-    let (tint, palette) = eseqlisp::theme::track_display_key();
+    let (tint, palette, replacements) = eseqlisp::theme::track_display_key();
+    if let Some(replacement) = replaced_stock_rgb(color, &replacements) {
+        return replacement;
+    }
     tinted_rgb(palette_snapped_rgb(color, &palette), tint)
 }
 
@@ -27,6 +30,24 @@ pub(crate) fn themed_track_rgb(color: [f32; 3]) -> [f32; 3] {
 pub(crate) fn themed_variant_rgb(color: [f32; 3]) -> [f32; 3] {
     let (tint, palette) = eseqlisp::theme::variant_display_key();
     tinted_rgb(palette_snapped_rgb(color, &palette), tint)
+}
+
+/// The theme's own version of a stock track color (`:track-color-<name>`),
+/// when `color` is one and the theme moved its slot off the stock value.
+/// Projects store the stock RGB, so this recolors existing tracks without
+/// touching them; an imported or custom color matches nothing.
+fn replaced_stock_rgb(
+    color: [f32; 3],
+    replacements: &[eseqlisp::backend::Color; eseqlisp::theme::TRACK_COLOR_SLOTS],
+) -> Option<[f32; 3]> {
+    // Under one 8-bit step: theme files keep three decimals.
+    let same = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.002);
+    let index = sequencer::track_color::TRACK_COLOR_PALETTE
+        .iter()
+        .position(|stock| same(color, [stock.r, stock.g, stock.b]))?;
+    let slot = replacements[index];
+    let replacement = [slot.r, slot.g, slot.b];
+    (!same(color, replacement)).then_some(replacement)
 }
 
 fn tinted_rgb(color: [f32; 3], tint: eseqlisp::backend::Color) -> [f32; 3] {

@@ -384,12 +384,13 @@ pub(crate) fn automate_param_edit(
 pub(crate) fn automate_edit(
     app: &mut app::App,
     shared: &SharedHandles,
-    track: usize,
+    scope: impl Into<sequencer::macro_engine::ParamScope>,
     targets: &[(sequencer::process::ParamTarget, f32)],
 ) -> bool {
-    // The track's automation lane shows what was last touched.
+    let scope = scope.into();
+    // The track's or group's automation lane shows what was last touched.
     if let Some((target, _)) = targets.first() {
-        app.show_automation(track, target);
+        app.show_automation(scope, target);
     }
     if targets.is_empty() || !shared.state.is_playing() {
         return false;
@@ -399,15 +400,34 @@ pub(crate) fn automate_edit(
     // Each is tried: a band of an EQ moves several at once.
     let moved = (targets.iter()).filter(|(target, value)| {
         if recording {
-            app.record_automation(track, target, *value, now)
+            app.record_automation(scope, target, *value, now)
         } else {
-            app.override_automation(track, target, *value)
+            app.override_automation(scope, target, *value)
         }
     });
     let moved = moved.count();
     // Outside its automation the pattern's value is edited, whole: a curve
     // half on automation keeps the rest of its move there.
     moved == targets.len()
+}
+
+/// [`automate_edit`] for params of the effect in `slot` of the bus at
+/// `bus_idx`: a group's effects are automated as a track's are. `false`
+/// too for a bus no group has.
+pub(crate) fn automate_bus_edit(
+    app: &mut app::App,
+    shared: &SharedHandles,
+    bus_idx: usize,
+    slot: usize,
+    updates: &[(usize, f32)],
+) -> bool {
+    let Some(bus) = app.buses.get(bus_idx).map(|bus| bus.id) else {
+        return false;
+    };
+    let targets: Option<Vec<_>> = (updates.iter())
+        .map(|&(param, value)| Some((app.effect_automation_target(bus, slot, param)?, value)))
+        .collect();
+    targets.is_some_and(|targets| automate_edit(app, shared, bus, &targets))
 }
 
 /// Divert already-resolved, already-clamped base-value edits into the live

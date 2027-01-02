@@ -204,7 +204,6 @@ fn node_stops_double_click_identity(node: &LayoutNode) -> bool {
                 | "curve-editor"
                 | "eq8-editor"
                 | "automation-lane"
-                | "curve-lane"
                 | "dropdown"
                 | "text-input"
                 | "number-picker"

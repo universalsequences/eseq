@@ -53,6 +53,9 @@ pub(super) fn handle(
                 (Some(name), Some(folder)) => {
                     match sequencer::lisp_host::move_saved_instrument(&name, &folder) {
                         Ok(new_name) => {
+                            // Its bank moved along; the new name may be
+                            // remembered as having none.
+                            sequencer::lisp_host::clear_instrument_preset_bank_cache();
                             crate::instrument_favorites::rename_favorite_instrument(&name, &new_name);
                             if let Err(error) = editor
                                 .runtime_mut()

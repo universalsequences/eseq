@@ -205,6 +205,9 @@ impl Editor {
                 self.mark_needs_redraw();
             }
             (None, true) => {
+                // A menu closed by its own item's handler fires no close
+                // request that finds it open.
+                crate::widget_render::context_menu::close_branches();
                 let previous = self.active_leaf_mut().modal_focus_return.take().flatten();
                 let restored = previous.as_ref().and_then(|previous| {
                     let layout = self.runtime.current_layout.as_deref()?;
@@ -232,9 +235,14 @@ impl Editor {
                 self.mark_needs_redraw();
             }
             (Some(modal), true) => {
+                let in_submenu = modal.widget_type == "context-menu"
+                    && !crate::widget_render::context_menu::branch(&modal).is_empty();
                 // Nothing focused while the modal is open is focus that
                 // escaped (another tile's click cleared this one's): trap it.
                 let Some(focused_id) = self.active_leaf().focused_widget_id else {
+                    if in_submenu {
+                        return;
+                    }
                     self.focus_first_focusable_in(&modal);
                     self.mark_needs_redraw();
                     return;
@@ -258,6 +266,11 @@ impl Editor {
                 // overlay modal lost its focus to the first button.
                 match previous.and_then(|previous| remapped_focus_node(&modal, &previous, None)) {
                     Some(node) => self.set_focused_widget(node),
+                    // The focused row scrolled out of an open submenu: stay in
+                    // that submenu, not back at the parent menu's first row.
+                    // With no focus the menu keys start from its first
+                    // visible row.
+                    None if in_submenu => self.clear_focused_widget(),
                     None => self.focus_first_focusable_in(&modal),
                 }
                 self.mark_needs_redraw();
@@ -301,7 +314,7 @@ impl Editor {
             return;
         };
         if node.widget_type == "context-menu" {
-            crate::widget_render::context_menu::close_branches(&node);
+            crate::widget_render::context_menu::close_branches();
         }
         let Some(callback) = node.props.get("on-close").cloned() else {
             return;

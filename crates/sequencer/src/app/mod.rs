@@ -51,6 +51,8 @@ pub use instances::{
     INSTANCE_KINDS_PROJECT_VERSION,
 };
 pub mod mixer_controls;
+pub mod voice_pool;
+pub mod combo_values;
 mod params;
 pub mod project_precompile;
 mod projects;
@@ -88,6 +90,7 @@ pub mod song_region;
 pub mod sound_binding;
 pub mod sound_palette;
 pub mod take_edit;
+mod take_overdub;
 pub mod take_recording;
 pub mod song_transport;
 mod synth;
@@ -1179,6 +1182,8 @@ pub struct App {
     /// Engaged sequenced mute/solo holds keyed by resolved target
     /// (docs/jaki-mixer-control-routes-spec.md §3); values are release samples.
     pub(crate) mixer_control_holds: crate::mixer_control::MixerControlHolds<mixer_controls::MixerControlHoldKey>,
+    /// Fades and bookkeeping of the slice voice pool (docs/voice-pool-spec.md).
+    pub(crate) voice_pool_runtime: voice_pool::VoicePoolRuntime,
     pub sampler_paths: Vec<Option<PathBuf>>,
     /// Audio-track region players and their published snapshots.
     pub(crate) audio_players: crate::audio_track::AudioTrackPlayers,
@@ -1217,7 +1222,7 @@ pub struct App {
     /// transitions go through the methods in `song_transport.rs`.
     pub song_transport_mode: song_transport::SongTransportMode,
     /// What the engaged recording writes (docs/unified-transport-spec.md 5):
-    /// stamped from the Take | Pattern toggle when recording engages, cleared
+    /// stamped from the record target when recording engages, cleared
     /// at Stop (or when Record is disengaged during `SongPlayback`). `Capture`
     /// accompanies `ArrangementCapture` (takes, audio takes, and scene/clip
     /// launches into the arrangement); `Overdub` rides `SongPlayback` and
@@ -1267,7 +1272,7 @@ pub struct App {
     /// Automated parameters set by hand while their automation played, with
     /// the value they hold until Back to Arrangement.
     pub(crate) automation_overrides:
-        std::collections::HashMap<(usize, crate::process::ParamTarget), f32>,
+        std::collections::HashMap<crate::macro_engine::ScopedParamTarget, f32>,
     pub(crate) scene_push_owner: scene_push_lane::ScenePushOwner,
     /// What `schedule_arrangement_params` last handed the scheduler.
     pub(crate) scheduled_arrangement_params: scene_push_lane::ScheduledParamsKey,
@@ -3263,6 +3268,7 @@ impl App {
             grooves: Vec::new(),
             instances: crate::project::ProjectInstances::default(),
             mixer_control_holds: crate::mixer_control::MixerControlHolds::default(),
+            voice_pool_runtime: voice_pool::VoicePoolRuntime::default(),
             sampler_paths: Vec::new(),
             audio_players: Default::default(),
             audio_tracks: Default::default(),

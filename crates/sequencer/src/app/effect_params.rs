@@ -1221,6 +1221,10 @@ impl App {
                     crate::macro_engine::ParamScope::Track(track),
                     crate::process::ParamTarget::TrackPan,
                 ) if track < self.tracks.len() => self.push_track_pan(track),
+                (
+                    crate::macro_engine::ParamScope::Bus(bus),
+                    crate::process::ParamTarget::TrackVolume,
+                ) => self.push_bus_volume(bus),
                 _ => {}
             }
         }

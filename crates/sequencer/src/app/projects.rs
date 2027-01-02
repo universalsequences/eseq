@@ -1476,12 +1476,22 @@ impl App {
     pub fn add_bus_channel(&mut self, name: impl Into<String>) -> BusId {
         // Above every live bus AND every bus a group still names: should a
         // group ever outlive its bus, a new group must not adopt that id and
-        // end up sharing one bus with it.
+        // end up sharing one bus with it. Nor may it take over the automation
+        // a dissolved group left in the arrangement.
+        let automated: Vec<u64> = self.state.with_committed_arrangement(|arrangement| {
+            (arrangement.into_iter().flat_map(|arrangement| &arrangement.automation))
+                .filter_map(|lane| match lane.scope {
+                    crate::macro_engine::ParamScope::Bus(bus) => Some(bus.0),
+                    crate::macro_engine::ParamScope::Track(_) => None,
+                })
+                .collect()
+        });
         let next_id = self
             .buses
             .iter()
             .map(|bus| bus.id.0)
             .chain(self.groups.iter().map(|group| group.bus_id))
+            .chain(automated)
             .max()
             .unwrap_or(crate::sequencer::DEFAULT_BUS_B_ID)
             .saturating_add(1);

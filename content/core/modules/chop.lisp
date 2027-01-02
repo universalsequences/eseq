@@ -24,10 +24,17 @@
 ;;
 ;; Everything but `clip-chop` is pure and runs in a generator :tick;
 ;; `clip-chop` reads the clip, so it runs where `audio-clips` does (the UI).
+;;
+;; A chop can be saved as a value (docs/combo-values-spec.md): it is then
+;; named by the audio it spans, not by a clip, and (chop-value ref) gives it
+;; back as a chop of whichever clip holds that audio now:
+;;
+;;   (host-command "chop-save" (dict :chop (chop-nth pads 0) :name "kick"))
+;;   :tick (eseq.chop/chop-hit (chop-value "kick") :dur 0.25)
 
 (module eseq.chop)
 
-(export chop clip-chop chop-sub chop-split chop-cuts chop-nth chop-wrap chop-with chop-hit)
+(export chop clip-chop chop-sub chop-split chop-cuts chop-nth chop-wrap chop-with chop-hit combo-hit)
 
 ;; The span of `len` frames starting `offset` frames into `clip` on `track`.
 (def chop (track clip offset len)
@@ -93,14 +100,41 @@
 ;; sixteenth long is :dur 0.25), :rate / :pitch / :gain multiply or add to
 ;; the chop's own, :fade is milliseconds or (in out). A nil chop fires
 ;; nothing, so an empty bank is silent rather than an error.
-(def chop-hit (c &key (at 0) (dur nil) (rate 1) (pitch 0) (gain 1) (fade 2))
+;;
+;; :combo (an id or a name; or the chop's own :combo) plays it on a voice of
+;; the project's voice pool, routed into that combo's submix bus, instead of
+;; on the chop's track (docs/voice-pool-spec.md). :voice (or the chop's own
+;; :voice) names which of the combo's chops it is, and so which mixer strip
+;; it has: (chop-hit c :combo "verse" :voice :vocals).
+(def chop-hit (c &key (at 0) (dur nil) (rate 1) (pitch 0) (gain 1) (fade 2) (combo nil) (voice nil))
   (if (not c)
     false
     (let ((r (* rate (chop-num (get c :rate) 1)))
           (p (+ pitch (chop-num (get c :pitch) 0)))
-          (g (* gain (chop-num (get c :gain) 1))))
+          (g (* gain (chop-num (get c :gain) 1)))
+          (cb (if combo combo (get c :combo)))
+          (v (if cb (if (not (= voice nil)) voice (get c :voice)) nil)))
       (if (number? dur)
         (seq-emit-slice :track c.track :clip c.clip :at at :offset c.offset :len c.len
-                        :dur dur :rate r :pitch p :gain g :fade fade)
+                        :dur dur :rate r :pitch p :gain g :fade fade :combo cb :voice v)
         (seq-emit-slice :track c.track :clip c.clip :at at :offset c.offset :len c.len
-                        :rate r :pitch p :gain g :fade fade)))))
+                        :rate r :pitch p :gain g :fade fade :combo cb :voice v)))))
+
+;; Fire every chop of a saved combo from a generator :tick
+;; (docs/combo-values-spec.md). `value` is what (combo-value ref) or
+;; (combo-saved combo) returns; each of its chops plays on its own voice of
+;; `combo` (an id or a name). The keys are chop-hit's, applied to every
+;; chop. A nil value, and a chop whose audio the project no longer holds,
+;; fire nothing. Returns how many chops fired.
+;;
+;;   :tick (eseq.chop/combo-hit (combo-saved "A") :combo "A" :dur 4)
+;;
+;; The value's mutes and levels are strips, not part of a hit: recalling the
+;; value into the combo sets them (host-command "combo-recall").
+(def combo-hit (value &key (combo nil) (at 0) (dur nil) (rate 1) (pitch 0) (gain 1) (fade 2))
+  (if (or (not (map? value)) (not combo))
+    0
+    (len (filter (lambda (entry)
+                   (chop-hit entry.chop :combo combo :voice entry.voice
+                             :at at :dur dur :rate rate :pitch pitch :gain gain :fade fade))
+                 value.chops))))

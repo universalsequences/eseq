@@ -110,6 +110,12 @@ This mode stops transport and holds selection fixed. It dispatches the real
 Lisp natives and their history host commands, verifies the actual track/bus
 state changed, then runs reactive sync, frame building, and Metal capture.
 Every transition must leave all runtime UI rebuild/relayout counters unchanged.
+
+`ESEQ_UI_REPLAY_MODE=select` clicks through the tracks and `=play` toggles the
+transport with every track armed, timing each gesture to its drawn frame.
+`ESEQ_UI_REPLAY_GESTURES` sets how many (24), and `ESEQ_UI_REPLAY_SETUP` is Lisp
+to run first, such as opening a sidebar tab. In the app itself,
+`ESEQ_DEBUG_RECORD_STAMP=1` prints every event-loop pass over 8 ms by stage.
 The JSON separates dispatch-plus-sync, frame building, and renderer timings;
 the PNG captures the first track solo. These are state-to-render measurements,
 not physical click-to-display latency. Shared bus/group state is refreshed from

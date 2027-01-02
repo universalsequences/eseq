@@ -7,8 +7,9 @@
 ;;
 ;; The buffer opens in the right-side pane inspect mode uses (M-x Edit
 ;; Theme). A theme file only sets some slots; the rest keep whatever the
-;; previously loaded theme left behind, so rows the file does not set are
-;; marked "inherited". Editing one adds it to the file on Save.
+;; previously loaded theme left behind (track-color-* go back to the stock
+;; colors instead), so rows the file does not set are marked "inherited".
+;; Editing one adds it to the file on Save.
 ;;
 ;; Render root: registers the buffer and its mode at top level. Import it
 ;; only from main.lisp.

@@ -1,7 +1,7 @@
 //! The factory arrangement view, ported to the kinds (kind-bindings spec §13
 //! stage 8, eseq-0l17.15).
 
-use super::views::{assert_ported, distro, instance_bindings, widgets_with_prop};
+use super::views::{assert_ported, distro, instance_bindings, widget_keyed, widgets_with_prop};
 use super::*;
 use sequencer::sequencer::{ClipId, LaneSource, PatternId};
 
@@ -244,21 +244,25 @@ fn clip_note_dots_match_the_views_flattening() {
     assert_eq!(format!("{:?}", h.eval(flattened)), "(4 true)");
 }
 
-/// The transport's Take | Pattern toggle is saved with the project, and a
-/// project saved without it records into patterns.
+/// The last-used record button and arrangement overdub are saved with the
+/// project; a project saved without them records into patterns, replacing.
 #[test]
 fn the_record_target_is_saved_with_the_project() {
     let mut h = distro();
     let takes = |h: &Harness| h.app.state.transport.record_into_takes.load(std::sync::atomic::Ordering::Relaxed);
-    h.eval("(eseq.transport/toggle-record-target!)");
+    let overdub = |h: &Harness| h.app.state.transport.take_overdub.load(std::sync::atomic::Ordering::Relaxed);
+    h.eval("(set! transport.record-target \"take\")");
+    h.eval("(set! transport.take-overdub true)");
     h.drain();
-    assert!(takes(&h), "the toggle sets Take");
+    assert!(takes(&h) && overdub(&h));
     let Value::String(saved) = h.eval("(str (eseq.views/saved-state))") else { panic!("saved state") };
     assert!(saved.contains("eseq.transport.record-target"), "{saved}");
+    assert!(saved.contains("eseq.transport.take-overdub"), "{saved}");
     h.eval("(set! eseq.views/opened-extras (list))");
     h.eval("(run-hook eseq.views/restore-extras-hook)");
     h.drain();
     assert!(!takes(&h), "a project without it records into patterns");
+    assert!(!overdub(&h), "a project without it replaces");
 }
 
 /// A capture in flight draws from `song.pending-*`: the recorded take and
@@ -474,6 +478,21 @@ fn a_capture_in_flight_grows_the_rack_row() {
         .expect("the member's row grows too");
     assert_eq!(get(member, "end"), Value::Number(0.0));
 
+    // Launching latches the lanes; what the capture prints stays bright, in
+    // the overview of the group too.
+    h.app.state.latch_song_manual_override([0]);
+    h.settle();
+    for list in ["rack-lane-items", "group-overview-items"] {
+        let drawn = items(&h.eval(&format!("(eseq.arrangement/{list} (first (eseq.kinds/groups)))")));
+        let growing: Vec<_> =
+            drawn.iter().filter(|item| get(item, "grow") == Value::Bool(true)).collect();
+        assert!(!growing.is_empty(), "{list} shows the recording");
+        for item in growing {
+            assert!(matches!(item, Value::Map(map) if map.get("dimmed")
+                .is_none_or(|dimmed| *dimmed.borrow() != Value::Bool(true))), "{list}");
+        }
+    }
+
     h.app.song_capture_cancel().expect("cancel");
     h.settle();
     let pending = items(&h.eval("(let ((g (first (eseq.kinds/groups)))) g.pending-arr-clips)"));
@@ -588,6 +607,24 @@ fn a_clip_bearing_rack_draws_a_rack_row_of_ring_summaries() {
         assert_eq!(get(item, "label"), s(&format!("Pattern {pid}")));
         assert_eq!(get(item, "id"), s(&format!("rack-{}-{member}", id.0)));
     }
+
+    // Played over by hand, a member's clips recede; the rack's own row does
+    // once no member plays it.
+    let dimmed = |h: &mut Harness| {
+        h.settle();
+        ["(eseq.arrangement/track-items 0)", "(eseq.arrangement/track-items 1)",
+         "(eseq.arrangement/rack-lane-items (first (eseq.kinds/groups)))"]
+            .map(|list| get(&items(&h.eval(list))[0], "dimmed") == Value::Bool(true))
+    };
+    assert_eq!(dimmed(&mut h), [false, false, false]);
+    h.app.state.latch_song_manual_override([0]);
+    assert_eq!(dimmed(&mut h), [true, false, false]);
+    h.app.state.latch_song_manual_override([1]);
+    assert_eq!(dimmed(&mut h), [true, true, true]);
+    let lane = rack_lane(&h).expect("the rack row's lane");
+    assert_eq!(get(&items(&lane["items"])[0], "dimmed"), Value::Bool(true), "drawn so");
+    h.app.state.clear_song_manual_latch();
+    assert_eq!(dimmed(&mut h), [false, false, false]);
 
     // A click on one binds the member's pattern in that rack clip as the
     // track's edit focus, and lights the item.
@@ -839,8 +876,8 @@ fn the_view_follows_the_playhead_until_a_hand_scroll() {
     h.app.song_capture_cancel().expect("cancel");
 }
 
-/// eseq-vum0: a recorded scene push draws on the push lane under the scene
-/// lane — labeled with its target scene, its curve as item content — and
+/// eseq-vum0: a recorded scene push draws on the push lane, the first row of
+/// the track scroller and there only while there are pushes — labeled with its target scene, its curve over it — and
 /// the lane's delete gesture removes it as one arrangement edit.
 #[test]
 fn recorded_scene_pushes_draw_and_delete_on_the_push_lane() {
@@ -850,6 +887,12 @@ fn recorded_scene_pushes_draw_and_delete_on_the_push_lane() {
     h.command("clone-pattern", Value::Nil);
     h.settle();
     assert_eq!(h.eval("(len (eseq.arrangement/push-items))"), Value::Number(0.0));
+    let lane_shown = |h: &Harness| {
+        let scroller = widget_keyed(&h.buffer_tree("*arrangement*").0, "track-scroll")
+            .expect("the track scroller");
+        scroller.values().any(|value| widget_keyed(value, "push-lane").is_some())
+    };
+    assert!(!lane_shown(&h), "no pushes, no lane");
     let mut arrangement = h.app.state.committed_arrangement().expect("arrangement");
     let id = arrangement.allocate_clip_id().expect("id");
     arrangement.end_beat = arrangement.end_beat.max(16.0);
@@ -868,6 +911,7 @@ fn recorded_scene_pushes_draw_and_delete_on_the_push_lane() {
 
     let pushes = items(&h.eval("(eseq.arrangement/push-items)"));
     assert_eq!(pushes.len(), 1);
+    assert!(lane_shown(&h), "it scrolls with the tracks");
     let item = &pushes[0];
     assert_eq!(get(item, "id"), Value::Number(id.0 as f64));
     assert_eq!(get(item, "start"), Value::Number(4.0));
@@ -875,15 +919,16 @@ fn recorded_scene_pushes_draw_and_delete_on_the_push_lane() {
     let Value::String(label) = get(item, "label") else { panic!("a label") };
     assert!(label.starts_with("→ "), "names the target scene: {label}");
     assert_eq!(
-        h.eval("(let ((p (first (eseq.arrangement/push-items)))) (len (get (get p :content) :curve)))"),
+        h.eval("(len (get (first (get (eseq.arrangement/push-curve) :spans)) :points))"),
         Value::Number(2.0),
-        "the curve rides as item content"
+        "with its curve"
     );
 
     h.eval(&format!("(eseq.arrangement/push-lane-action (dict :type :delete-items :ids (list {})))", id.0));
     h.settle();
     assert!(h.app.state.committed_arrangement().expect("arrangement").push_lane.is_empty());
     assert_eq!(h.eval("(len (eseq.arrangement/push-items))"), Value::Number(0.0));
+    assert!(!lane_shown(&h), "the lane leaves with its last push");
 
     // Cmd+A selects the pushes with everything else (they light up), and
     // the region delete Backspace sends takes them too.
@@ -933,7 +978,7 @@ fn a_fader_follows_its_automation_and_a_hand_on_it() {
     assert!(h.app.automation_overridden(0));
     assert_eq!(h.app.shown_automation(0), Some(ParamTarget::TrackVolume), "the lane shows it");
     let view = h.app.automation_lane_view(0, None).unwrap();
-    assert_eq!((view.label.as_str(), view.unit.as_str()), ("Track volume", "dB"));
+    assert_eq!((view.target.clone(), view.unit.as_str()), (ParamTarget::TrackVolume, "dB"));
     assert!((view.scale + view.offset - 6.0).abs() < 1.0e-4, "its top is +6 dB");
     // Past the span the fader is the track's own again, and edits it.
     h.app.drive_arrangement_automation(Some(9.0));
@@ -942,69 +987,76 @@ fn a_fader_follows_its_automation_and_a_hand_on_it() {
     assert_eq!(h.app.state.pattern.track_params[0].get_volume(), 0.5);
 }
 
-/// The automation lane: shown from the header, on a picked parameter, edited
-/// through the widget's events, and marked on the knob. A sweep selects a
-/// range that Delete clears.
+/// Automation is drawn over the track's own lane: picked in its header by
+/// device and parameter, edited through the widget's events, and marked in
+/// both menus. A sweep selects a range that Delete clears.
 #[test]
-fn an_automation_lane_shows_edits_and_clears() {
+fn automation_shows_over_the_lane_edits_and_clears() {
     let mut h = distro();
     h.app.set_arrangement_view_visible(true);
     h.rack_track();
     let track = 2;
-    assert!(!h.app.automation_options(track).is_empty(), "its rack macros");
     h.app
         .arr_clip_create(track, 0.0, 16.0, LaneSource::Pattern(PatternId(1)), 0.0)
         .expect("clip");
     h.settle();
-    let lane = |h: &Harness| {
-        let mut lanes = Vec::new();
-        widgets_with_prop(&h.buffer_tree("*arrangement*").0, "spans", &mut lanes);
-        lanes.into_iter().next()
+    let tid = h.app.track_registry.id_at(track).unwrap().0;
+    let t = format!("(nth (eseq.kinds/tracks) {track})");
+    let drawn = |h: &Harness, key: String| widget_keyed(&h.buffer_tree("*arrangement*").0, &key);
+    let curve = |h: &Harness| match &drawn(h, format!("track-lane-{track}")).expect("the lane")["curve"] {
+        Value::Map(curve) => Some(curve.iter().map(|(k, v)| (k.clone(), v.borrow().clone())).collect::<HashMap<_, _>>()),
+        _ => None,
     };
-    assert!(lane(&h).is_none(), "hidden until asked for");
-    h.eval(&format!("(eseq.arrangement/toggle-automation! (nth (eseq.kinds/tracks) {track}))"));
+    let menu = |h: &Harness, which: &str| drawn(h, format!("arr-automation-{which}-{tid}"));
+    let dots = |h: &Harness, which: &str| items(&menu(h, which).unwrap()["dots"]).len();
+    // Both menus are always there; the second is empty without a device.
+    let devices = menu(&h, "device").expect("the device menu");
+    assert_eq!((devices["value"].clone(), dots(&h, "device")), (s("None"), 0));
+    assert!(menu(&h, "param").is_none() && curve(&h).is_none());
+
+    h.eval(&format!("(host-command \"automation-pick\" (dict :track {track} :device \"Macros\"))"));
     h.settle();
-    let shown = lane(&h).expect("the lane");
+    let shown = curve(&h).expect("the curve");
     assert_eq!(items(&shown["spans"]).len(), 0);
     assert!(!items(&shown["base"]).is_empty(), "the patterns' line");
-
-    let options = h.app.automation_options(track);
-    let picked = options.last().unwrap().clone();
-    h.eval(&format!(
-        "(host-command \"automation-pick\" (dict :track {track} :label {:?}))",
-        picked.label
-    ));
+    assert_eq!(menu(&h, "device").unwrap()["value"], s("Macros"));
+    h.eval(&format!("(host-command \"automation-pick\" (dict :track {track} :device \"Mixer\" :param \"Pan\"))"));
     h.settle();
-    let shown = lane(&h).unwrap();
-    let Value::Number(min) = shown["min"] else { panic!("a range") };
+    assert_eq!(menu(&h, "param").unwrap()["value"], s("Pan"));
+    assert_eq!(h.app.shown_automation(track), Some(sequencer::process::ParamTarget::TrackPan));
+
     let act = |h: &mut Harness, event: &str| {
-        h.eval(&format!(
-            "(eseq.arrangement/automation-action (nth (eseq.kinds/tracks) {track}) (dict {event}))"
-        ));
+        h.eval(&format!("(eseq.arrangement/automation-action {t} (dict {event}))"));
         h.settle();
     };
-    act(&mut h, &format!(":type :add-point :time 4 :value {min}"));
+    act(&mut h, ":type :add-point :time 4 :value -1");
     assert_eq!(h.app.song_edit_error, None);
-    assert_eq!(h.app.state.committed_arrangement().unwrap().automation.len(), 1);
-    let shown = lane(&h).unwrap();
-    let spans = items(&shown["spans"]);
+    let spans = items(&curve(&h).unwrap()["spans"]);
     assert_eq!((get(&spans[0], "start"), get(&spans[0], "end")), (Value::Number(0.0), Value::Number(16.0)));
-    assert!(h.app.automation_options(track)[0].automated, "it leads the picker now");
-    assert_eq!(h.app.automated_params().len(), 1);
+    assert_eq!((dots(&h, "device"), dots(&h, "param")), (1, 1));
+
+    // Back on the device it lands on what is automated there.
+    let pick = |h: &mut Harness, device: &str| {
+        h.eval(&format!("(host-command \"automation-pick\" (dict :track {track} :device \"{device}\"))"));
+        h.settle();
+    };
+    pick(&mut h, "Macros");
+    assert_eq!(dots(&h, "param"), 0);
+    pick(&mut h, "Mixer");
+    assert_eq!(menu(&h, "param").unwrap()["value"], s("Pan"));
 
     act(&mut h, ":type :select-range :start 4 :end 8");
-    assert_ne!(lane(&h).unwrap()["selection-rect"], Value::Nil);
+    assert_ne!(curve(&h).unwrap()["selection"], Value::Nil);
     act(&mut h, ":type :delete-range");
-    let shown = lane(&h).unwrap();
-    assert_eq!(shown["selection-rect"], Value::Nil);
+    let shown = curve(&h).unwrap();
+    assert_eq!(shown["selection"], Value::Nil);
     assert_eq!(items(&shown["spans"]).len(), 2, "the range is the pattern's again");
 
-    // The saved view brings the lane back.
-    let saved = h.eval("(map |t| t.tid (filter |t| t.automation-open (eseq.kinds/tracks)))");
-    assert_eq!(items(&saved).len(), 1);
-    h.eval(&format!("(eseq.arrangement/toggle-automation! (nth (eseq.kinds/tracks) {track}))"));
+    // "None" gives the lane back to its clips; what is automated stays marked.
+    h.eval(&format!("(host-command \"automation-show\" (dict :track {track} :open false))"));
     h.settle();
-    assert!(lane(&h).is_none());
+    assert!(curve(&h).is_none());
+    assert_eq!((menu(&h, "device").unwrap()["value"].clone(), dots(&h, "device")), (s("None"), 1));
 }
 
 /// eseq-vum0: a sweep on the push lane selects a time range of it alone;
@@ -1082,6 +1134,52 @@ fn push_lane_sweeps_clear_a_range_and_edges_resize() {
     assert!((pushed.value_at(5.0) - 0.125).abs() < 1.0e-4, "the curve stays in time");
 }
 
+/// eseq-vum0.7: a push's curve is edited as automation is, point by point,
+/// each edit one undo step; its last point takes the push along.
+#[test]
+fn a_pushes_curve_is_edited_point_by_point() {
+    use sequencer::sequencer::{ScenePushPoint, ScenePushRegion};
+    let mut h = distro();
+    h.app.set_arrangement_view_visible(true);
+    h.command("clone-pattern", Value::Nil);
+    h.settle();
+    let mut arrangement = h.app.state.committed_arrangement().expect("arrangement");
+    let id = arrangement.allocate_clip_id().expect("id");
+    arrangement.end_beat = arrangement.end_beat.max(16.0);
+    let points = vec![ScenePushPoint { beat: 0.0, value: 0.0 }, ScenePushPoint { beat: 4.0, value: 1.0 }];
+    arrangement.push_lane.push(ScenePushRegion {
+        id, start_beat: 4.0, end_beat: 12.0, target_scene: 1, points,
+    });
+    h.app.state.set_committed_arrangement(Some(arrangement)).expect("commit");
+    h.settle();
+    let act = |h: &mut Harness, event: &str| {
+        h.eval(&format!("(eseq.arrangement/push-lane-action (dict {event}))"));
+        h.settle();
+    };
+    let points = |h: &Harness| -> Vec<(f64, f32)> {
+        let song = h.app.state.committed_arrangement().unwrap();
+        song.push_lane.iter().flat_map(|push| push.points.iter().map(|p| (p.beat, p.value))).collect()
+    };
+    let lane = widget_keyed(&h.buffer_tree("*arrangement*").0, "push-lane").expect("the lane");
+    assert!(matches!(lane["curve"], Value::Map(_)), "the lane edits a curve");
+
+    act(&mut h, ":type :add-point :time 10 :value 0.5");
+    assert_eq!(points(&h), [(0.0, 0.0), (4.0, 1.0), (6.0, 0.5)]);
+    act(&mut h, &format!(":type :move-point :span {} :index 1 :time 30 :value 2", id.0));
+    assert_eq!(points(&h), [(0.0, 0.0), (6.0, 1.0), (6.0, 0.5)], "between its neighbours, up to 1");
+    sequencer::app::edit::undo(&mut h.app);
+    h.settle();
+    assert_eq!(points(&h), [(0.0, 0.0), (4.0, 1.0), (6.0, 0.5)], "one undo step");
+    act(&mut h, ":type :add-point :time 14 :value 0.5");
+    assert_eq!(points(&h).len(), 3, "there is no push to edit there");
+
+    for left in [2, 1, 0] {
+        act(&mut h, &format!(":type :delete-point :span {} :index 0", id.0));
+        assert_eq!(points(&h).len(), left);
+    }
+    assert!(h.app.state.committed_arrangement().unwrap().push_lane.is_empty());
+}
+
 /// eseq-vum0: while an edge of a push drags, its curve keeps its beats (an
 /// edge cut in trims it, one pulled out holds) instead of stretching across
 /// the ghost — the ghost draws exactly the curve the release commits.
@@ -1111,8 +1209,10 @@ fn push_resize_ghost_draws_the_curve_the_release_commits() {
     // The drawn curve as (offset, value) pairs; offsets are region fractions.
     let curve = |h: &mut Harness| -> Vec<(f64, f64)> {
         let flat = h.eval(
-            "(reduce |acc p| (append acc (list p.offset p.value)) '() \
-               (get (get (first (eseq.arrangement/push-items)) :content) :curve))",
+            "(let ((span (first (get (eseq.arrangement/push-curve) :spans))) \
+                   (start (get span :start)) (length (- (get span :end) start))) \
+               (reduce |acc p| (append acc (list (/ (- (first p) start) length) (nth p 1))) '() \
+                 (get span :points)))",
         );
         let Value::List(items) = flat else { panic!("curve list, got {flat:?}") };
         let numbers: Vec<f64> = items
@@ -1350,6 +1450,220 @@ fn the_mixer_clip_stop_hands_a_playing_track_back() {
         let recorded = if record { vec![(1.0, 4.0), (8.0, 16.0)] } else { vec![(8.0, 16.0)] };
         assert_eq!(spans, recorded, "a recording ends the clip where it was stopped");
     }
+}
+
+/// A clip-bearing rack's header mixes its bus, and its tile is its members'
+/// tiles as one: it shows the rack clip, and a click takes every member off
+/// the timeline or hands them all back, without touching any other track.
+#[test]
+fn a_rack_header_mixes_its_bus_and_switches_its_members() {
+    let mut h = distro();
+    h.rack_track();
+    let (group, _) = h.app.create_drum_rack_recorded(None).expect("rack");
+    h.app.assign_rack_pad_track_recorded(group, 36, 0).expect("kick pad");
+    h.app.assign_rack_pad_track_recorded(group, 38, 1).expect("snare pad");
+    h.app.convert_rack_to_clips_recorded(group).expect("clips");
+    h.app.set_arrangement_view_visible(true);
+    h.app.arr_clear().expect("clears");
+    for track in 0..h.app.tracks.len() {
+        h.app.set_arrangement_hold(track, true).expect("holds");
+    }
+    h.command("set-scene-launch-quantize", Value::String("off".to_string()));
+    h.share_buses_and_groups();
+    h.settle();
+
+    let press = |h: &mut Harness, key: String, prop: &str, args: Vec<Value>| {
+        h.settle();
+        let widget = widget_keyed(&h.buffer_tree("*arrangement*").0, &key)
+            .unwrap_or_else(|| panic!("{key} is drawn"));
+        let handler = widget[prop].clone();
+        h.editor.runtime_mut().invoke(handler, args).expect("runs");
+        h.drain();
+        h.settle();
+    };
+    let bus = |h: &mut Harness, field: &str| {
+        h.eval(&format!("(let ((g (first (eseq.kinds/groups))) (b g.bus)) b.{field})"))
+    };
+    press(&mut h, format!("rack-mute-{group}"), "on-click", vec![Value::Nil]);
+    h.share_buses_and_groups();
+    h.settle();
+    assert_eq!(bus(&mut h, "muted"), Value::Bool(true));
+    press(&mut h, format!("rack-volume-control-{group}"), "on-change", vec![Value::Number(0.25)]);
+    h.share_buses_and_groups();
+    h.settle();
+    assert_eq!(bus(&mut h, "volume"), Value::Number(0.25));
+
+    let playing = |h: &mut Harness| -> Vec<bool> {
+        h.sync();
+        (0..h.app.tracks.len())
+            .map(|track| h.track_field(track, "overriding") != Value::Number(0.0))
+            .collect()
+    };
+    let text = |h: &mut Harness| {
+        h.sync();
+        h.eval("(eseq.arrangement/rack-tile-text (first (eseq.kinds/groups)))")
+    };
+    let only_rack = |playing: &[bool]| {
+        playing[0] && playing[1] && playing[2..].iter().all(|on| !on)
+    };
+    let tile = format!("rack-back-to-song-{group}");
+    h.app.song_transport_play(false).expect("plays");
+    assert!(playing(&mut h).iter().all(|on| !on), "all held");
+    assert_eq!(text(&mut h), s(""));
+
+    press(&mut h, tile.clone(), "on-click", vec![Value::Nil]);
+    let on = playing(&mut h);
+    assert!(on.len() > 2 && only_rack(&on), "the members alone launch: {on:?}");
+    assert_eq!(text(&mut h), s("1"), "the rack clip's number");
+
+    h.eval("(eseq.arrangement/toggle-override! (eseq.kinds/track 0))");
+    h.drain();
+    assert_eq!(text(&mut h), s("•"), "only some of the rack plays its clip");
+
+    press(&mut h, tile, "on-click", vec![Value::Nil]);
+    assert!(playing(&mut h).iter().all(|on| !on), "a lit tile hands all back");
+    assert_eq!(text(&mut h), s(""));
+    h.app.song_transport_stop().expect("stops");
+}
+
+/// Every group has a row, a rack with clips or not: a plain one's header has
+/// the mix of its bus and no arm button, collapsing it hides its tracks
+/// behind it, and its automation lane edits and records its bus.
+#[test]
+fn a_plain_group_has_a_row_and_an_automation_lane() {
+    use sequencer::macro_engine::ParamScope;
+    use sequencer::process::ParamTarget;
+    let mut h = distro();
+    h.app.set_arrangement_view_visible(true);
+    let bus = h.app.group_tracks_recorded(vec![0, 1]).expect("groups");
+    let gid = h.app.groups[0].id;
+    let bus_idx = h.app.buses.iter().position(|entry| entry.id == bus).unwrap();
+    h.app.add_builtin_bus_effect_sync(bus_idx, "Filter").expect("effect");
+    h.share_buses_and_groups();
+    h.settle();
+    let drawn = |h: &mut Harness, key: &str| {
+        h.settle();
+        widget_keyed(&h.buffer_tree("*arrangement*").0, key)
+    };
+    assert!(drawn(&mut h, &format!("rack-header-{gid}")).is_some());
+    assert!(drawn(&mut h, &format!("group-lane-{gid}")).is_some());
+    assert!(drawn(&mut h, &format!("rack-solo-{gid}")).is_some());
+    assert!(drawn(&mut h, &format!("rack-arm-{gid}")).is_none(), "only racks arm");
+    assert!(drawn(&mut h, "track-header-0").is_some());
+    // A sweep of its row runs between its rows as drawn, whatever their
+    // tracks' indices; its row lights only with one of its tracks.
+    let sweep = |h: &mut Harness| {
+        h.settle();
+        let region = h.eval(
+            "(eseq.arrangement/group-region (first (eseq.kinds/groups)) (dict :time-a 0 :time-b 4))",
+        );
+        (get(&region, "row-a"), get(&region, "row-b"))
+    };
+    assert_eq!(sweep(&mut h), (Value::Number(1.0), Value::Number(3.0)));
+    h.eval("(eseq.kinds/move-track! (eseq.kinds/track 1) (eseq.kinds/track 0))");
+    assert_eq!(sweep(&mut h), (Value::Number(3.0), Value::Number(1.0)), "track 1 is drawn first");
+    h.eval("(eseq.kinds/move-track! (eseq.kinds/track 1) (eseq.kinds/track 0))");
+    assert_eq!(sweep(&mut h), (Value::Number(1.0), Value::Number(3.0)));
+
+    // Its strips recede track by track, as the lanes below do.
+    h.command("arrangement-clip-create", map_value([
+        ("track", Value::Number(0.0)),
+        ("start-beat", Value::Number(0.0)),
+        ("end-beat", Value::Number(4.0)),
+        ("pattern-id", Value::Number(1.0)),
+    ]));
+    let strip = |h: &mut Harness| {
+        h.settle();
+        get(&items(&h.eval("(eseq.arrangement/group-overview-items (first (eseq.kinds/groups)))"))[0], "dimmed")
+    };
+    assert_eq!(strip(&mut h), Value::Bool(false));
+    h.app.state.latch_song_manual_override([0]);
+    assert_eq!(strip(&mut h), Value::Bool(true));
+    h.app.state.clear_song_manual_latch();
+    // Open, its row is where a drag goes on into its tracks.
+    let keys = |h: &mut Harness| h.eval("(eseq.arrangement/arr-row-keys)");
+    let numbers = |value: &Value| -> Vec<f64> {
+        items(value).iter().map(|v| match v { Value::Number(n) => *n, other => panic!("{other:?}") }).collect()
+    };
+    let rows = keys(&mut h);
+    assert_eq!(numbers(&rows), [1.0, 1.0, 3.0]);
+    assert_eq!(h.eval("(eseq.arrangement/region-other-row 3 -4)"), Value::Number(1.0));
+    assert_eq!(h.eval("(eseq.arrangement/region-other-row 1 4)"), Value::Number(3.0));
+
+    let g = "(first (eseq.kinds/groups))";
+    h.eval(&format!("(host-command \"automation-pick\" (dict :group {gid} :device \"Mixer\"))"));
+    let lane = drawn(&mut h, &format!("group-lane-{gid}")).unwrap();
+    assert!(matches!(lane["curve"], Value::Map(_)), "over its lane");
+    assert_eq!(h.app.shown_automation(bus), Some(ParamTarget::TrackVolume));
+    assert!(h.app.automation_options(bus).iter().any(|option| option.device == "Filter"));
+    h.eval(&format!(
+        "(eseq.arrangement/automation-action {g} (dict :type :add-point :time 2 :value 0.25))"
+    ));
+    h.settle();
+    assert_eq!(h.app.song_edit_error, None);
+    let lane = h.app.state.committed_arrangement().unwrap().automation[0].clone();
+    assert_eq!((lane.scope, lane.target), (ParamScope::Bus(bus), ParamTarget::TrackVolume));
+
+    // The fader follows it, and a hand on it holds without moving the bus's
+    // own level, until the header's tile hands it back.
+    let own = h.app.buses[bus_idx].volume;
+    let fader = |h: &mut Harness| {
+        h.settle();
+        match h.eval(&format!("(let ((g {g}) (b g.bus)) b.volume)")) {
+            Value::Number(value) => value as f32,
+            other => panic!("{other:?}"),
+        }
+    };
+    let text = |h: &mut Harness| {
+        h.settle();
+        h.eval(&format!("(eseq.arrangement/rack-tile-text {g})"))
+    };
+    h.app.state.transport.playing.store(true, Ordering::Relaxed);
+    h.app.drive_arrangement_automation(Some(3.0));
+    assert_eq!(fader(&mut h), 0.25);
+    assert_eq!(text(&mut h), s(""));
+    h.eval(&format!("(seq-set-bus-volume {bus_idx} 0.75)"));
+    h.settle();
+    h.app.drive_arrangement_automation(Some(3.5));
+    assert_eq!(fader(&mut h), 0.75);
+    assert_eq!(h.app.buses[bus_idx].volume, own);
+    assert_eq!(text(&mut h), s("A"));
+    h.eval(&format!("(eseq.arrangement/toggle-rack-override! {g})"));
+    h.settle();
+    h.app.drive_arrangement_automation(Some(4.0));
+    assert_eq!((fader(&mut h), text(&mut h)), (0.25, s("")));
+    h.app.drive_arrangement_automation(None);
+    h.app.state.transport.playing.store(false, Ordering::Relaxed);
+
+    // Closed, the row stands for the tracks: a sweep on it takes in both,
+    // and the bus's automation with them.
+    h.eval(&format!("(let ((g {g})) (set! g.collapsed true))"));
+    // Lands in the shared groups the app's tick pulls from.
+    h.app.groups = h.shared.track_groups.lock().unwrap().clone();
+    h.settle();
+    assert!(h.app.groups[0].collapsed);
+    h.share_buses_and_groups();
+    assert!(drawn(&mut h, "track-header-0").is_none());
+    let rows = keys(&mut h);
+    assert_eq!(numbers(&rows), [1.0]);
+    h.eval(&format!(
+        "(eseq.arrangement/group-lane-action {g} (dict :type :finish-marquee-select :time-a 0 :time-b 4))"
+    ));
+    h.settle();
+    h.command("song-region-delete", Value::Nil);
+    h.settle();
+    let arrangement = h.app.state.committed_arrangement().unwrap();
+    assert!(arrangement.track_lanes[..2].iter().flatten().all(|clip| clip.start_beat >= 4.0));
+    let lane = arrangement.automation_lane(bus, &ParamTarget::TrackVolume);
+    assert!(lane.is_none_or(|lane| lane.spans[0].start_beat >= 4.0), "{lane:?}");
+
+    // The saved view brings the lane back.
+    h.app.set_automation_lane_open(bus, false);
+    h.command("automation-restore", {
+        let list = |ids: &[u64]| crate::values::list_value(ids.iter().map(|id| Value::Number(*id as f64)));
+        crate::values::map_value([("ids", list(&[])), ("groups", list(&[gid]))])
+    });
+    assert!(h.app.automation_lane_open(bus));
 }
 
 /// User repro: record a take, then launch the track's pattern, then take it

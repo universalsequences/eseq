@@ -31,6 +31,22 @@ impl Harness {
         self.clip_view_widgets().iter().any(|widget| widget.get("key") == Some(&Value::String(key.to_string())))
     }
 
+    /// Settle until `track`'s shown clip lasts `seconds` (a committed edit
+    /// renders on a worker); returns the length it ended at.
+    fn clip_duration_settle(&mut self, track: usize, source: &str, seconds: f64) -> f64 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            self.clip_view_settle(source);
+            let duration = num(self.eval(&format!(
+                "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {track})))) c.duration)"
+            )));
+            if (duration - seconds).abs() < 1e-2 || std::time::Instant::now() > deadline {
+                return duration;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Apply what Lisp queued, land clip decodes and re-render, until
     /// `source` is decoded (or a deadline passes).
     fn clip_view_settle(&mut self, source: &str) {
@@ -246,6 +262,8 @@ fn the_clip_view_keeps_its_waveform_while_the_clip_plays() {
             fade_in_seconds: 0.002,
             fade_out_seconds: 0.002,
             audition: false,
+            source_slot: 0,
+            cut: false,
         },
     );
     assert!(pushed, "slice should enqueue onto audio track slot");
@@ -1527,10 +1545,7 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
         crossterm::event::KeyCode::Char('d'),
         crossterm::event::KeyModifiers::SUPER,
     ));
-    h.clip_view_settle(&vocal_wav);
-    let doubled_dur = num(h.eval(&format!(
-        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) c.duration)"
-    )));
+    let doubled_dur = h.clip_duration_settle(t, &vocal_wav, 4.0);
     assert!((doubled_dur - 4.0).abs() < 1e-2, "Cmd+D doubles 2.0s clip to 4.0s, got {doubled_dur}");
 
     // Global app-native Cmd+Z (`sequencer_history_shortcut` -> `app::edit::undo`)
@@ -1548,10 +1563,7 @@ fn lift_selection_toolbar_shortcut_and_browser_sample_drop_on_waveform() {
         sequencer::app::edit::undo(&mut h.app),
         sequencer::app::history::HistoryReplay::Applied(_)
     ));
-    h.clip_view_settle(&vocal_wav);
-    let undone_dur = num(h.eval(&format!(
-        "(let ((c (eseq.audio-clip/session-clip (eseq.kinds/track {t})))) c.duration)"
-    )));
+    let undone_dur = h.clip_duration_settle(t, &vocal_wav, 2.0);
     assert!((undone_dur - 2.0).abs() < 1e-2, "app-native Undo restores 2.0s duration, got {undone_dur}");
 }
 
@@ -1593,7 +1605,7 @@ fn double_clicking_clip_reveals_clip_editor_even_when_lower_panel_hidden() {
     }
 
     let locate_in_mixer = |h: &mut Harness, key: &str| -> (f32, f32) {
-        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 70);
         let tile = frame
             .tiles
             .iter()
@@ -1629,12 +1641,12 @@ fn double_clicking_clip_reveals_clip_editor_even_when_lower_panel_hidden() {
         h.sync();
         h.editor.runtime_mut().run_reactive_cycle();
         h.editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 70);
     };
 
     let assert_piano_roll_tile_visible = |h: &mut Harness, context: &str| {
         h.editor.refresh_runtime_side_effects();
-        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+        let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 70);
         let pr_tile = frame
             .tiles
             .iter()
@@ -1789,7 +1801,7 @@ fn unified_mixer_clip_slots_share_scroll_group_move_and_preserve_scene_ties() {
     );
 
     // Verify horizontal alignment of row 0 between MIDI track 0 and Audio track.
-    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 50);
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut h.editor, 180, 70);
     let mixer_tile = frame
         .tiles
         .iter()
@@ -2544,6 +2556,7 @@ fn clicking_mixer_clips_with_piano_roll_open_does_not_rerender_mixer_grids() {
 
     // Click clip slot 2 on track 5 (same track, different pattern while stopped
     // with piano roll visible -> invokes `launch-track-pattern`).
+    let mixer_revision = h.buffer_tree("*mixer*").1;
     let before_same = h.editor.runtime().ui_work_counters();
     let t0 = std::time::Instant::now();
     h.eval(
@@ -2586,9 +2599,9 @@ fn clicking_mixer_clips_with_piano_roll_open_does_not_rerender_mixer_grids() {
     // mixer clip grid subtree or full *mixer* buffer (only *piano-roll* / *detail-bar*
     // may update).
     assert_eq!(
-        after_same.subtree_reruns - before_same.subtree_reruns,
-        0,
-        "same-track clip click with piano roll open must trigger zero mixer subtree reruns"
+        h.buffer_tree("*mixer*").1,
+        mixer_revision,
+        "clip clicks with piano roll open must re-render nothing in the mixer"
     );
 }
 

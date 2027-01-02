@@ -2,7 +2,7 @@
 
 Protocol (docs/package-native-tools-spec.md §5.2, v1):
   argv:   eseq-stems [--eseq-tool-protocol 1]
-  stdin:  {"input": "/abs/song.wav", "out_dir": "/abs/dir", "recipe": "hq"}  then EOF
+  stdin:  {"input": "/abs/song.wav", "out_dir": "/abs/dir", "recipe": "fission-small"}  then EOF
   stdout: NDJSON only:
           {"event":"progress","stage":"separate","stage_fraction":0.4,"fraction":0.26,"progress":{...}}
           ... then exactly one of

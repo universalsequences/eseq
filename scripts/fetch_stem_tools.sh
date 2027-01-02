@@ -14,10 +14,10 @@
 # Install root (gitignored): crates/sequencer/tools/stem-tools/
 #   override with ESEQ_STEM_TOOLS_ROOT=/abs/path (release builds: Application Support)
 #   python/   uv-managed CPython        venv/   the locked environment
-#   models/   weights (separator/, allin1/, skey/) and .stamps/
+#   models/   weights (separator/, stem-fission/, allin1/, skey/) and .stamps/
 #   bin/eseq-stems   launcher: sets ESEQ_STEM_MODELS + offline flags, execs venv
 #
-# Requires: uv (https://docs.astral.sh/uv/), curl, shasum. Size: ~1.3 GB models
+# Requires: uv (https://docs.astral.sh/uv/), curl, shasum. Size: ~3.1 GB models
 # (+ ~1.3 GB transient during conversion) and ~1.4 GB environment + Python.
 set -euo pipefail
 

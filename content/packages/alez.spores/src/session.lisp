@@ -281,16 +281,13 @@
       in-bar
       (max 1 (round expected)))))
 
-(def whole-bar? (beat)
-  (and (> beat 0.5) (< (abs (- beat (* 4 (round (/ beat 4))))) 0.01)))
-
-;; Warp markers ((frame beat) ...) and bar-aligned loop bounds for one
-;; segment clip. Beat 0 (1.1.1) sits at `sec.downbeat`, and every downbeat
-;; in the segment pins its exact source frame to its cumulative clip beat
-;; (scaled by `folded-bpm / native-bpm`), eliminating bar-to-bar drift.
-;; When a segment spans >= 1 bar and ends off a 4/4 bar boundary, the loop
-;; end snaps to the last whole-bar marker so looping never wraps half a bar
-;; out of phase while keeping all segment markers on the clip.
+;; Warp markers ((frame beat) ...) and full segment bounds for one segment
+;; clip. Beat 0 (1.1.1) sits at `sec.downbeat`, and every downbeat in the
+;; segment pins its exact source frame to its cumulative clip beat (scaled
+;; by `folded-bpm / native-bpm`), eliminating bar-to-bar drift.
+;; `:loop-end` always spans the full segment (`d-last`) so unlooped follow
+;; playback plays every bar of every segment without truncating after
+;; non-4/4 or turnaround bars.
 (def segment-warp-spec (doc sec native-bpm folded-bpm &optional (sr-override nil))
   (let ((sr (if (and (number? sr-override) (> sr-override 0))
               sr-override
@@ -324,20 +321,17 @@
             (markers (nth acc 1))
             (d0 (first downs))
             (d-last (nth downs (- (len downs) 1)))
-            (whole-bars (filter |m| (whole-bar? (nth m 1)) markers))
-            (loop-m (if (and (> total-beats 4) (not (empty? whole-bars)))
-                      (nth whole-bars (- (len whole-bars) 1))
-                      (nth markers (- (len markers) 1))))
+            (last-m (nth markers (- (len markers) 1)))
             (seg-bpm (if (and (> (- d-last d0) 0.01) (> total-beats 0))
                        (max 20 (min 400 (/ (* 60 total-beats) (- d-last d0))))
                        (max 20 (min 400 (if (and (number? folded-bpm) (> folded-bpm 0)) folded-bpm 120))))))
         (dict :start (nth (first markers) 0)
               :loop-start (nth (first markers) 0)
-              :loop-end (nth loop-m 0)
+              :loop-end (nth last-m 0)
               :anchor (nth (first markers) 0)
               :sample-bpm seg-bpm
               :markers markers
-              :beats (nth loop-m 1))))))
+              :beats (nth last-m 1))))))
 
 ;; At most n items of xs, evenly spread, in order.
 (def subsample (xs n)

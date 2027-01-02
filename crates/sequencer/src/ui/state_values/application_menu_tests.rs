@@ -319,8 +319,7 @@ fn view_menu_tracks_panel_visibility_and_confirmation_cancel_is_inert() {
     "#,
         )
         .unwrap();
-    editor.refresh_runtime_side_effects();
-    let layout = editor.widget_layout().unwrap();
+    let layout = modals_layout(&mut editor);
     let cancel = find_layout_node_by_stable_key_suffix(&layout, "/menu-confirm-cancel")
         .expect("cancel action");
     assert_finite_nonzero_rect(cancel, "cancel action");

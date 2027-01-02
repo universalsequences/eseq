@@ -694,6 +694,9 @@ pub(super) fn live_value<S: KindStore>(
                 f::TRACK_PEAK_R => number(shared.borrow().peaks.get(track)?[1]),
                 f::TRACK_PAN => number(params.heard_pan()),
                 f::TRACK_SOLOED => Value::Bool(params.is_solo()),
+                f::TRACK_POOL_VOICE => {
+                    Value::Bool(sources.state.audio_player_slots().pool.is_voice_track(track))
+                }
                 f::TRACK_COLLAPSED => Value::Bool(
                     sources
                         .track_collapsed
@@ -1020,6 +1023,9 @@ pub(super) fn live_value<S: KindStore>(
                 }
                 .to_string(),
             ),
+            f::TRANSPORT_TAKE_OVERDUB => {
+                Value::Bool(sources.state.transport.take_overdub.load(Ordering::Relaxed))
+            }
             f::MASTER_PEAK_L => number(shared.borrow().master_peaks.0),
             f::MASTER_PEAK_R => number(shared.borrow().master_peaks.1),
             f::MASTER_RECORDING => Value::Bool(sources.master_recording.load(Ordering::Relaxed)),

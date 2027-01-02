@@ -167,6 +167,13 @@ fn param_edit(
     let state = app.state.clone();
     if name == "set-device-param" {
         let value = value.ok_or("needs a :value")?;
+        // A group's panels turn their knobs through here.
+        if let DeviceSlot::BusEffect(slot) = device {
+            let updates = [(param_idx, value)];
+            if crate::step_print::automate_bus_edit(app, ctx.shared, owner, slot, &updates) {
+                return Ok(());
+            }
+        }
         let current = device
             .with_values(&state, &app.buses, owner, |values| {
                 values.base(&pdesc, param_idx)

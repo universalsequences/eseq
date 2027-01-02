@@ -65,6 +65,9 @@ impl Panel {
         let mut h = distro();
         h.publish_library();
         h.eval("(import alez.neural.variable-reset)");
+        // Instances open as tabs of the main tile, where the views rail
+        // (the default) would show them as views.
+        h.eval("(setopt eseq.seq-layout/views-rail false)");
         let graph = create(&mut h, NEURAL_KIND, None);
         let bay = sequencer::lisp_host::instance_view_buffer_name("neural", "neural 1");
         let mut panel = Self { h, graph, bay };
@@ -573,7 +576,8 @@ fn importing_the_neural_package_registers_its_kind() {
             "selected-neuron",
             "map-slot",
             "map-port",
-            "piano-depth"
+            "piano-depth",
+            "compact"
         ]
         .map(str::to_string)
         .to_vec()

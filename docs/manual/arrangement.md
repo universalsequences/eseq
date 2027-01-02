@@ -54,7 +54,9 @@ The override lasts until you click **Back to Arrangement**, above the track head
 
 The tile at the right edge of each track's header shows the same for that track. While it is **empty**, the track follows the timeline. While it is **lit** in the track's color, the pattern (or session clip) with that number plays instead; a dash means that what you launched is silent on this track. Click a lit tile to take the pattern off and hand the track back. Click an empty one to bring in the pattern the current scene has for the track.
 
-While the transport is stopped, the tiles show what Play will do. With nothing arranged at the cursor, Play launches the current scene, so its patterns are already lit. Click one off to keep that pattern silent, for example before you record a take over it; **Back to Arrangement** clears them all. With the recording toggle on **Take**, arming a track (or a drum rack) clears its tile for you, and disarming brings it back; to record over the pattern instead, click the tile after arming.
+A drum rack's tile does this for all of its tracks at once, and shows the number of the rack clip they play. A dot means they do not all play that clip.
+
+While the transport is stopped, the tiles show what Play will do. With nothing arranged at the cursor, Play launches the current scene, so its patterns are already lit. Click one off to keep that pattern silent, for example before you record a take over it; **Back to Arrangement** clears them all. With Arrangement Record on, arming a track (or a drum rack) clears its tile for you, and disarming brings it back; to record over the pattern instead, click the tile after arming.
 
 The tiles also work while you record into the arrangement. A pattern you bring in is written from the moment it starts sounding, and clicking it off ends it there: whatever was arranged after that point stays, and an empty lane stays empty. Launches wait for the launch quantize setting; choose **Off** to have them land at once.
 
@@ -70,10 +72,12 @@ The view has these parts, from top to bottom:
 
 - Clips are a deep tint of their track's color, with the name and notes in the color itself. **View > Bright Arrangement Clips** swaps the two: full-color clips with dark names and notes.
 - The ruler, numbered in bars. The shaded band shows the arrangement's length; drag its right end to change the end. The end cannot be moved before the last clip or onto the last scene marker.
-- The scene lane, labeled **Scenes**: one slim bar per scene, right under the loop brace. Below it, the **Scene pushes** lane shows recorded scene pushes.
+- The scene lane: one slim bar per scene, right under the loop brace. Once you record a scene push, a **Scene pushes** lane appears above the first track and scrolls with the tracks; it goes away when the last push is deleted. The curve is how far the push goes, from the playing scene at the bottom to the target scene at the top. Edit its points as you would [automation](#automation), and move or resize a push by its title bar.
 - One row per track, in the same order as the sequencer. The header on the left is laid out the same for every kind of track. From left to right: a level meter; **R** to arm for recording, **S** for solo and the numbered mute button, with pan and volume (in dB) below them and, on taller tracks, the sends to Bus A and Bus B; the track's input, monitoring and output; the track's name on its color; and the tile that shows the pattern playing over the timeline. Drag a value up or down, or type into it. Right-click a header and choose **I/O** to hide or show the input and output section; arming an audio track that has no input shows it for you. Collapsed tracks are hidden here too. Drag a track's name onto another track's header to move it; see "Reordering tracks" in [Step sequencer](sequencer-tour).
   Drop an instrument, a preset or a Sound from the browser on a header to change what the track plays, as on its mixer strip; an effect dropped there joins the track's chain. They can also be dropped anywhere along the track's lane. An audio track takes effects but no instrument.
   Every track starts at the same height. Drag the line between two track headers to make the upper track taller or shorter; the height moves in small fixed steps. Drag it all the way down to collapse the track, the same as clicking the arrow beside its name: a collapsed track shows each clip as a strip with just its name, without the notes or waveform inside. The arrow brings back the height the track had before. Heights and collapsed tracks are saved with the project.
+- A drum rack with clips has a row of its own above its tracks, with the same header: **R** arms its pads, **S** and the numbered button solo and mute the whole rack, and the volume and output are the rack's bus. The numbers are those of its tracks. The arrow beside its name folds the tracks away; while they show, a line in the rack's color marks them.
+- Every other group has a row above its first track too, with the same mix controls but no **R**. Its lane is an overview of the clips on its tracks: a thin strip for each track. Drag across it to select a region over the group's tracks. Fold the group and only this row is left. Its tile takes all of its tracks off the timeline, or hands them back.
 - **Drop sounds here to add a track**, a drop target for a sample, an instrument or a Sound.
 - A second ruler at the bottom.
 
@@ -199,11 +203,11 @@ To repeat the second section, drag across the scene lane from bar 9 to bar 17 an
 
 ## Recording into the arrangement
 
-Recording that starts in the arrangement view writes onto the timeline. Recording that starts in the session view overdubs into looping patterns instead. The view you are in when recording starts decides which, and switching views during the pass does not change it. Arming, quantization and the controls are covered in [Recording](recording).
+**Arrangement Record**, the dot beside Play, writes onto the timeline. **Session Record**, the ring, overdubs into looping patterns instead. The view does not matter. Arming, quantization and the controls are covered in [Recording](recording).
 
-A pass in the arrangement view records three things at once.
+A pass into the arrangement records three things at once.
 
-**Takes.** Each armed track that receives notes gets a take clip over the span it played; see [Recording](recording) for how takes are recorded.
+**Takes.** Each armed track that receives notes gets a take clip over the span it played; see [Recording](recording) for how takes are recorded. The take replaces what was there, or with **Arrangement Overdub** (the `+`) on, is mixed with it.
 
 **Launches.** Scenes and pattern cells launched during the pass are written onto the timeline where they took effect, after launch quantization:
 
@@ -212,7 +216,7 @@ A pass in the arrangement view records three things at once.
 - scenes and patterns you launched before recording started, and which are still playing, are written from the point where recording starts;
 - the captured span runs from the first launch to the point where recording stopped. Clips and markers before the first launch and after that point are not changed.
 
-**Knobs.** A knob you move is recorded as [automation](#automation), on any track, armed or not. When you let go, its value holds to the end of the clip playing there, and the next pattern's own value takes over. The pattern itself is not changed.
+**Knobs.** A knob you move is recorded as [automation](#automation), on any track, armed or not. When you let go, its value holds from clip to clip until you move the knob again, reach automation that is already there, or come to a clip whose pattern sets that knob differently (where the gray line steps). Copies of one clip therefore play as one performance. The pattern itself is not changed.
 
 The scene buttons are always in the transport. To reach the pattern cells, show the mixer, or switch to the session view: the pass keeps writing to the arrangement.
 
@@ -226,23 +230,27 @@ To try launch capture on its own, record with no tracks armed and switch between
 
 Automation is a curve that drives one parameter over a stretch of the timeline. Everywhere else the pattern's own value plays, so editing a pattern still changes every clip of it that is not automated. A p-lock always wins over automation.
 
-You can automate instrument and effect parameters, rack macros, and the track's volume, pan and sends.
+You can automate instrument and effect parameters, rack macros, and the track's volume, pan and sends. A group or drum rack has automation of its own, for its volume and the effects on its bus.
 
-To see it, click the curve button on the track's name in the header. A lane opens under the track, showing one parameter: the one you last moved on that track, or one you pick from the menu at the left, where automated parameters come first. The lane draws two lines:
+To see it, use the two menus under the track's name in the header. The upper one picks a device: the instrument, one of the effects, or the mixer. The lower one picks a parameter of that device. A red dot marks devices and parameters that have automation. A group's row has the same menus. If a header is too low for them, drag its bottom edge to make it taller.
 
-- the automation, in the track's colour, with its points;
+The curve is drawn over the track's clips, which dim underneath it:
+
+- in red, the automation, with its points;
 - in gray, the value the patterns set.
+
+While a curve shows, the lane below the clips' title bars belongs to it. Select, move and resize clips by their title bars, or pick **None** in the upper menu to hide the curve and get the whole lane back. Hiding it does not turn the automation off.
 
 To edit it:
 
 - **Add a point**: press on the line. On a gray stretch this automates the whole clip under it, starting from the pattern's value.
 - **Move a point**: drag it. Points follow the grid; hold Command to place them freely.
 - **Delete a point**: double-click it. Deleting the last one removes the automation there.
-- **Clear a stretch**: drag across empty lane space to select it and press Delete. The pattern's value plays there again.
+- **Clear a stretch**: drag across the lane, away from the line, to select it and press Delete. The pattern's value plays there again.
 
-Moving, copying or deleting a clip takes the automation under it along, and so do region edits. Resizing a clip leaves the automation where it is.
+Moving, copying or deleting a clip takes the automation under it along, and so do region edits. A group's automation goes along when the region covers all of its tracks. Resizing a clip leaves the automation where it is.
 
-A knob with automation anywhere on the timeline has a small red dot, and follows the curve during playback. If you turn it by hand while automation is driving it, your value holds instead and Back to Arrangement lights up; click that, or start playback again, to hand it back.
+A knob with automation anywhere on the timeline has a small red dot, from the first move you record, and follows the curve during playback. If you turn it by hand while automation is driving it, your value holds instead and Back to Arrangement lights up; click that, or start playback again, to hand it back. For a group or drum rack, clicking the lit tile in its header does it for that group alone.
 
 ## Looping the arrangement
 

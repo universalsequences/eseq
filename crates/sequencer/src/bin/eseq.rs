@@ -1042,26 +1042,22 @@ fn import_samples(args: &[String]) -> Result<(), String> {
     let mut db = sequencer::sample_db::SampleDb::open(&db_path)
         .map_err(|error| format!("failed to open {}: {error}", db_path.display()))?;
     let mut staged = sequencer::sample_import::stage_paths(&files, &db);
-    // (artist, album, folder) per file, for the album's record and cover.
-    let mut albums: Vec<(PathBuf, AlbumKey, Option<(String, Vec<u8>)>)> = Vec::new();
+    use sequencer::import_plan::albums;
+    // Each file's album, for the album's record and cover.
+    let mut album_files: Vec<albums::AlbumFile> = Vec::new();
     for sample in &mut staged {
-        let mut meta = audio_file_tags(&sample.source_path);
+        let tags = albums::file_tags(&sample.source_path);
+        let mut meta = tags.clone();
         if meta.title.is_none() {
-            let art = meta.art.take();
-            meta = folder_tags(&sample.source_path);
-            meta.art = art;
+            let folder = albums::folder_tags(&sample.source_path);
+            meta.title = folder.title;
+            meta.artist = meta.artist.or(folder.artist);
+            meta.album = meta.album.or(folder.album);
         }
-        if let Some(folder) = sample.source_path.parent() {
-            let fallback = folder_tags(&sample.source_path);
-            let key = AlbumKey {
-                artist: meta.artist.clone().or(fallback.artist),
-                album: meta.album.clone().or(fallback.album).or_else(|| {
-                    folder.file_name().and_then(|name| name.to_str()).map(str::to_string)
-                }),
-                folder: folder.to_path_buf(),
-            };
-            albums.push((sample.source_path.clone(), key, meta.art.take()));
-        }
+        // Here (unlike a drop in the app) a folder of loose files is taken
+        // to be an album named after the folder.
+        album_files.extend(albums::AlbumFile::from_tags_or_folder(&sample.source_path, tags));
+        meta.art = None;
         if let Some(title) = &meta.title {
             sample.title = match &meta.artist {
                 Some(artist) => format!("{artist} - {title}"),
@@ -1090,7 +1086,7 @@ fn import_samples(args: &[String]) -> Result<(), String> {
         .filter(|sample| db.contains_sample(sample.hash.as_deref().unwrap_or("")).unwrap_or(false))
         .filter_map(|sample| Some((sample.source_path.clone(), sample.hash.clone()?)))
         .collect();
-    let covered = link_album_sources(&mut db, &paths.samples_dir(), albums, &in_library)?;
+    let covered = albums::link_albums(&mut db, &paths.samples_dir(), album_files, &in_library)?;
     if covered.0 > 0 {
         println!("linked {} album(s) as sources, {} with cover art", covered.0, covered.1);
     }
@@ -1242,195 +1238,6 @@ fn set_sample_title(hash: &str, title: &str) -> Result<(), String> {
     db.set_title(hash, Some(title)).map_err(|error| format!("failed to set the title: {error}"))?;
     println!("{hash}: {title}");
     Ok(())
-}
-
-/// For an untagged file in an "Artist - Album" folder: the file name less
-/// its track number as the title, artist and album from the folder.
-fn folder_tags(path: &Path) -> AudioFileTags {
-    let mut out = AudioFileTags::default();
-    let folder = path.parent().and_then(|dir| dir.file_name()).and_then(|name| name.to_str());
-    let Some((artist, album)) = folder.and_then(|folder| folder.split_once(" - ")) else {
-        return out;
-    };
-    let stem = sequencer::sample_import::default_title_for_path(path);
-    let title = stem.trim_start_matches(|ch: char| ch.is_ascii_digit() || matches!(ch, ' ' | '.' | '-'));
-    if !title.is_empty() {
-        out.title = Some(title.to_string());
-    }
-    out.artist = Some(artist.trim().to_string());
-    out.album = Some(album.trim().to_string());
-    out
-}
-
-struct AlbumKey {
-    artist: Option<String>,
-    album: Option<String>,
-    folder: PathBuf,
-}
-
-/// Link each imported song to a `record` source for its album, with the
-/// album's cover as the source's front image; stems inherit it through
-/// their derivation. The record's wire id comes from artist and album, so
-/// importing an album again finds the same record. The cover is an image in
-/// the album's folder (`cover`, `folder`, `front`, …), else the art embedded
-/// in one of its files. Returns (albums linked, albums with a cover).
-fn link_album_sources(
-    db: &mut sequencer::sample_db::SampleDb,
-    samples_dir: &Path,
-    albums: Vec<(PathBuf, AlbumKey, Option<(String, Vec<u8>)>)>,
-    in_library: &[(PathBuf, String)],
-) -> Result<(usize, usize), String> {
-    use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
-    let hash_of = |path: &Path| in_library.iter().find(|(file, _)| file == path).map(|(_, hash)| hash.clone());
-    // (artist, album) -> (folder, hashes, embedded art)
-    let mut groups: BTreeMap<(String, String), (PathBuf, Vec<String>, Option<(String, Vec<u8>)>)> = BTreeMap::new();
-    for (path, key, art) in albums {
-        let (Some(album), Some(hash)) = (key.album.clone(), hash_of(&path)) else { continue };
-        let artist = key.artist.clone().unwrap_or_default();
-        let entry = groups.entry((artist, album)).or_insert_with(|| (key.folder.clone(), Vec::new(), None));
-        entry.1.push(hash);
-        if entry.2.is_none() {
-            entry.2 = art;
-        }
-    }
-    let assets_dir = samples_dir
-        .parent()
-        .map(|root| root.join(sequencer::sample_db::ASSETS_DIR))
-        .ok_or("the sample store has no parent folder")?;
-    let mut covers = 0;
-    let linked = groups.len();
-    for ((artist, album), (folder, hashes, embedded)) in groups {
-        let cover = folder_cover(&folder)
-            .and_then(|path| {
-                let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-                Some((ext, std::fs::read(&path).ok()?))
-            })
-            .or_else(|| {
-                embedded.map(|(mime, bytes)| (if mime.contains("png") { "png" } else { "jpg" }.to_string(), bytes))
-            });
-        let image = match cover {
-            Some((ext, bytes)) => {
-                let ext = if ext == "jpeg" { "jpg".to_string() } else { ext };
-                let hash: String = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect();
-                let target = assets_dir.join(format!("{hash}.{ext}"));
-                if !target.is_file() {
-                    std::fs::create_dir_all(&assets_dir).map_err(|error| error.to_string())?;
-                    std::fs::write(&target, &bytes).map_err(|error| format!("{}: {error}", target.display()))?;
-                }
-                covers += 1;
-                Some(sequencer::sample_db::SourceImage { role: "front".into(), hash, ext: Some(ext), mime_type: None })
-            }
-            None => None,
-        };
-        let digest = Sha256::digest(format!("album\0{}\0{}", artist.to_lowercase(), album.to_lowercase()).as_bytes());
-        let id = format!("user:{}", digest.iter().take(16).map(|byte| format!("{byte:02x}")).collect::<String>());
-        let mut fields = serde_json::Map::new();
-        if !artist.is_empty() {
-            fields.insert("creator".into(), serde_json::Value::String(artist.clone()));
-        }
-        fields.insert("title".into(), serde_json::Value::String(album.clone()));
-        let uid = db
-            .put_source(sequencer::sample_db::SourceFact {
-                id,
-                layer: Some("file".into()),
-                source_kind: Some("record".into()),
-                fields,
-                assets: image.into_iter().collect(),
-                ..Default::default()
-            })
-            .map_err(|error| format!("failed to record {album}: {error}"))?;
-        let refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
-        db.set_sample_source(&refs, Some("record"), Some(&uid))
-            .map_err(|error| format!("failed to link {album}'s songs: {error}"))?;
-    }
-    Ok((linked, covers))
-}
-
-/// An album folder's cover image: a conventionally named one, else the
-/// largest image in the folder.
-fn folder_cover(folder: &Path) -> Option<PathBuf> {
-    let images: Vec<PathBuf> = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png"))
-        })
-        .collect();
-    let named = |names: &[&str]| {
-        images.iter().find(|path| {
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| names.iter().any(|name| stem.to_ascii_lowercase().starts_with(name)))
-        })
-    };
-    named(&["cover", "folder", "front", "album"])
-        .cloned()
-        .or_else(|| images.iter().max_by_key(|path| path.metadata().map(|meta| meta.len()).unwrap_or(0)).cloned())
-}
-
-#[derive(Default)]
-struct AudioFileTags {
-    title: Option<String>,
-    artist: Option<String>,
-    album: Option<String>,
-    /// Embedded front cover (or the first picture): media type and bytes.
-    art: Option<(String, Vec<u8>)>,
-}
-
-/// Title, artist and album from a file's own tags (ID3, Vorbis comments,
-/// RIFF INFO), as far as symphonia reads them.
-fn audio_file_tags(path: &Path) -> AudioFileTags {
-    use symphonia::core::meta::{MetadataOptions, StandardTagKey};
-    let mut out = AudioFileTags::default();
-    let Ok(file) = std::fs::File::open(path) else {
-        return out;
-    };
-    let stream = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = symphonia::core::probe::Hint::new();
-    if let Some(ext) = path.extension().and_then(|ext| ext.to_str()) {
-        hint.with_extension(ext);
-    }
-    let Ok(mut probed) = symphonia::default::get_probe().format(
-        &hint,
-        stream,
-        &Default::default(),
-        &MetadataOptions::default(),
-    ) else {
-        return out;
-    };
-    let mut tags = Vec::new();
-    let mut visuals = Vec::new();
-    if let Some(revision) = probed.metadata.get().as_ref().and_then(|metadata| metadata.current()) {
-        tags.extend(revision.tags().iter().cloned());
-        visuals.extend(revision.visuals().iter().cloned());
-    }
-    if let Some(revision) = probed.format.metadata().current() {
-        tags.extend(revision.tags().iter().cloned());
-        visuals.extend(revision.visuals().iter().cloned());
-    }
-    let front = visuals
-        .iter()
-        .find(|visual| visual.usage == Some(symphonia::core::meta::StandardVisualKey::FrontCover))
-        .or_else(|| visuals.first());
-    out.art = front.filter(|visual| !visual.data.is_empty()).map(|visual| (visual.media_type.clone(), visual.data.to_vec()));
-    for tag in tags {
-        let value = tag.value.to_string().trim().to_string();
-        if value.is_empty() {
-            continue;
-        }
-        let slot = match tag.std_key {
-            Some(StandardTagKey::TrackTitle) => &mut out.title,
-            Some(StandardTagKey::Artist) => &mut out.artist,
-            Some(StandardTagKey::Album) => &mut out.album,
-            _ => continue,
-        };
-        slot.get_or_insert(value);
-    }
-    out
 }
 
 fn index_package(path: PathBuf) -> Result<(), String> {

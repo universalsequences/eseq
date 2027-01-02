@@ -226,7 +226,13 @@
     :on-click on-click
     (label text :height 0.7 :font-size 8 :v-align :center :color fg :bg :transparent)))
 
+;; Its own subtree: Play and Stop move the bound sound, which would otherwise
+;; rebuild every control of the panel around it.
 (def instrument-sound-binding-badge (inst)
+  (subtree :key (str "sound-binding-" (get inst :track))
+    (sound-binding-badge-body inst)))
+
+(def sound-binding-badge-body (inst)
   (let ((d (if (= (get inst :rack-slot) nil) (dv/inst-device inst) nil))
         (track (get inst :track)))
     (if (or (= d nil) (= d.sound-binding ""))

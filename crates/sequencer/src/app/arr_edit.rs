@@ -14,6 +14,7 @@
 //! non-overlap stays an invariant the ops maintain. The explicit pattern
 //! placement gesture instead requires an empty span, preserving existing clips.
 
+use crate::macro_engine::ParamScope;
 use crate::sequencer::{
     arrangement_scene_spans, insert_clip_sorted, insert_rack_clip_sorted, lower_rows_to_arrangement,
     occlude_rack_span, occlude_span, pattern_play_step, restamp_changed_scene_spans,
@@ -69,13 +70,25 @@ fn next_bar_end(beat: f64) -> f64 {
     (beat / 4.0).floor() * 4.0 + 4.0
 }
 
-/// The tracks a clip on rack `group_id`'s lane plays, whose automation goes
-/// where it goes.
-pub(super) fn rack_clip_tracks(scenes: &ProjectScenes, group_id: u64) -> &[usize] {
-    scenes.rack_bank(group_id).map_or(&[], |bank| &bank.members)
+/// Whose automation goes where a clip on rack `group_id`'s lane goes: the
+/// tracks it plays, and the rack's bus (`buses`: [`App::group_buses`]).
+fn rack_clip_automation(
+    scenes: &ProjectScenes,
+    buses: &[(u64, ParamScope)],
+    group_id: u64,
+) -> Vec<ParamScope> {
+    let members = scenes.rack_bank(group_id).map_or(&[][..], |bank| &bank.members);
+    let bus = buses.iter().filter(|(id, _)| *id == group_id).map(|(_, bus)| *bus);
+    members.iter().map(|track| ParamScope::Track(*track)).chain(bus).collect()
 }
 
 impl App {
+    /// Every group's id and bus.
+    fn group_buses(&self) -> Vec<(u64, ParamScope)> {
+        let bus = |id| ParamScope::Bus(crate::sequencer::BusId(id));
+        self.groups.iter().map(|group| (group.id, bus(group.bus_id))).collect()
+    }
+
     /// The arrangement being edited. The arrangement conceptually always
     /// exists (empty-arrangement spec 4.3); a project whose committed slot is
     /// still unset edits the empty one, which the commit tail then installs.
@@ -323,7 +336,7 @@ impl App {
         self.edit_arrangement("Delete clip", |arrangement, _scenes| {
             let (track, clip) = Self::locate_clip(arrangement, clip_id)?;
             Self::take_clip(arrangement, track, clip_id);
-            arrangement.occlude_track_automation(track, clip.start_beat, clip.end_beat)
+            arrangement.occlude_automation(track, clip.start_beat, clip.end_beat)
         })
     }
 
@@ -352,7 +365,7 @@ impl App {
                 return Err(format!("Track {} has no arrangement lane", track + 1));
             }
             occlude_span(arrangement, scenes, track, start_beat, end_beat)?;
-            arrangement.occlude_track_automation(track, start_beat, end_beat)
+            arrangement.occlude_automation(track, start_beat, end_beat)
         })
     }
 
@@ -384,7 +397,7 @@ impl App {
         occlude_span(arrangement, scenes, track, new_start_beat, new_end_beat)?;
         insert_clip_sorted(arrangement, track, moved);
         arrangement.end_beat = arrangement.end_beat.max(new_end_beat);
-        arrangement.carry_track_automation(
+        arrangement.carry_automation(
             track,
             (clip.start_beat, clip.end_beat),
             new_start_beat,
@@ -954,11 +967,12 @@ impl App {
 
     /// Delete a rack-lane clip: its members go silent over the span.
     pub fn arr_rack_clip_delete(&mut self, clip_id: ClipId) -> Result<(), String> {
+        let buses = self.group_buses();
         self.edit_arrangement("Delete rack clip", |arrangement, scenes| {
             let (group_id, clip) = Self::locate_rack_clip(arrangement, clip_id)?;
             Self::take_rack_clip(arrangement, group_id, clip_id);
-            for &track in rack_clip_tracks(scenes, group_id) {
-                arrangement.occlude_track_automation(track, clip.start_beat, clip.end_beat)?;
+            for scope in rack_clip_automation(scenes, &buses, group_id) {
+                arrangement.occlude_automation(scope, clip.start_beat, clip.end_beat)?;
             }
             Ok(())
         })
@@ -974,6 +988,7 @@ impl App {
         if new_start_beat < 0.0 {
             return Err(format!("Clip start beat {new_start_beat} is before the song"));
         }
+        let buses = self.group_buses();
         self.edit_arrangement("Move rack clip", move |arrangement, scenes| {
             let (group_id, clip) = Self::locate_rack_clip(arrangement, clip_id)?;
             let delta = new_start_beat - clip.start_beat;
@@ -985,9 +1000,9 @@ impl App {
             moved.end_beat += delta;
             moved.anchor_beat += delta;
             Self::place_rack_clip(arrangement, group_id, moved)?;
-            for &track in rack_clip_tracks(scenes, group_id) {
+            for scope in rack_clip_automation(scenes, &buses, group_id) {
                 let span = (clip.start_beat, clip.end_beat);
-                arrangement.carry_track_automation(track, span, new_start_beat, false)?;
+                arrangement.carry_automation(scope, span, new_start_beat, false)?;
             }
             Ok(())
         })
@@ -1053,6 +1068,7 @@ impl App {
     /// Returns the copy's id.
     pub fn arr_rack_clip_duplicate(&mut self, clip_id: ClipId) -> Result<ClipId, String> {
         let mut copy_id = None;
+        let buses = self.group_buses();
         self.edit_arrangement("Duplicate rack clip", |arrangement, scenes| {
             let (group_id, clip) = Self::locate_rack_clip(arrangement, clip_id)?;
             let span = clip.end_beat - clip.start_beat;
@@ -1065,9 +1081,9 @@ impl App {
                 ..clip
             };
             Self::place_rack_clip(arrangement, group_id, copy)?;
-            for &track in rack_clip_tracks(scenes, group_id) {
+            for scope in rack_clip_automation(scenes, &buses, group_id) {
                 let span = (clip.start_beat, clip.end_beat);
-                arrangement.carry_track_automation(track, span, clip.end_beat, true)?;
+                arrangement.carry_automation(scope, span, clip.end_beat, true)?;
             }
             copy_id = Some(id);
             Ok(())

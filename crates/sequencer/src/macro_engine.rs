@@ -279,6 +279,9 @@ pub enum MacroParamKey {
     TrackPan {
         track: usize,
     },
+    BusVolume {
+        bus: BusId,
+    },
     BusNode {
         bus: BusId,
         param_id: ParamNodeId,
@@ -308,7 +311,7 @@ impl ScenePushParam {
 }
 
 impl MacroParamKey {
-    /// The track the parameter is on; `None` for a bus effect's.
+    /// The track the parameter is on; `None` for a bus's.
     pub fn track(&self) -> Option<usize> {
         match self {
             Self::Node { track, .. }
@@ -321,7 +324,7 @@ impl MacroParamKey {
             | Self::BusSend { track, .. }
             | Self::TrackVolume { track }
             | Self::TrackPan { track } => Some(*track),
-            Self::BusNode { .. } | Self::BusEffect { .. } => None,
+            Self::BusVolume { .. } | Self::BusNode { .. } | Self::BusEffect { .. } => None,
         }
     }
 
@@ -386,6 +389,7 @@ impl MacroParamKey {
                 ParamScope::Track(_) => unreachable!(),
             };
             return match target {
+                ParamTarget::TrackVolume => Some(Self::BusVolume { bus }),
                 ParamTarget::EffectParam { slot, param_id, .. } => param_id
                     .map(|param_id| Self::BusNode { bus, param_id })
                     .or_else(|| {

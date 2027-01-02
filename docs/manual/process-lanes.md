@@ -149,13 +149,13 @@ Its lane value, **amount**, is strictness, not distance. Every pitch class is sc
 
 The harmony lane can also be added to a graph node's process patch, where it can follow a neuron instead of a track; see [Packages](packages) for process patches.
 
-## The roll lane and the ROLL button
+## The roll lane and the roll button
 
-The transport's **ROLL** button turns on roll mode. A **sequence roll** makes every track loop a short window of its own pattern, one note long at the roll rate, while the transport keeps running underneath. When the roll ends, playback resumes where it would have been.
+The transport's roll button (three slashes; it shows the rate while on) turns on roll mode. A **sequence roll** makes every track loop a short window of its own pattern, one note long at the roll rate, while the transport keeps running underneath. When the roll ends, playback resumes where it would have been.
 
-To roll the sequence by hand, turn on roll mode (**ROLL**, or `;`) and hold the backtick key in the step grid; keys `1` to `8` choose the rate (see [Recording](recording)).
+To roll the sequence by hand, turn on roll mode (the roll button, or `;`) and hold the backtick key in the step grid; keys `1` to `8` choose the rate (see [Recording](recording)).
 
-The roll lane starts a sequence roll on a high step and holds it for that step's Duration, measured in steps on the track's timebase, so a Duration of 2 holds it for two steps. If roll mode was off, the lane turns it on for the roll's duration and off again afterwards; if you had turned it on yourself, it stays on. The ROLL button turns red while a roll runs.
+The roll lane starts a sequence roll on a high step and holds it for that step's Duration, measured in steps on the track's timebase, so a Duration of 2 holds it for two steps. If roll mode was off, the lane turns it on for the roll's duration and off again afterwards; if you had turned it on yourself, it stays on. The roll button lights up while a roll runs.
 
 - A roll that is already running ignores further roll steps, so a step repeated inside the rolled window cannot restart it.
 - The rate must be finer than the step to be heard. A 1/16 step rolled at 1/16 has nothing to repeat.

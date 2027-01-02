@@ -116,7 +116,7 @@ The MIDImix preset's Bank Left and Right buttons step to the previous and next s
 
 ## Scene push
 
-**Scene push** morphs the current sound toward another scene's values while you hold the mouse. It never changes patterns and it saves nothing. Release the button and every control returns to its value.
+**Scene push** morphs the current sound toward another scene's values while you hold the mouse. It never changes patterns, and it saves nothing unless you are recording into the [arrangement](arrangement). Release the button and every control returns to its value.
 
 - Shift-press a scene button: the controls jump to that scene's values. Drag downward to ease back toward the current scene's values.
 - Command-press a scene button: the controls start at the current values. Drag downward to move toward the target scene's values.

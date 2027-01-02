@@ -466,6 +466,25 @@ fn get_details(props: &HashMap<String, Value>) -> Vec<String> {
     }
 }
 
+/// `:dots`: indices of the options marked with a dot (automated ones), in the
+/// menu and on the trigger while one of them is selected.
+fn get_dots(props: &HashMap<String, Value>) -> Vec<usize> {
+    match props.get("dots") {
+        Some(Value::List(list)) => (list.iter())
+            .filter_map(|index| match &*index.borrow() {
+                Value::Number(n) if *n >= 0.0 => Some(n.round() as usize),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// As wide as the dot on an automated knob.
+const DOT_PX: f32 = 8.0;
+/// A dot and the space after it, in cells.
+const DOT_COLUMN: f32 = 1.0;
+
 /// Height of the filter row pinned above a `:filterable` list.
 const FILTER_ROW_HEIGHT: f32 = MENU_ROW_HEIGHT + 0.35;
 
@@ -1001,7 +1020,8 @@ click or Enter opens the menu; Up/Down move, Enter or a click picks, Esc closes.
 with :value-index, so map it back to a number yourself. :headers '(0 4) marks \
 option indices as dimmed, unpickable section titles; :footer \"More...\" pins an \
 action row at the bottom of the menu whose own text is sent to :on-change; :details (parallel to :options) \
-adds dim right-hand text per row, :detail dim text on the trigger; :filterable \
+adds dim right-hand text per row, :dots '(1 3) marks option indices with a red dot, in the menu \
+and on the trigger while selected, :detail dim text on the trigger; :filterable \
 true lets typing narrow an open menu (:filter-placeholder) and caps it at about \
 ten rows, the rest scrolling; :menu-max-rows sets that cap on any menu (0 = no \
 cap). :on-highlight receives the option text as Up/Down move the highlight (live \
@@ -1026,7 +1046,7 @@ draw passes. Example: \
             "border-color", "border-width", "check-color", "chevron-color", "corner-radius", "hover-bg",
             "menu-bg", "menu-border-color", "ring-color", "scrollbar-color", "text-color",
             "on-change", "plock-active", "plock-color-r", "plock-color-g", "plock-color-b",
-            "detail", "details", "filterable", "filter-placeholder", "footer", "footer-color",
+            "detail", "details", "dots", "filterable", "filter-placeholder", "footer", "footer-color",
             "menu-min-width", "menu-max-rows", "on-highlight", "on-cancel",
         ]
     }
@@ -1533,7 +1553,21 @@ draw passes. Example: \
             ));
         } else {
             // ── Detail (`:detail`): dim text just before the chevron ──
-            let text_col = node.rect.col + PADDING_H;
+            let mut text_col = node.rect.col + PADDING_H;
+            let dots = get_dots(&node.props);
+            if selected_index(&get_options(&node.props), &selected).is_some_and(|at| dots.contains(&at)) {
+                let radius_px = super::ui_design_px(DOT_PX) * 0.5;
+                prims.push(GpuPrimitive::Circle(super::GpuCirclePrimitive {
+                    center: [
+                        text_col + radius_px / viewport.cell_w.max(1.0),
+                        node.rect.row + node.rect.height * 0.5,
+                    ],
+                    radius_px,
+                    color: super::AUTOMATED_COLOR,
+                    visible_half: super::GpuCircleVisibleHalf::Full,
+                }));
+                text_col += DOT_COLUMN;
+            }
             let mut text_right = badge_rect.col - TEXT_CHEVRON_GAP;
             if let Some(detail) = string_prop(&node.props, "detail") {
                 let room = (text_right - text_col) * 0.55;
@@ -1674,7 +1708,10 @@ draw passes. Example: \
 
             // Menu width: at least trigger width, expanded to fit longest row
             let needs_scrollbar = geo.max_scroll > 0.0;
-            let check_col_width = if action_menu { 0.0 } else { 1.5 }; // selected-item mark
+            let dots = get_dots(&node.props);
+            let dot_col_width = if dots.is_empty() { 0.0 } else { DOT_COLUMN };
+            // The selected item's mark, then the dots.
+            let check_col_width = if action_menu { 0.0 } else { 1.5 } + dot_col_width;
             let text_left_pad = PADDING_H + check_col_width;
             let scrollbar_pad = if needs_scrollbar {
                 SCROLLBAR_WIDTH + SCROLLBAR_MARGIN * 2.0
@@ -1805,6 +1842,23 @@ draw passes. Example: \
                                     check_color,
                                     viewport,
                                 ));
+                            }
+                            if dots.contains(&idx) {
+                                let size = super::ui_design_px(DOT_PX);
+                                let width = size / viewport.cell_w.max(1.0);
+                                let height = size / viewport.cell_h.max(1.0);
+                                let rect = Rect {
+                                    row: item_y + (MENU_ROW_HEIGHT - height) * 0.5,
+                                    col: item_text_col - dot_col_width,
+                                    width,
+                                    height,
+                                };
+                                super::menu_style::emit_rounded_rect_overlay(
+                                    rect,
+                                    super::AUTOMATED_COLOR,
+                                    size * 0.5,
+                                    viewport,
+                                );
                             }
                             // Detail, right-aligned and dim (white on the hover).
                             if let Some(detail) = details.get(idx).filter(|d| !d.is_empty()) {
@@ -2950,6 +3004,22 @@ mod tests {
             primitive,
             GpuPrimitive::ProportionalText(text) if text.text == "\u{2713}"
         )));
+
+        // `:dots` marks menu rows, and the trigger only while one is selected.
+        let dotted = |node: &LayoutNode| {
+            let (tile, overlay) = crate::widget_render::collect_gpu_primitives(node, viewport, 0.0, 2);
+            let on_trigger = tile.iter().any(|primitive| matches!(primitive, GpuPrimitive::Circle(_)));
+            (on_trigger, overlay.len())
+        };
+        let index_list = |values: &[f64]| {
+            Value::List(values.iter().map(|n| Rc::new(RefCell::new(Value::Number(*n)))).collect())
+        };
+        let plain = dotted(&node);
+        node.props.insert("dots".to_string(), index_list(&[1.0, 3.0]));
+        assert_eq!((plain.0, dotted(&node)), (false, (false, plain.1 + 2)));
+        node.props.insert("dots".to_string(), index_list(&[0.0]));
+        assert_eq!(dotted(&node), (true, plain.1 + 1));
+        node.props.remove("dots");
 
         set_state(widget_id, DropdownState::default());
         super::super::clear_overlay();

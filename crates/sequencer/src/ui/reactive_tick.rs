@@ -238,7 +238,7 @@ pub(crate) fn sync_reactive_tick(
                     app.groups.iter().filter(|group| group.id == rack).flat_map(|group| group.members.iter().copied()),
                 );
             }
-            app.sync_take_arm_holds(armed);
+            app.sync_take_arm_holds(armed, ctx.shared.recording.load(Ordering::Relaxed));
         }
         // Sound binding (takes spec 16.2): keep the live device mirror on the
         // bound source before anything reads it. This is where a song row
@@ -415,13 +415,10 @@ pub(crate) fn sync_reactive_tick(
             let accumulators_ms = step_ms(&mut step_started);
             drop_stale_plock_preview(ctx, ct);
             let plock_ms = step_ms(&mut step_started);
-            if epoch == ctx.frame.prev_pattern_epoch {
-                // A mirrored song row alone: the sidebar's inputs move only
-                // when the row swaps the track's sound.
-                sync_sidebar_browser_if_inputs_changed(&app, ct);
-            } else {
-                sync_sidebar_browser(&app, ct);
-            }
+            // Play, Stop, a launch or a song row: the sidebar's inputs move
+            // only when it swaps the track's sound, and a rebuild here holds
+            // up a note played with Play (eseq-x4iy6).
+            sync_sidebar_browser_if_inputs_changed(&app, ct);
             let sidebar_ms = step_ms(&mut step_started);
             if profile_switch {
                 eprintln!(
@@ -940,6 +937,7 @@ pub(crate) fn reactive_tick_and_render(
     ui_loop_stats: &mut UiLoopStats,
 ) -> Result<TickFlow, Box<dyn std::error::Error>> {
     sync_reactive_tick(app, editor, ctx, ui_loop_stats);
+    mark_loop_pass("state sync");
 
     if editor.needs_redraw() && frame_pacer.is_due(Instant::now()) {
         let frame_build_started = Instant::now();
@@ -949,11 +947,13 @@ pub(crate) fn reactive_tick_and_render(
             inputs.rows,
         );
         let frame_build_elapsed = frame_build_started.elapsed();
+        mark_loop_pass("layout");
         let render_started = Instant::now();
         let render_status = backend
             .render_tiled(&tiled_frame)
             .map_err(|_| "render failed")?;
         let render_elapsed = render_started.elapsed();
+        mark_loop_pass("draw");
         ui_loop_stats.note_frame(frame_build_elapsed, render_elapsed, render_status == TiledRenderStatus::Presented);
         match render_status {
             TiledRenderStatus::Presented => {

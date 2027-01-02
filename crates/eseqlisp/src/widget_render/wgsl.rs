@@ -596,9 +596,9 @@ fn widget_frag(input: WidgetVaryings) -> @location(0) vec4<f32>
         } else {
             let outline = abs(plate) - stroke;
             let knob_ring = abs(length(p - vec2<f32>(0.0, -0.15)) - 0.155) - stroke * 0.85;
-            let ptr = button_icon_segment(p, vec2<f32>(0.0, -0.15), vec2<f32>(0.08, -0.24)) - stroke * 0.85;
+            let knob_tick = button_icon_segment(p, vec2<f32>(0.0, -0.15), vec2<f32>(0.08, -0.24)) - stroke * 0.85;
             let jacks = min(jack_l, jack_r);
-            d = min(min(outline, min(knob_ring, ptr)), jacks);
+            d = min(min(outline, min(knob_ring, knob_tick)), jacks);
         }
     } else if (input.value_t > 25.5) {
         // knob: rotary dial ring with an upper-right pointer tick.

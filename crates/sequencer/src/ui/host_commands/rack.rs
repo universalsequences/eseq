@@ -2971,7 +2971,7 @@ mod tests {
             }
             assert!(h.app.take_recording_active());
             let pass = h.app.recorded_automation().1.first().expect("the turn is automation");
-            assert_eq!((pass.track, pass.points[0].value), (TRACK, 1.0));
+            assert_eq!((pass.scope, pass.points[0].value), (TRACK.into(), 1.0));
             assert!(!h.shared.step_print.lock().unwrap().armed());
             let rack = h.state.pattern.rack_tracks.lock().unwrap()[TRACK].clone().unwrap();
             assert_eq!(rack.macros[0].value, 0.0);

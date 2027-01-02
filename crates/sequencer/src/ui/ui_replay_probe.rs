@@ -33,8 +33,11 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
     editor.set_layout_viewport(cols as u16, rows as u16);
     editor.update_tile_rects(cols as u16, rows as u16);
     shared.current_track.store(0, Ordering::Relaxed);
-    let solo_replay = std::env::var("ESEQ_UI_REPLAY_MODE").as_deref() == Ok("solo");
-    if solo_replay {
+    let mode = std::env::var("ESEQ_UI_REPLAY_MODE").unwrap_or_default();
+    let solo_replay = mode == "solo";
+    let gesture_replay = mode == "select" || mode == "play";
+    assert!(mode.is_empty() || solo_replay || gesture_replay, "unknown ESEQ_UI_REPLAY_MODE {mode:?}");
+    if solo_replay || gesture_replay {
         shared.state.stop_playback();
     } else {
         shared.state.start_playback();
@@ -62,6 +65,16 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
         last_voice_count_log_at: Instant::now(),
     };
 
+    if gesture_replay {
+        let mut ctx = LoopCtx {
+            sessions: &mut sessions, meters: &mut meters, frame: &mut frame,
+            gesture: &mut gesture, track_names: &mut track_names, shared,
+        };
+        return run_gestures(editor, app, &mut ctx, &mut stats, &mode, &out, |editor| {
+            let tiled = eseqlisp::frame::build_tiled_render_frame_borderless(editor, cols, rows);
+            backend.render_tiled_capture(&tiled, &target).unwrap_or_else(|_| panic!("render gesture frame"));
+        });
+    }
     let mut reports = Vec::new();
     let verify_target = std::env::var_os("ESEQ_UI_REPLAY_VERIFY").map(|_|
         backend.create_tiled_capture_target(width, height).unwrap_or_else(|_| panic!("create verify target")));
@@ -337,4 +350,86 @@ pub(super) fn run(editor: &mut Editor, app: &mut app::App, shared: &SharedHandle
     });
     std::fs::write(&out, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     eprintln!("UI replay report: {}", out.display());
+}
+
+/// `ESEQ_UI_REPLAY_MODE=select` clicks through the tracks, `=play` toggles the
+/// transport with every track armed and Record on. Each gesture is timed from
+/// its Lisp entry point to the drawn frame: a key pressed meanwhile waits that
+/// long. `ESEQ_UI_REPLAY_GESTURES` sets how many. `ESEQLISP_PROFILE_UI=1` prints
+/// the sync's phases and the effects it re-ran.
+fn run_gestures(
+    editor: &mut Editor,
+    app: &mut app::App,
+    ctx: &mut LoopCtx<'_>,
+    stats: &mut UiLoopStats,
+    mode: &str,
+    out: &std::path::Path,
+    mut draw: impl FnMut(&mut Editor),
+) {
+    let ms = |started: Instant| started.elapsed().as_secs_f64() * 1000.0;
+    let mut settle = |frames: usize, app: &mut app::App, editor: &mut Editor, ctx: &mut LoopCtx<'_>| {
+        for _ in 0..frames {
+            editor.sync_reactive_bindings_for_visible_layouts();
+            sync_reactive_tick(app, editor, ctx, stats);
+            draw(editor);
+        }
+    };
+    settle(6, app, editor, ctx);
+    // Lisp to run first, such as opening the sidebar tab under test.
+    if let Ok(setup) = std::env::var("ESEQ_UI_REPLAY_SETUP") {
+        editor.runtime_mut().eval_str(&setup).expect("replay setup");
+        editor.refresh_runtime_side_effects();
+        settle(3, app, editor, ctx);
+    }
+    let tracks = app.tracks.len();
+    if mode == "play" {
+        *ctx.shared.record_armed.lock().unwrap() = vec![true; tracks];
+        ctx.shared.recording.store(true, Ordering::Relaxed);
+    }
+    let mut samples = Vec::new();
+    let gestures: usize = std::env::var("ESEQ_UI_REPLAY_GESTURES").ok()
+        .map(|value| value.parse().expect("gesture count")).unwrap_or(24);
+    for index in 0..gestures {
+        let (label, script) = if mode == "select" {
+            let track = (index + 1) % tracks;
+            (format!("track-{track}"),
+                format!("(eseq.mixer/select-track (nth (eseq.kinds/tracks) {track}))"))
+        } else {
+            (if index % 2 == 0 { "play" } else { "stop" }.to_string(), "(seq-toggle-play)".to_string())
+        };
+        let started = Instant::now();
+        editor.runtime_mut().eval_str(&script).unwrap();
+        editor.refresh_runtime_side_effects();
+        let input_ms = ms(started);
+        let commands_started = Instant::now();
+        for command in editor.drain_host_commands() {
+            let eseqlisp::HostCommand::Custom { name, payload } = command else {
+                panic!("unexpected gesture probe host command");
+            };
+            dispatch_custom_host_command(&name, payload, app, editor, ctx);
+        }
+        let command_ms = ms(commands_started);
+        // The frame showing the gesture, then the ticks settling after it.
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            let sync_started = Instant::now();
+            editor.sync_reactive_bindings_for_visible_layouts();
+            sync_reactive_tick(app, editor, ctx, stats);
+            let sync_ms = ms(sync_started);
+            let draw_started = Instant::now();
+            if editor.needs_redraw() {
+                draw(editor);
+                editor.clear_needs_redraw();
+            }
+            frames.push((sync_ms, ms(draw_started)));
+        }
+        let total_ms = input_ms + command_ms + frames[0].0 + frames[0].1;
+        eprintln!("[{mode} {index} {label}] total={total_ms:.1} input={input_ms:.1} commands={command_ms:.1} frames={frames:.1?}");
+        samples.push(serde_json::json!({"gesture": label, "total_ms": total_ms, "input_ms": input_ms,
+            "command_ms": command_ms, "frames": frames}));
+    }
+    std::fs::write(out, serde_json::to_vec_pretty(&serde_json::json!({
+        "scope": "gesture to drawn frame on a saved project; no scheduler, OS input or display scanout",
+        "project": std::env::var("ESEQ_UI_REPLAY_PROJECT").unwrap(), "tracks": tracks, "samples": samples,
+    })).unwrap()).unwrap();
 }

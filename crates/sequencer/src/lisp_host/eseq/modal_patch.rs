@@ -1065,8 +1065,10 @@ mod tests {
     /// A bar no earlier run has cached (its length carries the clock), as a
     /// `modal-solve` call.
     fn uncached_solve_source() -> String {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
-        let length = 0.3 + f64::from(nanos % 1_000_000) * 1e-10;
+        // Microseconds, not `subsec_nanos`: macOS's clock steps by whole
+        // microseconds, so a nanosecond remainder repeats across runs.
+        let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+        let length = 0.3 + (micros % 1_000_000_000) as f64 * 1e-11;
         format!(
             "(import eseq.modal.materials :as mat)
              (modal-solve (dict :solid (dict :box (dict :size (list {length} 0.03 0.01))) :modes 4

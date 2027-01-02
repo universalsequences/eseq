@@ -434,6 +434,11 @@ pub(super) fn handle(
                         .and_then(|desc| desc.params.get(param_idx))
                         .cloned();
                     let stored = desc.as_ref().map(|param| param.clamp(value)).unwrap_or(value);
+                    if crate::step_print::automate_bus_edit(
+                        app, ctx.shared, bus_idx, slot_idx, &[(param_idx, stored)],
+                    ) {
+                        return;
+                    }
                     // Buses and groups do not support p-locking: always update
                     // the base parameter directly.
                     match app.apply_recorded_bus_effect_value_mutation(
@@ -492,6 +497,13 @@ pub(super) fn handle(
                             Some(sequencer::effects::HostControl::FxSidechain { .. })
                         );
                         let value = selected_idx as f32;
+                        if !is_host_sidechain
+                            && crate::step_print::automate_bus_edit(
+                                app, ctx.shared, bus_idx, slot_idx, &[(param_idx, value)],
+                            )
+                        {
+                            return;
+                        }
                         match app.apply_recorded_bus_effect_value_mutation(
                             bus_idx,
                             slot_idx,

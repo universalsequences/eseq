@@ -59,6 +59,20 @@ fn automate_mixer_edit(app: &mut app::App, shared: &SharedHandles, payload: &Val
     crate::step_print::automate_edit(app, shared, track, &[(target, value as f32)])
 }
 
+/// [`automate_mixer_edit`] for a group's fader.
+fn automate_bus_mixer_edit(app: &mut app::App, shared: &SharedHandles, payload: &Value) -> bool {
+    use sequencer::process::ParamTarget;
+    let Value::Map(map) = payload else { return false };
+    if map_string(map, "op").as_deref() != Some("volume") {
+        return false;
+    }
+    let bus = map_string(map, "bus-id").and_then(|id| id.parse().ok()).map(sequencer::sequencer::BusId);
+    let (Some(bus), Some(value)) = (bus, map_number(map, "value")) else {
+        return false;
+    };
+    crate::step_print::automate_edit(app, shared, bus, &[(ParamTarget::TrackVolume, value as f32)])
+}
+
 /// What a piano-roll note edit refreshes, the legacy piano roll's actions
 /// and the note setters alike: the piano roll's items (and the views over
 /// the track), the step panels once an entry is committed, and a pause in
@@ -767,6 +781,9 @@ pub(super) fn handle(
             }
         }
         "bus-mixer-history-action" => {
+            if automate_bus_mixer_edit(app, ctx.shared, &payload) {
+                return;
+            }
             match apply_bus_mixer_history_host_command(&mut app, &payload) {
                 Ok((app::edit::EditOutcome::Applied(result), bus)) => {
                     *bus_state.lock().unwrap() = app.buses.clone();

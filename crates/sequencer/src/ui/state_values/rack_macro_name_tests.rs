@@ -2,6 +2,10 @@ use super::*;
 use crate::reactive_sync::apply_rack_macro_rename_host_command;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// The platform's primary modifier: on macOS Ctrl-A moves to the line start.
+const SELECT_ALL_MODIFIER: KeyModifiers =
+    if cfg!(target_os = "macos") { KeyModifiers::SUPER } else { KeyModifiers::CONTROL };
+
 #[test]
 fn rack_macro_typing_preserves_caret_and_only_rerenders_the_name() {
     let mut app = test_app_with_rack_panel_and_slot_fx();
@@ -40,7 +44,7 @@ fn rack_macro_typing_preserves_caret_and_only_rerenders_the_name() {
     let key = input.stable_key.clone().unwrap();
     assert!(editor.focus_widget_by_stable_key(&key, Some("text-input")));
     editor.drain_host_commands();
-    editor.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    editor.handle_key(KeyEvent::new(KeyCode::Char('a'), SELECT_ALL_MODIFIER));
 
     let mut timings = Vec::new();
     for (code, expected) in [

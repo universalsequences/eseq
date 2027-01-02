@@ -173,11 +173,6 @@ enum TimelineItemContent {
         cycle: f64,
         phase: f64,
     },
-    /// An automation curve over the item (a recorded scene push, epic
-    /// eseq-vum0): `(offset, value)` points, both 0..1 relative to the item
-    /// span and body height, sorted by offset. Linear between points; holds
-    /// the first value before the first point and the last after the last.
-    Curve(Vec<(f64, f64)>),
 }
 
 impl TimelineItemContent {
@@ -200,7 +195,7 @@ impl TimelineItemContent {
                 let length = end - start;
                 Some((length / span, ((offset - start) / length).rem_euclid(1.0), true))
             }
-            Self::Peaks(_) | Self::Waveform { .. } | Self::Curve(_) => None,
+            Self::Peaks(_) | Self::Waveform { .. } => None,
         }
     }
 }
@@ -759,7 +754,7 @@ the labels, :sidebar-style :piano draws keys). :items is a list of maps {:id \
 :lane (index) :start :end :label :color :selected} with optional :content \
 ({:dots ({:offset :value :width}) :cycle :phase} note previews, {:rings ...}, \
 {:sample registry-key :offset seconds :span seconds [:loop-start :loop-end]} an audio \
-waveform, {:curve ({:offset :value})} an automation curve, both 0..1). The visible window is :view-start/:view-duration (default 0/16, \
+waveform). The visible window is :view-start/:view-duration (default 0/16, \
 zoom clamped to :zoom-min-duration..:zoom-max-duration); bind them to reactive \
 fields to scroll several lanes together. :playhead-time and :cursor-time draw \
 lines; :time-ruler (dict :mode :bars-beats :beats-per-bar 4 [:steps-per-beat 4]: a step axis) or :seconds labels \
@@ -784,7 +779,16 @@ Backspace with no items selected but a :selection-rect-style :region rect), :scr
 (:time), :split-items (:ids :time, Cmd+E at the cursor), :set-tool (:tool), :clear-selection, :double-click-item (with \
 :double-click-items true); the host updates :items in response. While \
 :placement-active is 1 a ghost of :placement-item follows the pointer and a \
-click sends :place-item (:time), Esc :cancel-placement. With \
+click sends :place-item (:time), Esc :cancel-placement. :curve draws one \
+parameter's automation over the items: a map of :spans ({:id :start :end :recording \
+:points ((time value) ...)}), :base (what plays elsewhere, a thin line: ((start end value) \
+...)), :min, :max, :shape (:linear, :log, :cube or :stepped), :choices (a switch's option \
+names), :unit, :display-scale, :display-offset, :color and :selection (start end). It takes \
+the lane below the items' title bars: press the line to add a point, drag one to move it, \
+double-click one to delete it, drag elsewhere to select a time range and Delete to clear \
+that, sending :add-point (:time :value), :move-point (:span :index :time :value), \
+:delete-point (:span :index), :select-range (:start :end, equal for a click) and \
+:delete-range. With \
 :focusable true it takes arrows, Backspace, Cmd+C/V/A/E, Esc and p/d/e tool keys. \
 Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
 :view-start #'view.start :view-duration #'view.duration :on-action (lambda \
@@ -793,7 +797,7 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
 
     fn completion_props(&self) -> &'static [&'static str] {
         &[
-            "lanes", "items", "on-action", "view-start", "view-duration", "zoom-min-duration",
+            "lanes", "items", "curve", "on-action", "view-start", "view-duration", "zoom-min-duration",
             "zoom-max-duration", "playhead-time", "cursor-time", "pressed-lane", "time-ruler", "header-height",
             "header-bottom-gutter", "sidebar-width", "sidebar-style", "tool", "snap", "snap-mode",
             "resize-snap", "resize-snap-mode", "resize-direction-lock", "move-snap-mode", "marquee-snap", "min-duration",
@@ -1093,6 +1097,9 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
             return Some(action_map(vec![("kind", keyword(":placement"))]));
         }
         let local_row = super::scroll::event_content_row(local_row);
+        if curve_lane::takes_press(node, local_col, local_row) {
+            return None;
+        }
         // Shift+click on a clip adds it to (or drops it from) the selection;
         // it moves nothing.
         if modifiers.contains(KeyModifiers::SHIFT) && view.shift_toggle_target(local_col, local_row).is_some() {
@@ -1110,10 +1117,18 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
         _drag_start: Option<(f32, f32)>,
         gesture: Option<&Value>,
         modifiers: KeyModifiers,
-        _cell_w: f32,
-        _cell_h: f32,
+        cell_w: f32,
+        cell_h: f32,
     ) -> MouseEventOutcome {
         let local_row = super::scroll::event_content_row(local_row);
+        let on_curve =
+            curve_lane::mouse_event(node, mouse_kind, local_col, local_row, modifiers, cell_w, cell_h);
+        if let Some(outcome) = on_curve {
+            set_timeline_hover_edge(node.widget_id, None);
+            set_timeline_hover_stretch(node.widget_id, None);
+            set_timeline_hover_fade(node.widget_id, None);
+            return outcome;
+        }
         let view = TimelineView::from_node(node);
         let placing = get_num(&node.props, "placement-active", 0.0) > 0.0;
         if placing {
@@ -1214,6 +1229,9 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
         }
         let view = TimelineView::from_node(node);
         let local_row = super::scroll::event_content_row(local_row);
+        if curve_lane::takes_press(node, local_col, local_row) {
+            return super::WidgetCursor::Default;
+        }
         if let Some((_, spot, _)) = fades::hit(&view, local_col, local_row) {
             return if spot.handle.is_curve() {
                 super::WidgetCursor::NsResize
@@ -1247,6 +1265,9 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
                 ("type", keyword(":cancel-placement")),
             ])));
         }
+        if let Some(event) = curve_lane::key_event(node, &key) {
+            return Some(event);
+        }
         let view = TimelineView::from_node(node);
         view.handle_key(key).map(WidgetEvent::Custom)
     }
@@ -1261,8 +1282,12 @@ Example: (timeline :width :fill :height 10 :lanes lanes :items notes :snap 1 \
         if get_num(&node.props, "placement-active", 0.0) > 0.0 {
             return None;
         }
+        let local_row = super::scroll::event_content_row(local_row);
+        if curve_lane::takes_press(node, local_col, local_row) {
+            return curve_lane::double_click_event(node, local_col, local_row);
+        }
         let view = TimelineView::from_node(node);
-        view.handle_double_click(local_col, super::scroll::event_content_row(local_row))
+        view.handle_double_click(local_col, local_row)
             .map(WidgetEvent::Custom)
     }
 
@@ -1450,7 +1475,7 @@ fn build_primitives(
     node: &LayoutNode,
     viewport: super::WidgetViewport,
 ) -> Vec<GpuPrimitive> {
-    if !matches!(node.widget_type.as_str(), "timeline" | "curve-lane") {
+    if node.widget_type != "timeline" {
         return Vec::new();
     }
 
@@ -2490,6 +2515,8 @@ fn build_primitives(
         }
     }
 
+    primitives.extend(curve_lane::build_primitives(node, viewport));
+
     // Cursor and playhead draw ABOVE items so position markers stay visible
     // through clip bodies (DAW convention).
     if let Some(cursor_x) = view.metal_cursor_x() {
@@ -2796,7 +2823,11 @@ const SELECTED_ITEM_BODY_COLOR: crate::backend::Color = crate::backend::Color {
 /// How far a tinted item's fill moves from the lane toward its color: the
 /// most of this range its ink still reads on.
 const ITEM_TINT: std::ops::RangeInclusive<f32> = 0.22..=0.36;
-const DIMMED_ITEM_TINT: f32 = 0.14;
+const DIMMED_ITEM_TINT: f32 = 0.10;
+/// How far a dimmed item's color drains to grey, and how much of its ink is
+/// left: a dark fill has too little light to lose for darkening it to show.
+const DIMMED_ITEM_GREY: f32 = 0.6;
+const DIMMED_ITEM_INK: f32 = 0.4;
 /// A bright item's ink as a fraction of its own color, and how far its fill
 /// moves from the lane when dimmed.
 const BRIGHT_ITEM_INK: f32 = 0.34;
@@ -2874,8 +2905,12 @@ fn item_tint(
         .unwrap_or_else(|| lane.mix(pure, least));
     let ink = readable_ink(hue, fill, lane);
     if dimmed {
-        let fill = lane.mix(pure, DIMMED_ITEM_TINT);
-        return (fill, fill.mix(ink, 0.5));
+        let drained = |color: crate::backend::Color| {
+            let grey = color.r.max(color.g).max(color.b) * 0.7;
+            color.mix(crate::backend::Color { r: grey, g: grey, b: grey, a: 1.0 }, DIMMED_ITEM_GREY)
+        };
+        let fill = lane.mix(drained(pure), DIMMED_ITEM_TINT);
+        return (fill, fill.mix(drained(ink), DIMMED_ITEM_INK));
     }
     (fill, ink)
 }
@@ -3134,33 +3169,10 @@ fn push_item_content_primitives(
                 ),
             }
         }
-        Some(TimelineItemContent::Curve(points)) => {
-            push_curve_area(primitives, view, item, rect, title_bar, points, ink, viewport);
-        }
         // Inline peak lists are parsed but unused: audio items name their
         // sample instead (`Waveform`).
         Some(TimelineItemContent::Peaks(_)) | None => {}
     }
-}
-
-/// The value of a `Curve` content at item offset `offset` (0..1).
-fn curve_value_at(points: &[(f64, f64)], offset: f64) -> f64 {
-    let Some(&(first_offset, first_value)) = points.first() else {
-        return 0.0;
-    };
-    if offset <= first_offset {
-        return first_value;
-    }
-    let next = points.partition_point(|(point, _)| *point <= offset);
-    let Some(&(after_offset, after_value)) = points.get(next) else {
-        return points.last().map_or(0.0, |(_, value)| *value);
-    };
-    let (before_offset, before_value) = points[next - 1];
-    let span = after_offset - before_offset;
-    if span <= 0.0 {
-        return after_value;
-    }
-    before_value + (after_value - before_value) * (offset - before_offset) / span
 }
 
 /// An item's body (y, height): what its title bar leaves, or `None` when
@@ -3202,55 +3214,6 @@ impl UnclampedTimeAxis {
     fn time(&self, x: f32) -> f64 {
         self.view_start + (x - self.view_x0) as f64 / self.per_time.max(f64::EPSILON)
     }
-}
-
-/// A `Curve` item's automation: a translucent fill under the curve and an
-/// anti-aliased line along it. The curve is linear between its points, so
-/// the geometry is its breakpoints inside the item's visible body plus the
-/// two visible edges, whatever the zoom.
-#[allow(clippy::too_many_arguments)]
-fn push_curve_area(
-    primitives: &mut Vec<GpuPrimitive>,
-    view: &TimelineView,
-    item: &TimelineItem,
-    rect: (f32, f32, f32, f32),
-    title_bar: Option<(f32, f32)>,
-    points: &[(f64, f64)],
-    ink: crate::backend::Color,
-    viewport: super::WidgetViewport,
-) {
-    let span = item.end - item.start;
-    if span <= 0.0 || points.is_empty() {
-        return;
-    }
-    let Some((body_y, body_height)) = item_body(rect, title_bar, viewport) else {
-        return;
-    };
-    let (x, _, width, _) = rect;
-    // Inset so a full push does not touch the title bar and zero stays
-    // visible above the clip's bottom edge.
-    let inset = (2.0 / viewport.cell_h).min(body_height * 0.25);
-    let (top, bottom) = (body_y + inset, body_y + body_height - inset);
-    let value_y = |value: f64| bottom - (value.clamp(0.0, 1.0) as f32) * (bottom - top);
-    let axis = UnclampedTimeAxis::new(view);
-    let offset_at = |px: f32| ((axis.time(px) - item.start) / span).clamp(0.0, 1.0);
-    let (lo, hi) = (offset_at(x), offset_at(x + width));
-    if hi <= lo {
-        return;
-    }
-    let offsets = std::iter::once(lo)
-        .chain(points.iter().map(|(offset, _)| *offset).filter(|offset| *offset > lo && *offset < hi))
-        .chain(std::iter::once(hi));
-    let (mut tops, mut bottoms) = (Vec::new(), Vec::new());
-    for offset in offsets {
-        let px = axis.x(item.start + offset * span).clamp(x, x + width);
-        tops.push([px, value_y(curve_value_at(points, offset))]);
-        bottoms.push([px, bottom]);
-    }
-    let mut mesh = super::stroke::ShadedMesh::new();
-    mesh.push_band(&tops, &bottoms, ink.with_alpha(0.22));
-    mesh.push_polyline(&tops, ink.with_alpha(0.9), viewport, 0.75);
-    mesh.push_into(primitives);
 }
 
 /// An audio item's waveform (docs/audio-tracks-spec.md §8.1), drawn with the
@@ -3786,12 +3749,13 @@ impl TimelineView {
         };
         // Region highlight: the in-flight marquee/region ghost wins over the
         // committed region; either overrides a static :selection-rect prop.
+        let bottom_lane = self.lanes.len().saturating_sub(1);
         if ghost_kind >= 3.5 && ghost_kind < 4.5 && ghost_region_a.is_finite() {
             self.selection_rect = Some(TimelineSelectionRect {
                 time_a: ghost_region_a,
                 time_b: ghost_region_b,
                 lane_a: 0,
-                lane_b: 0,
+                lane_b: bottom_lane,
             });
         } else if get_num(props, "region-on", 0.0) > 0.5
             && lane_owns(props, "region-lane-a", "region-lane-b")
@@ -3800,7 +3764,7 @@ impl TimelineView {
                 time_a: get_num(props, "region-a", 0.0),
                 time_b: get_num(props, "region-b", 0.0),
                 lane_a: 0,
-                lane_b: 0,
+                lane_b: bottom_lane,
             });
         }
         if ghost_kind < 0.5 {
@@ -4795,6 +4759,13 @@ impl TimelineView {
             if local_row < rect.row || local_row >= rect.row + rect.height {
                 continue;
             }
+            // An item without an id is only shown: nothing selects, moves or
+            // resizes it. Where a press on an item's body moves it (no title
+            // bar), the press goes to the lane behind.
+            let editable = !matches!(item.id, Value::Nil);
+            if !editable && !self.has_title_bar() {
+                continue;
+            }
 
             let left = rect.col;
             let right = rect.col + rect.width;
@@ -4822,7 +4793,8 @@ impl TimelineView {
                 Some(bottom) => local_row < bottom,
                 None => true,
             };
-            let has_handles = if title_bar_bottom.is_some() {
+            let in_title_bar = in_title_bar && editable;
+            let has_handles = editable && if title_bar_bottom.is_some() {
                 in_title_bar && rect.width > 1.0
             } else {
                 true
@@ -6765,19 +6737,6 @@ fn parse_item_content(value: &Value) -> Option<TimelineItemContent> {
             gain: number("gain").map_or(1.0, |g| (g as f32).max(0.0)),
             reversed: matches!(map.get("reversed"), Some(Value::Bool(true))),
         });
-    }
-    if let Some(Value::List(entries)) = map.get("curve") {
-        let mut points: Vec<(f64, f64)> = entries
-            .iter()
-            .filter_map(|entry| {
-                let entry = get_map(&entry.borrow())?;
-                let offset = entry.get("offset").and_then(as_number).filter(|n| n.is_finite())?;
-                let value = entry.get("value").and_then(as_number).filter(|n| n.is_finite())?;
-                Some((offset.clamp(0.0, 1.0), value.clamp(0.0, 1.0)))
-            })
-            .collect();
-        points.sort_by(|a, b| a.0.total_cmp(&b.0));
-        return Some(TimelineItemContent::Curve(points));
     }
     if let Some(Value::List(entries)) = map.get("peaks") {
         let peaks = entries
@@ -12912,6 +12871,22 @@ mod tests {
             assert_eq!(hit_name(&view, 8.0, row), "body", "row {row}");
             assert_eq!(hit_name(&view, 11.8, row), "body", "row {row}");
             assert_eq!(hit_name(&view, 3.5, row), "background", "row {row}");
+        }
+    }
+
+    /// An item without an id is only shown: no edge lights up or resizes, and
+    /// without a title bar the lane behind takes the press.
+    #[test]
+    fn an_item_without_an_id_has_no_handles() {
+        for (bar, on_it) in [(None, "background"), (Some(2.0), "body")] {
+            let mut view = title_bar_view(bar);
+            view.items[0].id = Value::Nil;
+            for col in [4.2_f32, 8.0, 11.8] {
+                assert_eq!(hit_name(&view, col, 0.5), on_it, "col {col}");
+            }
+            for col in [3.5_f32, 12.5] {
+                assert_eq!(hit_name(&view, col, 0.5), "background", "col {col}");
+            }
         }
     }
 
