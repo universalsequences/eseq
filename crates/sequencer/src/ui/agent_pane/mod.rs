@@ -9,6 +9,8 @@
 pub(crate) mod bench;
 mod context;
 mod dsp_edit;
+pub(crate) mod endpoint;
+pub(crate) mod lisp_tools;
 pub(crate) use context::{dgen_values, view_state, HostView};
 #[cfg(target_os = "macos")]
 mod live_view;
@@ -361,6 +363,42 @@ fn state_value(transcript: &Transcript, loaded: &HashSet<String>) -> Value {
     ])
 }
 
+/// Mix changes, already grouped by channel, as the list the pane reads (see
+/// agent-pane/mix-changes).
+fn channels_value(changes: &[sequencer::agent::harness::mix_changes::MixChange]) -> Value {
+    use sequencer::agent::harness::mix_changes::{ChangeKind, MixChange};
+    // Within a channel, group by effect slot.
+    let mut channels: Vec<(&str, Vec<Vec<&MixChange>>)> = Vec::new();
+    for change in changes {
+        if channels.last().is_none_or(|(channel, _)| *channel != change.channel) {
+            channels.push((&change.channel, Vec::new()));
+        }
+        let effects = &mut channels.last_mut().expect("just pushed").1;
+        match effects.iter_mut().find(|rows| rows[0].slot == change.slot) {
+            Some(rows) => rows.push(change),
+            None => effects.push(vec![change]),
+        }
+    }
+    let has = |rows: &[&MixChange], kind: ChangeKind| Value::Bool(rows.iter().any(|change| change.kind == kind));
+    list_value(channels.iter().map(|(channel, effects)| {
+        map_value([
+            ("channel", text(channel)),
+            ("count", Value::Number(effects.iter().map(Vec::len).sum::<usize>() as f64)),
+            ("effects", list_value(effects.iter().map(|rows| {
+                map_value([
+                    ("effect", text(&rows[0].effect)),
+                    ("added", has(rows, ChangeKind::Added)),
+                    ("removed", has(rows, ChangeKind::Removed)),
+                    ("copied", has(rows, ChangeKind::Copied)),
+                    ("sets", list_value(rows.iter().filter(|change| change.kind == ChangeKind::Set).map(|change| {
+                        map_value([("name", text(&change.name)), ("was", text(&change.was)), ("now", text(&change.now))])
+                    }))),
+                ])
+            }))),
+        ])
+    }))
+}
+
 fn string_arg(args: &[Value], index: usize, what: &str) -> Result<String, String> {
     match args.get(index) {
         Some(Value::String(value)) => Ok(value.clone()),
@@ -445,40 +483,7 @@ pub(crate) fn register_agent_pane_natives(runtime: &mut Runtime, scratch: impl F
         "agent-pane/mix-changes",
         "(agent-pane/mix-changes)",
         "What the agent changed in the mix this conversation, net, grouped: a list of dicts :channel :count :effects, each effect a dict :effect (\"\" for the channel's own fader) :added :removed :copied and :sets, a list of dicts :name :was :now. A setting put back where it started is not listed. Read it under agent.pane-shape.",
-        |_args, _ctx| {
-            use sequencer::agent::harness::mix_changes::{ChangeKind, MixChange};
-            let changes = session()?.mix_changes();
-            // Already grouped by channel; within one, group by effect slot.
-            let mut channels: Vec<(&str, Vec<Vec<&MixChange>>)> = Vec::new();
-            for change in &changes {
-                if channels.last().is_none_or(|(channel, _)| *channel != change.channel) {
-                    channels.push((&change.channel, Vec::new()));
-                }
-                let effects = &mut channels.last_mut().expect("just pushed").1;
-                match effects.iter_mut().find(|rows| rows[0].slot == change.slot) {
-                    Some(rows) => rows.push(change),
-                    None => effects.push(vec![change]),
-                }
-            }
-            let has = |rows: &[&MixChange], kind: ChangeKind| Value::Bool(rows.iter().any(|change| change.kind == kind));
-            Ok(list_value(channels.iter().map(|(channel, effects)| {
-                map_value([
-                    ("channel", text(channel)),
-                    ("count", Value::Number(effects.iter().map(Vec::len).sum::<usize>() as f64)),
-                    ("effects", list_value(effects.iter().map(|rows| {
-                        map_value([
-                            ("effect", text(&rows[0].effect)),
-                            ("added", has(rows, ChangeKind::Added)),
-                            ("removed", has(rows, ChangeKind::Removed)),
-                            ("copied", has(rows, ChangeKind::Copied)),
-                            ("sets", list_value(rows.iter().filter(|change| change.kind == ChangeKind::Set).map(|change| {
-                                map_value([("name", text(&change.name)), ("was", text(&change.was)), ("now", text(&change.now))])
-                            }))),
-                        ])
-                    }))),
-                ])
-            })))
-        },
+        |_args, _ctx| Ok(channels_value(&session()?.mix_changes())),
     );
     runtime.register_native_with_docs(
         "agent-pane/play-render",
@@ -634,10 +639,36 @@ pub(crate) fn register_agent_pane_natives(runtime: &mut Runtime, scratch: impl F
         "What the agent is trying in the app (its `try` tool), one dict per form, imports left out: :label (\"override eseq.mixer/strip-buttons\") and :open (its code shows in a tile beside the pane); empty when nothing is. The host command agent-pane-view-tried (dict :label …) opens or closes that tile; Keep and Revert are agent-pane-keep-tried and agent-pane-revert-tried.",
         |_args, _ctx| {
             Ok(list_value(
-                tried::shown_forms()
+                tried::shown_forms(None)
                     .iter()
                     .map(|(label, open)| map_value([("label", text(label)), ("open", Value::Bool(*open))])),
             ))
+        },
+    );
+    runtime.register_native_with_docs(
+        "agent-pane/outside-agents",
+        "(agent-pane/outside-agents)",
+        "What outside agents (MCP clients attached through the live endpoint) are trying and have changed in the app: a list of dicts :client (\"claude-code\"), :tried (as agent-pane/tried, for that client's `user.try.<client>` module) and :changes (as agent-pane/mix-changes); clients with neither are left out. agent-pane-view-tried, agent-pane-keep-tried and agent-pane-revert-tried take the client in their dict's :client. Read it under agent.pane-shape.",
+        |_args, _ctx| {
+            let mut changes = sequencer::agent::harness::live_host().outside_mix_changes();
+            let mut clients = tried::outside_clients();
+            for (client, _) in &changes {
+                if !clients.contains(client) {
+                    clients.push(client.clone());
+                }
+            }
+            Ok(list_value(clients.iter().map(|client| {
+                let changed = changes.iter().position(|(by, _)| by == client).map(|at| changes.remove(at).1).unwrap_or_default();
+                map_value([
+                    ("client", text(client)),
+                    ("tried", list_value(
+                        tried::shown_forms(Some(client))
+                            .iter()
+                            .map(|(label, open)| map_value([("label", text(label)), ("open", Value::Bool(*open))])),
+                    )),
+                    ("changes", channels_value(&changed)),
+                ])
+            })))
         },
     );
     runtime.register_native_with_docs(
@@ -773,7 +804,7 @@ pub(crate) const TRY_MODULE: &str = tried::MODULE;
 
 /// The source of what the agent is trying in the app, after its module line.
 pub(crate) fn tried_source() -> String {
-    tried::tried()
+    tried::all_tried()
 }
 
 pub(crate) const COMMANDS: &[&str] = &[SEND_COMMAND, ASK_COMMAND, KEEP_COMMAND, REVERT_COMMAND, VIEW_COMMAND];
@@ -831,6 +862,12 @@ pub(crate) fn handle_command(name: &str, payload: &Value, editor: &mut Editor, h
         Ok(session) => session,
         Err(why) => return editor.show_transient_message(format!("The agent pane is unavailable: {why}")),
     };
+    // Whose tried forms a Keep, Revert or view is for: an outside client's,
+    // or (None) the pane's own agent's.
+    let client = match payload {
+        Value::Map(map) => crate::history_commands::map_string(map, "client"),
+        _ => None,
+    };
     let result = match name {
         SEND_COMMAND => {
             // What the window shows now, as the user sends.
@@ -843,14 +880,16 @@ pub(crate) fn handle_command(name: &str, payload: &Value, editor: &mut Editor, h
             }
             return;
         }
-        KEEP_COMMAND => tried::keep_in_init(editor),
-        REVERT_COMMAND => tried::revert_tried(editor),
+        KEEP_COMMAND => tried::keep_in_init(editor, client.as_deref()),
+        REVERT_COMMAND => tried::revert_tried(editor, client.as_deref()),
         VIEW_COMMAND => {
             let label = match payload {
                 Value::Map(map) => crate::history_commands::map_string(map, "label"),
                 _ => None,
             };
-            if let Err(why) = label.ok_or_else(|| "which form?".to_string()).and_then(|label| tried::toggle_view(editor, &label)) {
+            if let Err(why) =
+                label.ok_or_else(|| "which form?".to_string()).and_then(|label| tried::toggle_view(editor, client.as_deref(), &label))
+            {
                 editor.show_transient_message(why);
             }
             session.touch();
@@ -858,9 +897,12 @@ pub(crate) fn handle_command(name: &str, payload: &Value, editor: &mut Editor, h
         }
         _ => return,
     };
-    match result {
-        Ok(message) => session.note(&message),
-        Err(why) => editor.show_transient_message(why),
+    match (result, &client) {
+        // The pane's agent hears what became of its own forms; an outside
+        // agent's are not its business.
+        (Ok(message), None) => session.note(&message),
+        (Ok(message), Some(client)) => editor.show_transient_message(format!("{client}: {message}")),
+        (Err(why), _) => editor.show_transient_message(why),
     }
     session.touch();
 }
@@ -907,19 +949,12 @@ pub(crate) fn refresh() {
     }
 }
 
-/// Once per frame: when the conversation changed since `seen`, present the
-/// new generation so the pane redraws. Nothing happens until the pane is
-/// first used.
-/// `backend`, when there is a window, answers the agent's looks at it.
+/// Once per frame: run the live calls waiting on the process's live host,
+/// whether or not the pane has been used; return whether there were any.
+/// `backend`, when there is a window, answers looks at it.
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
-pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBackend>, seen: &mut u64) {
-    // Before the pane is first used too: it may open on the tile meant.
-    context::remember_focus(editor);
-    focus_composer(editor);
-    let Some(Ok(session)) = SESSION.get() else { return };
-    watch_render_play(session);
-    watch_section_wave(session);
-    let requests = session.take_live_requests();
+fn serve_live_requests(editor: &mut Editor, mut backend: Option<&mut crate::AppBackend>) -> bool {
+    let requests = sequencer::agent::harness::live_host().take_requests();
     let served = !requests.is_empty();
     for request in requests.into_iter().filter(|request| !request.abandoned()) {
         if matches!(
@@ -948,10 +983,28 @@ pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBa
             request.answer(result);
             continue;
         }
-        let result = tried::serve(editor, &request.action);
+        let result = tried::serve(editor, request.client(), &request.action);
         request.reply(result);
     }
+    served
+}
+
+/// Once per frame: serve the live calls, then, when the conversation changed
+/// since `seen`, present the new generation so the pane redraws. Only the
+/// live calls are served until the pane is first used.
+/// `backend`, when there is a window, answers the agent's looks at it.
+pub(crate) fn publish(editor: &mut Editor, backend: Option<&mut crate::AppBackend>, seen: &mut u64) {
+    // Before the pane is first used too: it may open on the tile meant.
+    context::remember_focus(editor);
+    focus_composer(editor);
+    let session = SESSION.get().and_then(|session| session.as_ref().ok());
+    if let Some(session) = session {
+        watch_render_play(session);
+        watch_section_wave(session);
+    }
+    let served = serve_live_requests(editor, backend);
     let answered = dsp_edit::watch();
+    let Some(session) = session else { return };
     if served || answered || tried::forget_closed_views(editor) {
         session.touch();
     }
@@ -1012,6 +1065,43 @@ mod tests {
         assert_eq!(FOCUS_PENDING.with(std::cell::Cell::get), 1, "no composer yet: try again next frame");
         focus_composer(&mut editor);
         assert_eq!(FOCUS_PENDING.with(std::cell::Cell::get), 0, "gives up after its frames");
+    }
+
+    #[test]
+    fn a_live_call_is_served_before_the_pane_is_first_used() {
+        use sequencer::agent::harness::{live, live_host, LiveAction};
+        let caller = std::thread::spawn(|| {
+            let action = LiveAction::ReadBuffer { buffer: "*nowhere*".into(), from: None, to: None };
+            live::ask(live_host(), &std::sync::atomic::AtomicBool::new(false), action)
+        });
+        let mut editor = Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        let mut seen = 0;
+        while !caller.is_finished() {
+            publish(&mut editor, None, &mut seen);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let answer = caller.join().unwrap();
+        assert!(answer.text().starts_with("No buffer is named *nowhere*"), "{}", answer.text());
+        assert!(SESSION.get().is_none(), "serving a live call does not start the pane's session");
+        assert_eq!(seen, 0, "nothing is presented until the pane is used");
+    }
+
+    #[test]
+    fn the_pane_reads_what_each_outside_agent_is_trying() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut editor = Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        register_agent_pane_natives(editor.runtime_mut(), String::new);
+        let read = |editor: &mut Editor, code: &str| {
+            let value = editor.runtime_mut().eval_str(code).unwrap().unwrap();
+            editor.runtime().format_value(&value)
+        };
+        assert_eq!(read(&mut editor, "(len (agent-pane/outside-agents))"), "0");
+        tried::try_forms(&mut editor, Some("claude-code"), &dir.path().join("try-claude-code.lisp"), "(def shade 1)").unwrap();
+        assert_eq!(read(&mut editor, "(len (agent-pane/outside-agents))"), "1");
+        assert_eq!(read(&mut editor, "(get (first (agent-pane/outside-agents)) :client)"), "\"claude-code\"");
+        assert_eq!(read(&mut editor, "(get (first (get (first (agent-pane/outside-agents)) :tried)) :label)"), "\"def shade\"");
+        assert_eq!(read(&mut editor, "(len (get (first (agent-pane/outside-agents)) :changes))"), "0");
+        assert_eq!(read(&mut editor, "(len (agent-pane/tried))"), "0", "the pane's own agent tried nothing");
     }
 
     #[test]

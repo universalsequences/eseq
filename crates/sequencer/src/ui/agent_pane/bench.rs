@@ -35,8 +35,8 @@ pub(crate) fn run(messages: Vec<String>) -> Result<(), Box<dyn std::error::Error
     for message in messages {
         let words: Vec<&str> = message.split_whitespace().collect();
         match words.as_slice() {
-            ["/keep"] => println!("/keep: {}", tried::keep_in_init(&mut app.editor).unwrap_or_else(|why| why)),
-            ["/revert"] => println!("/revert: {}", tried::revert_tried(&mut app.editor).unwrap_or_else(|why| why)),
+            ["/keep"] => println!("/keep: {}", tried::keep_in_init(&mut app.editor, None).unwrap_or_else(|why| why)),
+            ["/revert"] => println!("/revert: {}", tried::revert_tried(&mut app.editor, None).unwrap_or_else(|why| why)),
             ["/capture", buffer, path, click @ ..] => {
                 app.settle()?;
                 let (png, _) = app.render_png(buffer, None, (1600, 700), click.first().copied(), None)?;
@@ -51,7 +51,7 @@ pub(crate) fn run(messages: Vec<String>) -> Result<(), Box<dyn std::error::Error
             }
             ["/view", ..] => {
                 let label = message.trim_start_matches("/view").trim();
-                println!("/view: {:?}", tried::toggle_view(&mut app.editor, label));
+                println!("/view: {:?}", tried::toggle_view(&mut app.editor, None, label));
             }
             ["/window", path] => {
                 app.save_window_png((1600, 900), std::path::Path::new(path))?;
@@ -59,7 +59,7 @@ pub(crate) fn run(messages: Vec<String>) -> Result<(), Box<dyn std::error::Error
             }
             ["/try", ..] => {
                 let code = message.trim_start_matches("/try").to_string();
-                let result = tried::serve(&mut app.editor, &LiveAction::Try(code));
+                let result = tried::serve(&mut app.editor, None, &LiveAction::Try(code));
                 app.settle()?;
                 println!("/try: {}", result.unwrap_or_else(|why| why));
             }
@@ -71,8 +71,8 @@ pub(crate) fn run(messages: Vec<String>) -> Result<(), Box<dyn std::error::Error
             _ => {
                 agent.send(&message)?;
                 loop {
-                    for request in agent.take_live_requests().into_iter().filter(|request| !request.abandoned()) {
-                        let result = tried::serve(&mut app.editor, &request.action);
+                    for request in sequencer::agent::harness::live_host().take_requests().into_iter().filter(|request| !request.abandoned()) {
+                        let result = tried::serve(&mut app.editor, request.client(), &request.action);
                         app.settle()?;
                         request.reply(result);
                     }

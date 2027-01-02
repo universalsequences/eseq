@@ -2,10 +2,7 @@
 //! duration/label; file output belongs to the CLI, never to the application.
 use super::*;
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::{
-    fs::{DirBuilderExt, MetadataExt, PermissionsExt},
-    net::{UnixListener, UnixStream},
-};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -20,7 +17,7 @@ pub(crate) struct Server {
 }
 
 fn socket_directory() -> PathBuf {
-    std::env::temp_dir().join(format!("eseq-ui-{}", unsafe { libc::geteuid() }))
+    crate::private_socket::directory("eseq-ui")
 }
 
 fn socket_path(pid: u32) -> PathBuf {
@@ -34,53 +31,8 @@ fn respond(stream: &mut UnixStream, response: serde_json::Value) {
 
 impl Server {
     pub fn start(waker: Option<eseqlisp::backend::EventLoopWaker>) -> io::Result<Self> {
-        let dir = socket_directory();
-        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        let metadata = std::fs::symlink_metadata(&dir)?;
-        if !metadata.is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "UI benchmark socket directory must be private and owned by this user",
-            ));
-        }
         let path = socket_path(std::process::id());
-        // A previous process may have left a socket behind at this PID. Do not
-        // unlink a live endpoint (including a second server in this process).
-        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-            use std::os::unix::fs::FileTypeExt;
-            if !metadata.file_type().is_socket() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "benchmark endpoint is not a socket",
-                ));
-            }
-            match UnixStream::connect(&path) {
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        "benchmark endpoint is already listening",
-                    ))
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    std::fs::remove_file(&path)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let socket = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let socket = crate::private_socket::bind(&socket_directory(), &path, "UI benchmark")?;
         let (sender, receiver) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
@@ -293,6 +245,7 @@ pub(crate) fn run_cli() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     fn exchange(value: serde_json::Value) -> serde_json::Value {
         let mut stream = UnixStream::connect(socket_path(std::process::id())).unwrap();

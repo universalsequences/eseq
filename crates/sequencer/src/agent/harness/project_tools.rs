@@ -15,8 +15,8 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::audio_tools::report_value;
-use super::live::{self, LiveAction, MixTarget, ProjectAction, RenderSection};
-use super::{lock, Shared, ToolResult};
+use super::live::{self, LiveAction, LiveContext, MixTarget, ProjectAction, RenderSection};
+use super::{lock, ToolResult};
 use crate::effects::{EffectDescriptor, EffectDescriptorData, ParamKind};
 use crate::mix_analysis::analyze_file;
 
@@ -55,7 +55,6 @@ const MIX_EDIT_TOOLS: [&str; 5] =
 
 /// Why `tool` may not run at `reach`, when it may not.
 fn refused(tool: &str, reach: &str) -> Option<String> {
-    let level = |reach: &str| REACHES.iter().position(|known| *known == reach).unwrap_or(0);
     let needs = if tool == WRITE_PATTERN_TOOL || tool == ADD_MODULATOR_TRACK_TOOL {
         "parts"
     } else if tool == TRANSPOSE_TOOL || tool == SET_INSTRUMENT_PARAMS_TOOL || tool == PATCH_CABLE_TOOL {
@@ -65,6 +64,19 @@ fn refused(tool: &str, reach: &str) -> Option<String> {
     } else {
         return None;
     };
+    refused_at(reach, needs)
+}
+
+/// Why a tool that needs reach `needs` may not run at `reach`, when it may
+/// not. "read" needs nothing; a need that is no known reach is held to the
+/// most there is.
+pub fn refused_at(reach: &str, needs: &str) -> Option<String> {
+    if needs == "read" {
+        return None;
+    }
+    let level = |reach: &str| REACHES.iter().position(|known| *known == reach);
+    let needs = if level(needs).is_some() { needs } else { REACHES[REACHES.len() - 1] };
+    let level = |reach: &str| level(reach).unwrap_or(0);
     (level(reach) < level(needs)).then(|| match (reach, needs) {
         ("suggest", _) => "The user has set this pane to suggest only: you may measure and read, and change nothing. \
             Tell them exactly what you would change, on which track or bus, from what value to what value."
@@ -665,8 +677,8 @@ fn answer_text(result: ToolResult) -> Result<String, String> {
     }
 }
 
-fn ask(shared: &Shared, action: ProjectAction) -> ToolResult {
-    live::ask(&shared.live, &shared.cancel, LiveAction::Project(action))
+fn ask(context: &dyn LiveContext, action: ProjectAction) -> ToolResult {
+    live::ask_as(context.host(), context.cancel(), context.client(), LiveAction::Project(action))
 }
 
 /// The last lines of the worker's log: why a render failed.
@@ -678,7 +690,7 @@ fn log_tail(path: &Path) -> String {
 
 /// Run the export worker on the snapshot in `dir` and wait for it, stopping
 /// it when the turn is cancelled.
-fn run_worker(shared: &Shared, dir: &Path, snapshot: &Value) -> Result<(PathBuf, PathBuf), String> {
+fn run_worker(context: &dyn LiveContext, dir: &Path, snapshot: &Value) -> Result<(PathBuf, PathBuf), String> {
     let executable = std::env::current_exe().map_err(|error| format!("cannot find the app's executable: {error}"))?;
     let project = snapshot["project"].as_str().ok_or("the app did not say where it wrote the project")?;
     let (wav, stems, cancel, log_path) = (dir.join("mix.wav"), dir.join("stems.json"), dir.join("cancel"), dir.join("worker.log"));
@@ -711,7 +723,7 @@ fn run_worker(shared: &Shared, dir: &Path, snapshot: &Value) -> Result<(PathBuf,
             Ok(None) => {}
             Err(error) => return Err(format!("lost the render: {error}")),
         }
-        if shared.cancel.load(Ordering::Relaxed) {
+        if context.cancel().load(Ordering::Relaxed) {
             // The worker removes its unfinished file when it sees this.
             let _ = std::fs::File::create(&cancel);
             let _ = child.wait();
@@ -783,14 +795,14 @@ fn read_stems(path: &Path) -> Result<Value, String> {
 }
 
 /// One stem's bands out of the measurements a render left beside its file.
-fn render_bands(shared: &Shared, input: &Value) -> Result<Value, String> {
+fn render_bands(context: &dyn LiveContext, input: &Value) -> Result<Value, String> {
     let (kind, index) = match target_arg(input)? {
         MixTarget::Track(track) => ("track", track),
         MixTarget::Bus(bus) => ("bus", bus),
     };
     let wanted = input["render"].as_str().map(str::trim).filter(|label| !label.is_empty());
     let render = {
-        let renders = lock(&shared.renders);
+        let renders = lock(&context.host().renders);
         let found = match wanted {
             Some(label) => renders.iter().rev().find(|render| render.label.eq_ignore_ascii_case(label)),
             None => renders.last(),
@@ -839,22 +851,24 @@ fn dynamics_rows(stems: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn render_mix(shared: &Shared, input: &Value) -> Result<Value, String> {
-    let section = section_arg(input)?;
-    let number = lock(&shared.renders).len() + 1;
+/// Render the mix: `snapshot` has the app write the project into a folder,
+/// and the export worker, started here, renders it.
+fn render_mix(context: &dyn LiveContext, input: &Value, snapshot: &dyn Fn(&Path) -> ToolResult) -> Result<Value, String> {
+    section_arg(input)?;
+    let number = lock(&context.host().renders).len() + 1;
     let label = input["label"].as_str().map(str::trim).filter(|label| !label.is_empty()).map_or_else(|| format!("render {number}"), str::to_string);
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis());
-    let dir = shared.config.renders_dir().join(format!("{millis}-{number}"));
+    let dir = context.renders_dir().join(format!("{millis}-{number}"));
     std::fs::create_dir_all(&dir).map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
-    let snapshot: Value = serde_json::from_str(&answer_text(ask(shared, ProjectAction::Snapshot { dir: dir.clone(), section }))?)
+    let snapshot: Value = serde_json::from_str(&answer_text(snapshot(&dir))?)
         .map_err(|error| format!("the app's snapshot could not be read: {error}"))?;
-    let (wav, stems_path) = run_worker(shared, &dir, &snapshot)?;
+    let (wav, stems_path) = run_worker(context, &dir, &snapshot)?;
     let master = analyze_file(&wav, None)?;
     let stems = read_stems(&stems_path)?;
     let bands_for: Vec<u64> = input["bands_for"].as_array().map(|tracks| tracks.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
     let (tracks, buses, silent) = stem_rows(&stems, &bands_for);
-    lock(&shared.renders).push(Render { label: label.clone(), wav: wav.clone(), integrated_lufs: master.integrated_lufs });
-    lock(&shared.transcript).touch();
+    lock(&context.host().renders).push(Render { label: label.clone(), wav: wav.clone(), integrated_lufs: master.integrated_lufs });
+    context.changed();
     let mut section = snapshot.clone();
     section.as_object_mut().map(|section| section.remove("project"));
     Ok(json!({
@@ -869,7 +883,44 @@ fn render_mix(shared: &Shared, input: &Value) -> Result<Value, String> {
     }))
 }
 
-pub(super) fn call(shared: &Shared, name: &str, input: &Value) -> ToolResult {
+/// The app's side of a render that its caller runs: not one of [`TOOLS`], so
+/// no agent is offered it.
+pub const SNAPSHOT_TOOL: &str = "project_snapshot";
+
+/// Write the project as it is now into the folder `dir` of `input`, for the
+/// section `render_mix`'s arguments in `input` name, and say what was written.
+pub(super) fn snapshot(context: &dyn LiveContext, input: &Value) -> ToolResult {
+    let Some(dir) = input["dir"].as_str().map(PathBuf::from).filter(|dir| dir.is_absolute()) else {
+        return ToolResult::error("`dir` is required: the absolute path of an existing folder");
+    };
+    match section_arg(input) {
+        Ok(section) => ask(context, ProjectAction::Snapshot { dir, section }),
+        Err(why) => ToolResult::error(why),
+    }
+}
+
+/// A tool's value, or why not, as its result.
+fn result_of(outcome: Result<Value, String>) -> ToolResult {
+    match outcome {
+        Ok(Value::String(text)) => ToolResult::ok(text),
+        Ok(value) => ToolResult::ok(value.to_string()),
+        Err(why) => ToolResult::error(why),
+    }
+}
+
+/// `render_mix` or `render_bands` for a caller outside the app, which runs
+/// the export worker itself and keeps its renders on `context`'s host:
+/// `snapshot` has the app write the project into a folder ([`SNAPSHOT_TOOL`]).
+/// None when `name` is neither.
+pub fn call_render(context: &dyn LiveContext, name: &str, input: &Value, snapshot: &dyn Fn(&Path) -> ToolResult) -> Option<ToolResult> {
+    match name {
+        RENDER_MIX_TOOL => Some(result_of(render_mix(context, input, snapshot))),
+        RENDER_BANDS_TOOL => Some(result_of(render_bands(context, input))),
+        _ => None,
+    }
+}
+
+pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> ToolResult {
     let action = || -> Result<ProjectAction, String> {
         Ok(match name {
             LIST_MIXER_TOOL => ProjectAction::Mixer,
@@ -946,7 +997,7 @@ pub(super) fn call(shared: &Shared, name: &str, input: &Value) -> ToolResult {
             _ => return Err(format!("`{name}` is not a project tool")),
         })
     };
-    let reach = lock(&shared.reach).clone();
+    let reach = lock(&context.host().reach).clone();
     if let Some(why) = refused(name, &reach) {
         return ToolResult::error(why);
     }
@@ -954,17 +1005,18 @@ pub(super) fn call(shared: &Shared, name: &str, input: &Value) -> ToolResult {
         MIX_GUIDE_TOOL => Some(Ok(Value::String(format!("{}\n\n{MIX_GUIDE}", reach_line(&reach))))),
         MODULATION_GUIDE_TOOL => Some(Ok(Value::String(format!("{}\n\n{MODULATION_GUIDE}", reach_line(&reach))))),
         DESCRIBE_EFFECT_TOOL => Some(describe_effect(input)),
-        RENDER_MIX_TOOL => Some(render_mix(shared, input)),
-        RENDER_BANDS_TOOL => Some(render_bands(shared, input)),
+        RENDER_MIX_TOOL => Some(render_mix(context, input, &|dir| match section_arg(input) {
+            Ok(section) => ask(context, ProjectAction::Snapshot { dir: dir.to_path_buf(), section }),
+            Err(why) => ToolResult::error(why),
+        })),
+        RENDER_BANDS_TOOL => Some(render_bands(context, input)),
         _ => None,
     };
     match local {
-        Some(Ok(Value::String(text))) => ToolResult::ok(text),
-        Some(Ok(value)) => ToolResult::ok(value.to_string()),
-        Some(Err(why)) => ToolResult::error(why),
+        Some(outcome) => result_of(outcome),
         None => match action() {
             Ok(action) => {
-                let result = ask(shared, action);
+                let result = ask(context, action);
                 if !result.is_error {
                     let answer = result.content.first().and_then(|block| block["text"].as_str()).and_then(|text| serde_json::from_str::<Value>(text).ok());
                     if name == INSTRUMENT_PARAMS_TOOL && input["source"].as_bool() == Some(true) {
@@ -973,8 +1025,8 @@ pub(super) fn call(shared: &Shared, name: &str, input: &Value) -> ToolResult {
                         }
                         return result;
                     }
-                    if answer.is_some_and(|answer| lock(&shared.mix_changes).record(name, input, &answer)) {
-                        lock(&shared.transcript).touch();
+                    if answer.is_some_and(|answer| context.host().record_change(context.client(), name, input, &answer)) {
+                        context.changed();
                     }
                 }
                 result
@@ -1123,6 +1175,63 @@ mod tests {
         assert_eq!(rows[0]["reduction"]["max_db"], 6.0);
         assert!(rows[0].get("kind").is_none() && rows[0].get("index").is_none());
         assert!(dynamics_rows(&json!({})).is_empty());
+    }
+
+    /// A caller with its own host, counting the redraws it is asked for.
+    struct Caller {
+        host: live::LiveHost,
+        cancel: std::sync::atomic::AtomicBool,
+        changed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LiveContext for Caller {
+        fn host(&self) -> &live::LiveHost {
+            &self.host
+        }
+        fn cancel(&self) -> &std::sync::atomic::AtomicBool {
+            &self.cancel
+        }
+        fn renders_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn changed(&self) {
+            self.changed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_call_reads_its_reach_from_the_host_and_records_its_change_there() {
+        let caller = std::sync::Arc::new(Caller {
+            host: live::LiveHost::new(),
+            cancel: std::sync::atomic::AtomicBool::new(false),
+            changed: std::sync::atomic::AtomicUsize::new(0),
+        });
+        assert_eq!(*lock(&caller.host.reach), DEFAULT_REACH);
+        let input = json!({ "track": 4, "db": -9.7 });
+
+        *lock(&caller.host.reach) = "suggest".to_string();
+        let refusal = call(&*caller, SET_VOLUME_TOOL, &input);
+        assert!(refusal.is_error && refusal.text().contains("suggest only"), "{}", refusal.text());
+        assert!(caller.host.take_requests().is_empty(), "a refused call is not queued");
+
+        *lock(&caller.host.reach) = "mix".to_string();
+        let app = {
+            let caller = std::sync::Arc::clone(&caller);
+            std::thread::spawn(move || loop {
+                if let Some(request) = caller.host.take_requests().pop() {
+                    assert!(matches!(request.action, LiveAction::Project(ProjectAction::SetVolume { .. })));
+                    assert!(!request.abandoned());
+                    request.reply(Ok(json!({ "on": "track 4 (Latent Kick)", "volume_db": -9.7, "was": -15.7 }).to_string()));
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            })
+        };
+        let result = call(&*caller, SET_VOLUME_TOOL, &input);
+        app.join().unwrap();
+        assert!(!result.is_error, "{}", result.text());
+        assert_eq!(lock(&caller.host.mix_changes).list().len(), 1);
+        assert_eq!(caller.changed.load(Ordering::Relaxed), 1, "the caller redraws its list of changes");
     }
 
     #[test]
