@@ -3,13 +3,16 @@
 //! [`LiveHost`] ([`host`]); the UI thread takes it on its next frame
 //! ([`LiveHost::take_requests`]), runs it and replies.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use super::mix_changes::MixChanges;
+use super::project_tools::{Render, DEFAULT_REACH};
 use super::{lock, ToolResult};
 
 pub const TRY_TOOL: &str = "try";
@@ -173,16 +176,29 @@ pub struct LiveRequest {
     state: Arc<AtomicU8>,
 }
 
-/// The live calls waiting for the UI thread. The app has one ([`host`]),
-/// which belongs to no conversation: the UI thread drains it every frame
-/// whether or not the agent pane has been opened.
+/// What agents do to the running app: the live calls waiting for the UI
+/// thread, and what the project tools keep between calls. The app has one
+/// ([`host`]), which belongs to no conversation: the UI thread drains its
+/// calls every frame whether or not the agent pane has been opened.
 pub struct LiveHost {
     queue: Mutex<Vec<LiveRequest>>,
+    /// How far the user lets an agent reach into the project: one of
+    /// [`super::project_tools::REACHES`].
+    pub(super) reach: Mutex<String>,
+    /// The mixes rendered, oldest first.
+    pub(super) renders: Mutex<Vec<Render>>,
+    /// What was changed in the mix, net.
+    pub(super) mix_changes: Mutex<MixChanges>,
 }
 
 impl LiveHost {
-    pub const fn new() -> Self {
-        Self { queue: Mutex::new(Vec::new()) }
+    pub fn new() -> Self {
+        Self {
+            queue: Mutex::new(Vec::new()),
+            reach: Mutex::new(DEFAULT_REACH.to_string()),
+            renders: Mutex::new(Vec::new()),
+            mix_changes: Mutex::new(MixChanges::default()),
+        }
     }
 
     /// The calls waiting for the app, oldest first, for the UI thread to run
@@ -204,8 +220,21 @@ impl Default for LiveHost {
 
 /// This process's live host.
 pub fn host() -> &'static LiveHost {
-    static HOST: LiveHost = LiveHost::new();
+    static HOST: LazyLock<LiveHost> = LazyLock::new(LiveHost::new);
     &HOST
+}
+
+/// What a live or project tool call needs from whoever makes it: the pane's
+/// conversation today.
+pub trait LiveContext {
+    /// The host the call is queued on.
+    fn host(&self) -> &LiveHost;
+    /// Set when the caller stops its work: a call still waiting gives up.
+    fn cancel(&self) -> &AtomicBool;
+    /// The folder the caller's renders go in.
+    fn renders_dir(&self) -> PathBuf;
+    /// What the host keeps changed: the caller redraws what it shows of it.
+    fn changed(&self);
 }
 
 /// Gives up on `state` unless the UI thread has taken it.
@@ -518,8 +547,8 @@ fn try_tool() -> Value {
 }
 
 /// Queue live tool `name` for the UI thread and wait for its answer, giving
-/// up when the turn is cancelled or the app does not answer in time.
-pub(super) fn call(host: &LiveHost, cancel: &AtomicBool, name: &str, input: &Value) -> ToolResult {
+/// up when the caller is cancelled or the app does not answer in time.
+pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> ToolResult {
     let text = |key: &str| input[key].as_str().filter(|value| !value.trim().is_empty()).map(str::to_string);
     let action = match name {
         KEEP_TOOL => LiveAction::Keep,
@@ -585,7 +614,7 @@ pub(super) fn call(host: &LiveHost, cancel: &AtomicBool, name: &str, input: &Val
         },
         _ => return ToolResult::error(format!("`{name}` is not a live tool")),
     };
-    ask(host, cancel, action)
+    ask(context.host(), context.cancel(), action)
 }
 
 /// Queue `action` for the UI thread and wait for its answer, as [`call`] does.
@@ -633,6 +662,26 @@ fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A caller with nothing but a host and a stop flag.
+    struct Caller<'a>(&'a LiveHost, &'a AtomicBool);
+
+    impl LiveContext for Caller<'_> {
+        fn host(&self) -> &LiveHost {
+            self.0
+        }
+        fn cancel(&self) -> &AtomicBool {
+            self.1
+        }
+        fn renders_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn changed(&self) {}
+    }
+
+    fn call(host: &LiveHost, cancel: &AtomicBool, name: &str, input: &Value) -> ToolResult {
+        super::call(&Caller(host, cancel), name, input)
+    }
 
     #[test]
     fn a_try_call_waits_for_the_app_to_answer() {

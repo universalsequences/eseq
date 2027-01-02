@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
-pub use live::{host as live_host, LiveAction, LiveHost, LiveRequest, MixTarget, ProjectAction, RenderSection};
+pub use live::{host as live_host, LiveAction, LiveContext, LiveHost, LiveRequest, MixTarget, ProjectAction, RenderSection};
 pub use project_tools::Render;
 pub use section_tool::{SectionAnswer, SectionQuestion};
 pub use mcp_client::{McpClient, ServerHandle, ToolBackend, ToolResult};
@@ -223,17 +223,28 @@ struct Shared {
     notes: Mutex<Vec<String>>,
     /// This conversation's folder, named when its first turn starts.
     conversation: Mutex<Option<PathBuf>>,
-    /// The mixes the agent rendered this conversation, oldest first.
-    renders: Mutex<Vec<Render>>,
-    /// What the agent changed in the mix this conversation, net.
-    mix_changes: Mutex<mix_changes::MixChanges>,
-    /// How far the user lets the agent reach into the project: one of
-    /// [`project_tools::REACHES`].
-    reach: Mutex<String>,
     /// The section the agent is asking the user to pick, while it waits.
     question: Mutex<Option<SectionQuestion>>,
     /// The user's answer to the question with this id.
     answer: Mutex<Option<(u64, SectionAnswer)>>,
+}
+
+impl LiveContext for Shared {
+    fn host(&self) -> &LiveHost {
+        live::host()
+    }
+
+    fn cancel(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
+    fn renders_dir(&self) -> PathBuf {
+        self.config.renders_dir()
+    }
+
+    fn changed(&self) {
+        lock(&self.transcript).touch();
+    }
 }
 
 impl Shared {
@@ -270,9 +281,6 @@ impl AgentSession {
                 choice: Mutex::new(choice),
                 notes: Mutex::new(Vec::new()),
                 conversation: Mutex::new(None),
-                renders: Mutex::new(Vec::new()),
-                mix_changes: Mutex::new(mix_changes::MixChanges::default()),
-                reach: Mutex::new(project_tools::DEFAULT_REACH.to_string()),
                 question: Mutex::new(None),
                 answer: Mutex::new(None),
             }),
@@ -316,8 +324,8 @@ impl AgentSession {
         lock(&self.shared.history).clear();
         lock(&self.shared.workspace).clear();
         lock(&self.shared.notes).clear();
-        lock(&self.shared.renders).clear();
-        lock(&self.shared.mix_changes).clear();
+        lock(&live::host().renders).clear();
+        lock(&live::host().mix_changes).clear();
         *lock(&self.shared.conversation) = None;
         let (generation, shape) = (transcript.generation + 1, transcript.shape + 1);
         // The composer's images wait for the next message, as its text does.
@@ -360,7 +368,7 @@ impl AgentSession {
 
     /// How far the agent may reach into the project.
     pub fn reach(&self) -> String {
-        lock(&self.shared.reach).clone()
+        lock(&live::host().reach).clone()
     }
 
     /// Let the agent reach this far (one of [`project_tools::REACHES`]),
@@ -369,7 +377,7 @@ impl AgentSession {
         if !project_tools::REACHES.contains(&reach) {
             return Err(format!("Unknown reach {reach}."));
         }
-        *lock(&self.shared.reach) = reach.to_string();
+        *lock(&live::host().reach) = reach.to_string();
         self.touch();
         Ok(())
     }
@@ -392,7 +400,7 @@ impl AgentSession {
     /// What the agent changed in the user's mix this conversation, net.
     pub fn mix_changes(&self) -> Vec<mix_changes::MixChange> {
         // Grouped by channel, channels in the order first touched.
-        let changes = lock(&self.shared.mix_changes).list().to_vec();
+        let changes = lock(&live::host().mix_changes).list().to_vec();
         let mut channels: Vec<&str> = Vec::new();
         for change in &changes {
             if !channels.contains(&change.channel.as_str()) {
@@ -404,7 +412,7 @@ impl AgentSession {
 
     /// The mixes the agent rendered this conversation, oldest first.
     pub fn renders(&self) -> Vec<Render> {
-        lock(&self.shared.renders).clone()
+        lock(&live::host().renders).clone()
     }
 
     /// The section the agent is waiting for the user to pick, if any.
@@ -418,14 +426,14 @@ impl AgentSession {
     pub fn show_mix_demo(&self, path: &Path) -> Result<(), String> {
         let question = section_tool::question_for(path, "Which part of the reference should the mix match?")?;
         *lock(&self.shared.question) = Some(question);
-        let mut renders = lock(&self.shared.renders);
+        let mut renders = lock(&live::host().renders);
         renders.clear();
         renders.push(Render { label: "before".to_string(), wav: path.to_path_buf(), integrated_lufs: -14.2 });
         renders.push(Render { label: "after EQ".to_string(), wav: path.to_path_buf(), integrated_lufs: -14.6 });
         drop(renders);
         {
             use serde_json::json;
-            let mut changes = lock(&self.shared.mix_changes);
+            let mut changes = lock(&live::host().mix_changes);
             changes.clear();
             let set = |name: &str, unit: &str, was: serde_json::Value, value: serde_json::Value| json!({ "name": name, "unit": unit, "was": was, "value": value });
             changes.record(
@@ -460,11 +468,11 @@ impl AgentSession {
         use serde_json::json;
         let bypass = |on: bool| json!({ "on": "bus 4 (hero kit)", "effect": "vulf-core-study", "set": [{ "name": "enabled", "was": on, "value": !on }] });
         let input = json!({ "bus": 4, "slot": 1 });
-        let mut changes = lock(&self.shared.mix_changes);
+        let mut changes = lock(&live::host().mix_changes);
         match step {
             0 => {
                 changes.clear();
-                let mut renders = lock(&self.shared.renders);
+                let mut renders = lock(&live::host().renders);
                 renders.clear();
                 renders.push(Render { label: "before".to_string(), wav: path.to_path_buf(), integrated_lufs: -21.9 });
                 renders.push(Render { label: "ssl bypassed (test)".to_string(), wav: path.to_path_buf(), integrated_lufs: -31.6 });
@@ -734,7 +742,7 @@ impl ToolBackend for Tracking<'_> {
 
     fn call(&mut self, name: &str, input: &Value) -> ToolResult {
         if live::is_live_tool(name) {
-            return live::call(live::host(), &self.shared.cancel, name, input);
+            return live::call(self.shared, name, input);
         }
         if audio_tools::is_audio_tool(name) {
             return audio_tools::call(name, input);
