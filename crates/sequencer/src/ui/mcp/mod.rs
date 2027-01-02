@@ -10,14 +10,16 @@
 //!
 //! `metal_seq mcp --attach` also attaches to the user's running eseq (see
 //! [`attach`]): the live and project tools then act on that app, and the
-//! rest stay with the headless one.
+//! rest stay with the headless one. The headless app needs the Metal capture
+//! path, so off macOS there is none: only `--attach` runs there, and the
+//! session has the attachment's tools alone.
 
 mod attach;
-#[cfg(target_os = "macos")]
 mod stdio;
 #[cfg(target_os = "macos")]
 pub(crate) mod tools;
 
+use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
 use serde_json::{json, Value as Json};
@@ -128,9 +130,74 @@ fn error_response(id: Json, code: i64, message: &str) -> Json {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
+/// Serve the protocol: one JSON-RPC message per line of `input`, each
+/// response a line of `out`, until `input` ends.
+fn serve(
+    headless: &mut dyn Headless,
+    attached: Option<&Attached>,
+    instructions: &str,
+    input: impl BufRead,
+    mut out: impl Write,
+) -> std::io::Result<()> {
+    for line in input.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Json>(&line) {
+            // A batch (protocol 2025-03-26) answers with an array of the
+            // requests' responses.
+            Ok(Json::Array(batch)) => {
+                let responses: Vec<Json> =
+                    batch.iter().filter_map(|message| handle(headless, attached, instructions, message)).collect();
+                (!responses.is_empty()).then(|| Json::Array(responses))
+            }
+            Ok(message) => handle(headless, attached, instructions, &message),
+            Err(error) => Some(error_response(Json::Null, -32700, &format!("parse error: {error}"))),
+        };
+        if let Some(response) = response {
+            serde_json::to_writer(&mut out, &response)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// No headless app: what a session has where one cannot boot. Every tool is
+/// the attachment's.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+struct NoHeadless;
+
+impl Headless for NoHeadless {
+    fn list(&mut self) -> Vec<Json> {
+        Vec::new()
+    }
+
+    fn call(&mut self, name: &str, _arguments: &Json) -> Json {
+        let text = format!("`{name}` is not a tool of this session: it has the running eseq's tools only.");
+        json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+    }
+}
+
+/// Off macOS the session is the attachment alone.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn run(_args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
-    Err("metal_seq mcp needs the Metal capture path and is macOS-only for now".into())
+pub(crate) fn run(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if !args.attach {
+        return Err("metal_seq mcp boots a headless eseq on the Metal capture path, which is macOS-only for now. \
+`metal_seq mcp --attach` runs here: it serves the tools of the eseq you have open."
+            .into());
+    }
+    if args.project.is_some() {
+        return Err("--project opens a project in the headless eseq, which is macOS-only for now. \
+With --attach the tools act on the project open in your running eseq."
+            .into());
+    }
+    let out = std::io::BufWriter::new(stdio::take_stdout()?);
+    let attached = Attached::connect(args.pid)?;
+    eprintln!("eseq mcp: ready");
+    serve(&mut NoHeadless, Some(&attached), &attach::instructions(false), std::io::stdin().lock(), out)?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -138,12 +205,12 @@ pub(crate) use server::run;
 
 #[cfg(target_os = "macos")]
 mod server {
-    use std::io::{BufRead, BufWriter, Write};
+    use std::io::BufWriter;
 
     use serde_json::Value as Json;
 
     use super::super::capture::{parse_capture_source, HeadlessSession};
-    use super::{attach, error_response, handle, stdio, tools, Attached, Headless, McpArgs};
+    use super::{attach, serve, stdio, tools, Attached, Headless, McpArgs};
 
     const INSTRUCTIONS: &str = "These tools run against a live, headless eseq: a music \
 sequencer whose UI, sequencers and extensions are written in eseqlisp, a small Lisp. The \
@@ -178,7 +245,7 @@ report before calling the work done.";
     }
 
     pub(crate) fn run(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
-        let mut out = BufWriter::new(stdio::take_stdout()?);
+        let out = BufWriter::new(stdio::take_stdout()?);
         // Before the headless boot: a missing app is reported at once.
         let attached = if args.attach { Some(Attached::connect(args.pid)?) } else { None };
         let (setup, project) = match &args.project {
@@ -189,7 +256,7 @@ report before calling the work done.";
             ),
         };
         let instructions = match &attached {
-            Some(_) => format!("{project}\n\n{INSTRUCTIONS}\n\n{}", attach::INSTRUCTIONS),
+            Some(_) => format!("{project}\n\n{INSTRUCTIONS}\n\n{}", attach::instructions(true)),
             None => format!("{project}\n\n{INSTRUCTIONS}"),
         };
         // Boot evaluates the setup source as if it lived at this path; the
@@ -200,30 +267,7 @@ report before calling the work done.";
         tools::load_lisp_tools(&mut session);
         eprintln!("eseq mcp: ready");
 
-        for line in std::io::stdin().lock().lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let response = match serde_json::from_str::<Json>(&line) {
-                // A batch (protocol 2025-03-26) answers with an array of the
-                // requests' responses.
-                Ok(Json::Array(batch)) => {
-                    let responses: Vec<Json> = batch
-                        .iter()
-                        .filter_map(|message| handle(&mut session, attached.as_ref(), &instructions, message))
-                        .collect();
-                    (!responses.is_empty()).then(|| Json::Array(responses))
-                }
-                Ok(message) => handle(&mut session, attached.as_ref(), &instructions, &message),
-                Err(error) => Some(error_response(Json::Null, -32700, &format!("parse error: {error}"))),
-            };
-            if let Some(response) = response {
-                serde_json::to_writer(&mut out, &response)?;
-                out.write_all(b"\n")?;
-                out.flush()?;
-            }
-        }
+        serve(&mut session, attached.as_ref(), &instructions, std::io::stdin().lock(), out)?;
         Ok(())
     }
 }
@@ -286,7 +330,11 @@ mod tests {
         let listed = handle(&mut Fake, Some(&attached), "", &request("tools/list", Json::Null)).unwrap();
         let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert_eq!(names[0], "eval");
-        assert_eq!(names.iter().filter(|name| **name == "look").count(), 1, "the app's look replaces the headless one");
+        assert_eq!(
+            names.iter().filter(|name| **name == "look").count(),
+            usize::from(cfg!(target_os = "macos")),
+            "the app's look replaces the headless one, where the app has one"
+        );
         assert!(names.contains(&"list_mixer") && names.contains(&"analyze_audio"));
 
         let headless = handle(&mut Fake, Some(&attached), "", &request("tools/call", json!({ "name": "eval" }))).unwrap();
@@ -304,5 +352,50 @@ mod tests {
         let live = handle(&mut Fake, Some(&attached), "", &request("tools/call", json!({ "name": "keep_tried" }))).unwrap();
         app.join().unwrap();
         assert_eq!(live["result"], json!({ "content": [{ "type": "text", "text": "kept" }], "isError": false }));
+    }
+
+    #[test]
+    fn a_session_with_no_headless_app_serves_the_attachments_tools_alone() {
+        use crate::agent_pane::endpoint::Endpoint;
+        use sequencer::agent::harness::{LiveAction, LiveHost};
+        let dir = tempfile::tempdir().unwrap();
+        let host: &'static LiveHost = Box::leak(Box::new(LiveHost::new()));
+        let sockets = dir.path().join("sockets");
+        let _endpoint = Endpoint::start_in(&sockets, host, PathBuf::new(), None).unwrap();
+        let attached = Attached::connect_in(&sockets, None, PathBuf::new()).unwrap();
+        let app = std::thread::spawn(move || loop {
+            if let Some(call) = host.take_requests().pop() {
+                assert_eq!(call.client(), Some("codex"));
+                assert!(matches!(call.action, LiveAction::Keep));
+                call.reply(Ok("kept".to_string()));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+
+        let input = [
+            request("initialize", json!({ "clientInfo": { "name": "Codex" } })),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            request("tools/list", Json::Null),
+            request("tools/call", json!({ "name": "keep_tried" })),
+            request("tools/call", json!({ "name": "eval", "arguments": { "code": "1" } })),
+        ]
+        .map(|message| message.to_string())
+        .join("\n\n")
+            + "\nnot json\n";
+        let mut out = Vec::new();
+        serve(&mut NoHeadless, Some(&attached), "how", input.as_bytes(), &mut out).unwrap();
+        app.join().unwrap();
+
+        let answers: Vec<Json> = String::from_utf8(out).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(answers.len(), 5, "a notification gets no answer");
+        assert_eq!(answers[0]["result"]["instructions"], "how");
+        let names: Vec<&str> = answers[1]["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert!(names.contains(&"try") && names.contains(&"list_mixer") && names.contains(&"render_mix"), "{names:?}");
+        assert!(!names.contains(&"eval"), "no headless tools without a headless app");
+        assert_eq!(answers[2]["result"], json!({ "content": [{ "type": "text", "text": "kept" }], "isError": false }));
+        assert_eq!(answers[3]["result"]["isError"], true);
+        assert!(answers[3]["result"]["content"][0]["text"].as_str().unwrap().contains("`eval` is not a tool of this session"));
+        assert_eq!(answers[4]["error"]["code"], -32700);
     }
 }

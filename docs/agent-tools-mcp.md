@@ -130,8 +130,16 @@ keeps each client's work apart under it:
 Project edits do not carry the name into undo history yet: a history entry
 has no source to put it in.
 
-The server itself is still macOS only, so `--attach` is too, though the
-endpoint in the app also runs on Linux.
+### On Linux
+
+The headless app needs the Metal capture path, so `metal_seq mcp` alone is
+still macOS only. `metal_seq mcp --attach` runs on Linux without it: the
+session then has the running app's tools and the ones that run in the server
+(the first two groups above), and none of the authoring tools. `--project`
+is refused there, since it opens a project in the headless app.
+
+`look` and `what_draws_live` are not offered on Linux: the app cannot take an
+image of its window there yet.
 
 ## Adding a tool in Lisp
 

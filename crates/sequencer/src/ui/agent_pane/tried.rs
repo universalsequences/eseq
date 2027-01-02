@@ -268,7 +268,11 @@ pub(super) fn serve(editor: &mut Editor, client: Option<&str>, action: &LiveActi
         LiveAction::Try(code) => try_forms(editor, client, &try_file(client), code),
         LiveAction::Keep => keep(editor, client, &try_file(client), &user_init_path()),
         LiveAction::Look { .. } | LiveAction::WhatDraws { .. } => {
-            Err("There is no window to look at here.".to_string())
+            if cfg!(target_os = "macos") {
+                Err("There is no window to look at here.".to_string())
+            } else {
+                Err("eseq cannot take an image of its window on this system yet: that is macOS only.".to_string())
+            }
         }
         LiveAction::ReadBuffer { buffer, from, to } => super::context::read_buffer(editor, buffer, *from, *to),
         LiveAction::ViewState { buffer } => super::context::view_state(editor, buffer),

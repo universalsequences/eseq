@@ -2,7 +2,7 @@
 //! The live and project tools go to that app over its live endpoint (see
 //! `agent_pane::endpoint`); renders and audio analysis run here, in the
 //! bridge, so a long render never holds the app; every other tool stays with
-//! the bridge's headless session.
+//! the bridge's headless session, where it has one (macOS).
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -15,15 +15,47 @@ use serde_json::{json, Value as Json};
 
 use crate::agent_pane::endpoint;
 
-/// What an attached session's instructions add to the headless ones.
-pub(crate) const INSTRUCTIONS: &str = "This session is also attached to the user's running \
-eseq, the one they see and hear. The live tools (`look`, `read_buffer`, `view_state_live`, \
-`try`, `keep_tried`, `edit_dsp`, `read_patch`, `edit_patch`, `read_ui`, `edit_ui`, …) and the \
-project tools (`list_mixer`, `effect_params`, `set_volume`, `read_pattern`, `write_pattern`, \
-`render_mix`, …) act on that app and its project, within the reach the user has set in the \
-agent pane. Every other tool acts on this session's own headless copy, which the user never \
+/// The live tools that draw the app's window to an image, which only the
+/// macOS app can do yet.
+fn draws_the_window(name: &str) -> bool {
+    name == live::LOOK_TOOL || name == live::WHAT_DRAWS_LIVE_TOOL
+}
+
+/// Whether the running app can serve the tools that draw its window: it is
+/// on this machine, so it was built for the same system as this bridge.
+const APP_DRAWS_ITS_WINDOW: bool = cfg!(target_os = "macos");
+
+/// What an attached session is told: added to the headless session's
+/// instructions with `headless`, or the whole of them without one.
+pub(crate) fn instructions(headless: bool) -> String {
+    instructions_for(headless, APP_DRAWS_ITS_WINDOW)
+}
+
+fn instructions_for(headless: bool, window: bool) -> String {
+    let look = if window { "`look`, " } else { "" };
+    let tools = format!(
+        "The live tools ({look}`read_buffer`, `view_state_live`, `try`, `keep_tried`, `edit_dsp`, \
+`read_patch`, `edit_patch`, `read_ui`, `edit_ui`, …) and the project tools (`list_mixer`, \
+`effect_params`, `set_volume`, `read_pattern`, `write_pattern`, `render_mix`, …) act on that \
+app and its project, within the reach the user has set in the agent pane."
+    );
+    if headless {
+        format!(
+            "This session is also attached to the user's running eseq, the one they see and \
+hear. {tools} Every other tool acts on this session's own headless copy, which the user never \
 sees: use it to write and check modules, and the live tools to show or change what is on \
-their screen.";
+their screen."
+        )
+    } else {
+        format!(
+            "These tools act on the user's running eseq, the one they see and hear: a music \
+sequencer whose UI, sequencers and extensions are written in eseqlisp, a small Lisp. {tools} \
+This server has no headless copy of eseq on this system, so the tools that write and check \
+modules away from the user's app (`eval`, `define_form`, `capture`, …) are not offered, and \
+neither are the tools that take an image of the window."
+        )
+    }
+}
 
 /// The endpoint socket of the one running eseq to attach to, connected:
 /// app `pid`'s, or else the only one listening in `dir`.
@@ -188,7 +220,19 @@ impl Attached {
 
     /// The tools this attachment adds, as MCP lists them.
     pub(crate) fn tools() -> Vec<Json> {
-        live::tools().iter().chain(&project_tools::tools()).chain(&audio_tools::tools()).map(mcp_tool).collect()
+        Self::tools_for(APP_DRAWS_ITS_WINDOW)
+    }
+
+    /// Those tools, with the ones that draw the app's window only when the
+    /// app can (`window`).
+    fn tools_for(window: bool) -> Vec<Json> {
+        live::tools()
+            .iter()
+            .chain(&project_tools::tools())
+            .chain(&audio_tools::tools())
+            .filter(|tool| window || !tool["name"].as_str().is_some_and(draws_the_window))
+            .map(mcp_tool)
+            .collect()
     }
 
     /// The MCP result of tool `name`; None when the headless session serves
@@ -354,5 +398,21 @@ mod tests {
         }
         clear_stale_renders(dir.path());
         assert!(mine.exists() && other.exists() && !stale.exists());
+    }
+
+    #[test]
+    fn the_tools_that_draw_the_window_are_offered_only_where_the_app_can() {
+        let names = |window| -> Vec<String> {
+            Attached::tools_for(window).iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect()
+        };
+        let (with, without) = (names(true), names(false));
+        assert!(with.iter().any(|name| name == "look") && with.iter().any(|name| name == "what_draws_live"));
+        assert!(!without.iter().any(|name| name == "look" || name == "what_draws_live"), "{without:?}");
+        assert_eq!(with.len(), without.len() + 2);
+        assert!(without.iter().any(|name| name == "read_buffer") && without.iter().any(|name| name == "render_mix"));
+
+        assert!(instructions_for(true, true).contains("`look`") && instructions_for(true, true).contains("headless copy, which"));
+        let alone = instructions_for(false, false);
+        assert!(!alone.contains("`look`") && alone.contains("no headless copy") && alone.contains("`try`"), "{alone}");
     }
 }

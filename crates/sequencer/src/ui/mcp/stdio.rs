@@ -5,8 +5,12 @@
 //! so what it printed comes back to the agent as part of the result.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::io::Write;
+#[cfg(target_os = "macos")]
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
 
 /// Take stdout for the protocol: returns the original stdout, and fd 1
 /// writes to stderr from now on.
@@ -24,10 +28,12 @@ pub(super) fn take_stdout() -> std::io::Result<File> {
 }
 
 /// Points fds 1 and 2 back at stderr when dropped, panic or not.
+#[cfg(target_os = "macos")]
 struct Redirect {
     saved_stderr: i32,
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Redirect {
     fn drop(&mut self) {
         let _ = std::io::stdout().flush();
@@ -43,7 +49,8 @@ impl Drop for Redirect {
 /// Run `f` with stdout and stderr captured; returns its result and the text
 /// it printed, which is also echoed to the real stderr for the server log.
 /// A panic in `f` is resumed after the text (the panic message included) is
-/// echoed.
+/// echoed. Only the headless session's tools run under it.
+#[cfg(target_os = "macos")]
 pub(super) fn capture_output<R>(f: impl FnOnce() -> R) -> (R, String) {
     let Ok(mut file) = tempfile::tempfile() else { return (f(), String::new()) };
     let _ = std::io::stdout().flush();
