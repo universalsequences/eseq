@@ -182,7 +182,29 @@ pub(super) fn record_track_output_event(
         transpose: resolved.transpose,
         velocity: resolved.velocity,
         harmony,
+        values: played_step_values(&resolved),
+        step_beat: None,
     });
+}
+
+/// A trigger's resolved step values indexed by `StepParam`, for played-value
+/// reads. Sync and delay are not part of a resolved step: they keep their
+/// defaults (the delay is already in the event's beat).
+pub(super) fn played_step_values(resolved: &ResolvedStep) -> [f32; crate::sequencer::NUM_PARAMS] {
+    let mut values: [f32; crate::sequencer::NUM_PARAMS] =
+        std::array::from_fn(|index| StepParam::ALL[index].default_value());
+    values[StepParam::Duration.index()] = resolved.duration;
+    values[StepParam::Velocity.index()] = resolved.velocity;
+    values[StepParam::Speed.index()] = resolved.speed;
+    values[StepParam::AuxA.index()] = resolved.aux_a;
+    values[StepParam::AuxB.index()] = resolved.aux_b;
+    values[StepParam::Transpose.index()] = resolved.transpose;
+    values[StepParam::Pan.index()] = resolved.pan;
+    values[StepParam::Chop.index()] = resolved.chop;
+    values[StepParam::Retrig.index()] = resolved.retrig;
+    values[StepParam::RetrigRate.index()] = resolved.retrig_rate;
+    values[StepParam::Variant.index()] = resolved.variant;
+    values
 }
 
 /// The pitches a trigger sounds and when its gate closes. `resolved` is the
@@ -213,6 +235,7 @@ pub(super) fn track_output_pitches(
         out.count = 1;
     }
     out.end_beat = beat + duration_steps.max(0.0) as f64 * step_beats;
+    out.step_beats = step_beats;
     out
 }
 
