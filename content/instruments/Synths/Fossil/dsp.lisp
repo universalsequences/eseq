@@ -800,7 +800,7 @@
 (def eff-fb (sm-ctrl (clip (mod fb_amt) 0.0 1.0)))
 (def fb-del-smp (sm-ctrl (clip (* (+ 0.0005 (* 0.045 (* (clip (mod fb_delay) 0.0 1.0) (clip (mod fb_delay) 0.0 1.0)))) samplerate) 2.0 2200.0)))
 (def v-fbt (sum (* s1-A FB-TAP-PHI)))
-(def v-fbt-del (delay v-fbt fb-del-smp @max 4096))
+(def v-fbt-del (delay v-fbt fb-del-smp @max-delay 4096))
 (def F-fb (* (* gate-sm (* (* eff-fb eff-fb) 0.022)) (tanh (* 1.8 v-fbt-del))))
 
 ;; Commit 64-mode state
@@ -848,14 +848,14 @@
 (make-history r1) (make-history r2) (make-history r3) (make-history r4)
 (make-history r5) (make-history r6) (make-history r7) (make-history r8)
 
-(def t1 (lp1 (delay (read-history r1) (* 419.0 sp-s) @max 4200) sp-da))
-(def t2 (lp1 (delay (read-history r2) (* 547.0 sp-s) @max 4200) sp-da))
-(def t3 (lp1 (delay (read-history r3) (* 691.0 sp-s) @max 4200) sp-da))
-(def t4 (lp1 (delay (read-history r4) (* 839.0 sp-s) @max 4200) sp-da))
-(def t5 (lp1 (delay (read-history r5) (* 1013.0 sp-s) @max 4200) sp-da))
-(def t6 (lp1 (delay (read-history r6) (* 1223.0 sp-s) @max 4200) sp-da))
-(def t7 (lp1 (delay (read-history r7) (* 1451.0 sp-s) @max 4200) sp-da))
-(def t8 (lp1 (delay (read-history r8) (* 1709.0 sp-s) @max 4200) sp-da))
+(def t1 (lp1 (delay (read-history r1) (* 419.0 sp-s) @max-delay 4200) sp-da))
+(def t2 (lp1 (delay (read-history r2) (* 547.0 sp-s) @max-delay 4200) sp-da))
+(def t3 (lp1 (delay (read-history r3) (* 691.0 sp-s) @max-delay 4200) sp-da))
+(def t4 (lp1 (delay (read-history r4) (* 839.0 sp-s) @max-delay 4200) sp-da))
+(def t5 (lp1 (delay (read-history r5) (* 1013.0 sp-s) @max-delay 4200) sp-da))
+(def t6 (lp1 (delay (read-history r6) (* 1223.0 sp-s) @max-delay 4200) sp-da))
+(def t7 (lp1 (delay (read-history r7) (* 1451.0 sp-s) @max-delay 4200) sp-da))
+(def t8 (lp1 (delay (read-history r8) (* 1709.0 sp-s) @max-delay 4200) sp-da))
 
 (def rsum (* 0.25 (+ t1 t2 t3 t4 t5 t6 t7 t8)))
 (def il (* body-l 0.35)) (def ir (* body-r 0.35))

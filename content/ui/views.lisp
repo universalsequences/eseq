@@ -23,6 +23,8 @@
 (import eseq.effects.state :as fx-state)
 
 (export new-view
+        panel-tray-count
+        panel-tray-rows
         dock-buffer-in-main
         close-tile
         add-view
@@ -1527,11 +1529,16 @@
     ;; package must not reset what it holds.
     (when (extra-value key) (restore (extra-value key)))))
 
-;; The transport's Take | Pattern toggle; a project without it records
-;; into patterns.
+;; Which of the transport's record buttons was last used (Record's own
+;; command repeats it); a project without it records into patterns.
 (def-saved-state "eseq.transport.record-target"
   (lambda () transport.record-target)
   (lambda (target) (set! transport.record-target (if (= target "take") "take" "pattern"))))
+
+;; Arrangement overdub (the transport's +); a project without it replaces.
+(def-saved-state "eseq.transport.take-overdub"
+  (lambda () transport.take-overdub)
+  (lambda (on) (set! transport.take-overdub (= on true))))
 
 ;; The mixer strips' clip area height the project set by dragging their
 ;; divider (eseq.mixer); nil: the customize knob's.
@@ -1776,9 +1783,6 @@
         (each (let ((v (if tab-menu-view (find-view tab-menu-view) nil)))
                 (if v (tab-menu-entries v) (list)))
               |entry| entry)))))
-
-(let ((b eseq.browser/browser-view))
-  (set! b.packages-panels (dict :count panel-tray-count :render panel-tray-rows)))
 
 (effect-buffer "*views*"
   (views-rail-body))

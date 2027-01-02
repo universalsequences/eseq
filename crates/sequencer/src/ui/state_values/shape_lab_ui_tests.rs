@@ -749,9 +749,11 @@ fn deferred_solids_solve_in_the_background_then_resume() {
 /// run has cached (its length carries the clock and a call count).
 fn uncached_solve_source() -> String {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos();
-    let unique = nanos % 1_000_000 + 1_000_000 * CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let length = 0.3 + f64::from(unique) * 1e-10;
+    let micros = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+    // Microseconds, not `subsec_nanos`: macOS's clock steps by whole
+    // microseconds, so a nanosecond remainder repeats across runs.
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let length = 0.3 + f64::from(call) * 0.01 + (micros % 1_000_000_000) as f64 * 1e-11;
     format!(
         "(modal-solve (dict :solid (dict :box (dict :size (list {length} 0.03 0.01))) :modes 4
                             :made-of mat/steel :resolution (dict :cells 8)))"

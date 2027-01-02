@@ -63,8 +63,19 @@ pub static CONTEXT_MENU_WIDGET: ContextMenuWidget = ContextMenuWidget;
 pub static MENU_ITEM_WIDGET: MenuItemWidget = MenuItemWidget;
 pub static MENU_SEPARATOR_WIDGET: MenuSeparatorWidget = MenuSeparatorWidget;
 
-// One open branch per menu, keyed by source-stable widget identities. Closed
-// branches have no layout children, so they cannot paint or receive input.
+/// The open submenu branch: the identities of its parent rows, outermost first.
+/// At most one context menu is open, so there is one branch, and a menu knows
+/// it as its own by holding the first row. The menu's own identity cannot key
+/// it: a menu that is a `subtree` root keeps its old stable id through a
+/// partial relayout and takes the tree's in a full one. Closed branches have
+/// no layout children, so they cannot paint or receive input.
+#[derive(Default)]
+struct OpenBranch {
+    path: Vec<u64>,
+    /// The menu's stable id as last laid out, so its closed layout clears this.
+    owner: Option<u64>,
+}
+
 #[derive(Default)]
 struct MenuWindow {
     offset: usize,
@@ -75,39 +86,59 @@ struct MenuWindow {
 thread_local! {
     static MENU_LAYOUT_OWNER: Cell<Option<u64>> = const { Cell::new(None) };
     static MENU_WINDOWS: RefCell<HashMap<u64, MenuWindow>> = RefCell::new(HashMap::new());
-    static OPEN_BRANCHES: RefCell<HashMap<u64, Vec<u64>>> = RefCell::new(HashMap::new());
+    static OPEN_BRANCH: RefCell<OpenBranch> = RefCell::new(OpenBranch::default());
 }
 
 fn identity(node: &LayoutNode) -> u64 {
     node.stable_widget_id.unwrap_or(node.widget_id)
 }
 
-pub(crate) fn close_branches(node: &LayoutNode) {
-    clear_menu_state(identity(node));
+/// The open menu closed: forget its submenu branch and scroll offsets.
+pub(crate) fn close_branches() {
+    OPEN_BRANCH.take();
+    MENU_WINDOWS.take();
 }
 
 fn clear_menu_state(owner: u64) {
-    OPEN_BRANCHES.with(|branches| { branches.borrow_mut().remove(&owner); });
+    OPEN_BRANCH.with_borrow_mut(|open| {
+        if open.owner == Some(owner) { *open = OpenBranch::default(); }
+    });
     MENU_WINDOWS.with(|windows| windows.borrow_mut().retain(|_, window| window.owner != owner));
 }
 
+/// Record `owner` as the open branch's menu if it holds the branch's first row.
+fn claim_branch(owner: Option<u64>, rows: &[&Value]) {
+    OPEN_BRANCH.with_borrow_mut(|open| {
+        if let Some(first) = open.path.first()
+            && rows.iter().any(|row| crate::ui::layout::get_stable_widget_id(row) == Some(*first))
+        {
+            open.owner = owner;
+        }
+    });
+}
+
 pub(crate) fn set_branch(node: &LayoutNode, path: Vec<u64>) -> bool {
-    OPEN_BRANCHES.with(|branches| {
-        let mut branches = branches.borrow_mut();
-        let previous = branches.entry(identity(node)).or_default();
-        if *previous == path { return false; }
-        *previous = path;
+    OPEN_BRANCH.with_borrow_mut(|open| {
+        if open.path == path { return false; }
+        *open = OpenBranch { path, owner: Some(identity(node)) };
         super::bump_widget_state_generation();
         true
     })
 }
 
 pub(crate) fn branch(node: &LayoutNode) -> Vec<u64> {
-    OPEN_BRANCHES.with(|branches| branches.borrow().get(&identity(node)).cloned().unwrap_or_default())
+    OPEN_BRANCH.with_borrow(|open| match open.path.first() {
+        Some(first) if node.children.iter().any(|row| identity(row) == *first) => open.path.clone(),
+        _ => Vec::new(),
+    })
+}
+
+fn branch_contains(id: u64) -> bool {
+    OPEN_BRANCH.with_borrow(|open| open.path.contains(&id))
 }
 
 pub(crate) fn submenu_open(node: &LayoutNode) -> bool {
-    OPEN_BRANCHES.with(|branches| branches.borrow().values().any(|path| path.contains(&identity(node))))
+    branch_contains(identity(node))
 }
 
 pub(crate) fn has_submenu(node: &LayoutNode) -> bool {
@@ -529,7 +560,9 @@ Right opens a submenu, Left or Escape backs out. Example: (box :on-right-click \
             frame,
         );
 
-        let previous_owner = MENU_LAYOUT_OWNER.replace(crate::ui::layout::get_stable_widget_id(node));
+        let owner = crate::ui::layout::get_stable_widget_id(node);
+        claim_branch(owner, children);
+        let previous_owner = MENU_LAYOUT_OWNER.replace(owner);
         let rows = layout_rows(node, panel, children, sizes, build_child);
         MENU_LAYOUT_OWNER.set(previous_owner);
         rows
@@ -585,8 +618,7 @@ Example: (menu-item \"Snap to grid\" :checked snap? :shortcut \"Cmd-G\" :on-sele
         measure_child: &mut dyn FnMut(&Value, Constraints) -> Option<Size>,
         build_child: &mut dyn FnMut(&Value, Rect, LayoutCtx) -> LayoutNode,
     ) -> Vec<LayoutNode> {
-        let open = crate::ui::layout::get_stable_widget_id(node).is_some_and(|id|
-            OPEN_BRANCHES.with(|branches| branches.borrow().values().any(|path| path.contains(&id))));
+        let open = crate::ui::layout::get_stable_widget_id(node).is_some_and(branch_contains);
         if !open || children.is_empty() { return vec![]; }
         let frame = current_frame_viewport().unwrap_or(area);
         let sizes: Vec<_> = children.iter().map(|child| measure_child(child, Constraints {

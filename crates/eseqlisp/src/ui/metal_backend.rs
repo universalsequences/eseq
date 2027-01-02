@@ -9109,6 +9109,7 @@ tab_icon_glyphs.push((widget, glyph));
                 WindowEvent::KeyboardInput { event: kev, .. } => {
                     match kev.state {
                         ElementState::Pressed => {
+                            crate::ui::platform::trace_key_delivery(&kev.physical_key);
                             if let Some(ev) =
                                 translate_key(&kev.logical_key, &kev.physical_key, self.modifiers)
                             {

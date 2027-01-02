@@ -36,21 +36,44 @@ fn preference_path() -> std::path::PathBuf {
     sequencer::app_paths::app_paths().preferences_path().with_file_name("sample-import.json")
 }
 
-/// Whether the import modal starts with "Split stems & analyse" on.
-pub(crate) fn split_stems_preference() -> bool {
-    std::fs::read(preference_path())
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|prefs| prefs.get("split_stems").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
+/// The remembered stem choices: whether the import modal starts with "Split
+/// stems & analyse" on, and the splitter new jobs use.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct StemPreference {
+    pub split_stems: bool,
+    /// A recipe name from [`stem_jobs::SPLITTERS`].
+    pub splitter: String,
 }
 
-pub(crate) fn save_split_stems_preference(on: bool) {
-    let path = preference_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+impl Default for StemPreference {
+    fn default() -> Self {
+        Self { split_stems: false, splitter: stem_jobs::DEFAULT_RECIPE.to_string() }
     }
-    let _ = std::fs::write(&path, serde_json::json!({ "split_stems": on }).to_string());
+}
+
+impl StemPreference {
+    fn parse(bytes: &[u8]) -> Self {
+        let mut preference: Self = serde_json::from_slice(bytes).unwrap_or_default();
+        if !stem_jobs::SPLITTERS.iter().any(|(recipe, _)| *recipe == preference.splitter) {
+            preference.splitter = stem_jobs::DEFAULT_RECIPE.to_string();
+        }
+        preference
+    }
+
+    pub(crate) fn load() -> Self {
+        std::fs::read(preference_path()).map(|bytes| Self::parse(&bytes)).unwrap_or_default()
+    }
+
+    pub(crate) fn save(&self) {
+        let path = preference_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_vec(self) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
 }
 
 // ── Arguments and values ────────────────────────────────────────────────
@@ -141,6 +164,57 @@ fn with_writer<T>(f: impl FnOnce(&mut SampleDb) -> rusqlite::Result<T>) -> Resul
     f(&mut db).map_err(|error| error.to_string())
 }
 
+/// The record a song is from, when it has one.
+fn song_record(db: &SampleDb, hash: &str) -> Option<sequencer::sample_db::SourceRow> {
+    db.provenance_for(hash).ok()?.sources.into_iter().find(|source| source.kind == "record")
+}
+
+/// The records `songs` are from, each with its song `:count`: newest first
+/// (no year last), then by name; the songs from none last, as `:uid ""`.
+fn song_albums<'a>(db: &SampleDb, songs: impl Iterator<Item = &'a str>) -> Vec<Value> {
+    let mut albums: Vec<(sequencer::sample_db::SourceRow, usize)> = Vec::new();
+    let mut loose = 0;
+    for hash in songs {
+        match song_record(db, hash) {
+            Some(record) => match albums.iter_mut().find(|(known, _)| known.uid == record.uid) {
+                Some((_, count)) => *count += 1,
+                None => albums.push((record, 1)),
+            },
+            None => loose += 1,
+        }
+    }
+    let year = |record: &sequencer::sample_db::SourceRow| record.original_year.or(record.year);
+    albums.sort_by(|(a, _), (b, _)| {
+        year(b)
+            .is_some()
+            .cmp(&year(a).is_some())
+            .then(year(b).cmp(&year(a)))
+            .then_with(|| crate::browser::source_line(a).to_lowercase().cmp(&crate::browser::source_line(b).to_lowercase()))
+    });
+    let counted = |value: Value, count: usize| match value {
+        Value::Map(mut map) => {
+            map.insert("count".to_string(), Rc::new(RefCell::new(Value::Number(count as f64))));
+            Value::Map(map)
+        }
+        other => other,
+    };
+    let mut out: Vec<Value> =
+        albums.iter().map(|(record, count)| counted(crate::browser::source_value(db, record), *count)).collect();
+    if loose > 0 {
+        out.push(counted(
+            map_value([
+                ("uid", Value::String(String::new())),
+                ("kind", Value::String("none".to_string())),
+                ("line", Value::String("No album".to_string())),
+                ("meta", Value::String(String::new())),
+                ("image", Value::Nil),
+            ]),
+            loose,
+        ));
+    }
+    out
+}
+
 fn stem_pair(role: String, hash: String) -> Value {
     list_value([Value::String(role), Value::String(hash)])
 }
@@ -158,13 +232,14 @@ fn job_value(job: &stem_jobs::JobView) -> Value {
     ])
 }
 
-/// Queue a stem job for `song` (hash), titled from the library.
-pub(crate) fn enqueue_stem_job(song: &str, title: Option<&str>, force: bool) -> Result<bool, String> {
+/// Queue a stem job for `song` (hash) with `splitter`'s recipe, titled from
+/// the library.
+pub(crate) fn enqueue_stem_job(song: &str, title: Option<&str>, splitter: &str, force: bool) -> Result<bool, String> {
     let title = match title {
         Some(title) => Some(title.to_string()),
         None => with_reader(|db| db.title_for_hash(song).map_err(|error| error.to_string())).ok().flatten(),
     };
-    stem_jobs::host().enqueue(song, title.as_deref(), None, force)
+    stem_jobs::host().enqueue(song, title.as_deref(), Some(splitter), force)
 }
 
 // ── Natives ─────────────────────────────────────────────────────────────
@@ -319,13 +394,16 @@ pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
     runtime.register_native_with_docs(
         "songs-query",
         "(songs-query [query])",
-        "Songs that have stems, by title (narrowed to titles containing query): each a map of :hash :path :title :bpm :key :duration-ms :roles (current set) and :recipes (current first).",
+        "Songs that have stems, by title (narrowed to titles containing query): each a map of :hash :path :title :bpm :key :duration-ms :roles (current set), :recipes (current first) and :album-uid / :album (the record it is from, nil when none).",
         |args, _ctx| {
             let query = text_arg(&args, 0);
             with_reader(|db| {
                 let songs = db.songs_with_stems(query.as_deref()).map_err(|error| error.to_string())?;
                 Ok(list_value(songs.into_iter().map(|song| {
+                    let record = song_record(db, &song.hash);
                     map_value([
+                        ("album-uid", text(record.as_ref().map(|record| record.uid.clone()))),
+                        ("album", text(record.as_ref().map(crate::browser::source_line))),
                         ("path", Value::String(sample_ref(&song.hash))),
                         ("hash", Value::String(song.hash)),
                         ("title", text(song.title)),
@@ -336,6 +414,18 @@ pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
                         ("recipes", list_value(song.recipes.into_iter().map(Value::String))),
                     ])
                 })))
+            })
+        },
+    );
+    runtime.register_native_with_docs(
+        "song-albums",
+        "(song-albums [query])",
+        "The records the songs with stems are from (narrowed like songs-query), for a grid of covers: each a map of :uid :kind :line :meta :image :creator :title :year and :count (songs), newest first, then by name. Songs from no record gather last under :uid \"\" (:kind \"none\").",
+        |args, _ctx| {
+            let query = text_arg(&args, 0);
+            with_reader(|db| {
+                let songs = db.songs_with_stems(query.as_deref()).map_err(|error| error.to_string())?;
+                Ok(list_value(song_albums(db, songs.iter().map(|song| song.hash.as_str()))))
             })
         },
     );
@@ -457,11 +547,11 @@ pub(crate) fn register_stem_natives(runtime: &mut Runtime) {
     runtime.register_native_with_docs(
         "stem-split",
         "(stem-split sample [force])",
-        "Queue splitting a sample into stems and analysing it with the local stem tools. Idempotent: a song already split (or queued) is left alone unless force (Re-analyse). Returns true when a job was queued.",
+        "Queue splitting a sample into stems and analysing it with the local stem tools, using the splitter last chosen in the import dialog. Idempotent: a song already split by it (or queued) is left alone unless force (Re-analyse). Returns true when a job was queued.",
         |args, _ctx| {
             let Some(song) = hash_arg(&args, 0) else { return Err("stem-split expects a sample".into()) };
             let force = matches!(args.get(1), Some(Value::Bool(true)));
-            Ok(Value::Bool(enqueue_stem_job(&song, None, force)?))
+            Ok(Value::Bool(enqueue_stem_job(&song, None, &StemPreference::load().splitter, force)?))
         },
     );
     runtime.register_native_with_docs(
@@ -519,4 +609,21 @@ pub(crate) fn poll_stem_jobs(editor: &mut eseqlisp::Editor) {
     }
     editor.refresh_runtime_side_effects();
     editor.mark_needs_redraw();
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn stem_preference_reads_old_files_and_drops_unknown_splitters() {
+        let old = StemPreference::parse(br#"{"split_stems":true}"#);
+        assert!(old.split_stems);
+        assert_eq!(old.splitter, stem_jobs::DEFAULT_RECIPE);
+        let unknown = StemPreference::parse(br#"{"split_stems":true,"splitter":"gone"}"#);
+        assert!(unknown.split_stems);
+        assert_eq!(unknown.splitter, stem_jobs::DEFAULT_RECIPE);
+        let chosen = StemPreference { split_stems: true, splitter: "hq".into() };
+        assert_eq!(StemPreference::parse(&serde_json::to_vec(&chosen).unwrap()), chosen);
+    }
 }

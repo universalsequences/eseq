@@ -30,6 +30,12 @@ colors toward the theme RGB. Alpha zero preserves authored colors; alpha one
 replaces them. Mute/take dimming is applied afterward. Saved project colors
 are never rewritten.
 
+`track-color-<name>` (`pink`, `orange`, ... `lime`) is what each of the 12
+stock track colors is drawn as, for tracks, groups, scenes, collections and the
+Color menus. A slot left at its stock value goes through `track-palette-N` and
+`track-tint` as usual; one that was changed is shown exactly, without either.
+Alpha is ignored. A theme that sets none of them gets the stock colors.
+
 Bright instrument displays use `number-picker :plock-style :underline`:
 `:plock-active` adds an underline in the authored `:text-color`, preserving
 the display's contrasting ink instead of substituting the global lock accent.

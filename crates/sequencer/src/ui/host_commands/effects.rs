@@ -917,15 +917,26 @@ pub(super) fn handle(
                                 .cloned();
                             if let Some(desc) = desc {
                                 // Buses and groups do not support p-locking:
-                                // always read and toggle the base parameter.
-                                let current = app
-                                    .buses
-                                    .get(bus_idx)
-                                    .and_then(|bus| bus.effect_slots.get(slot_idx))
-                                    .and_then(|slot| slot.defaults.get(param_idx).copied())
+                                // toggle what plays, automated or its own.
+                                let automated = (app.buses.get(bus_idx).map(|bus| bus.id))
+                                    .and_then(|bus| {
+                                        let target = app
+                                            .effect_automation_target(bus, slot_idx, param_idx)?;
+                                        app.automated_value(bus, &target)
+                                    });
+                                let current = automated
+                                    .or_else(|| {
+                                        let slot = app.buses.get(bus_idx)?.effect_slots.get(slot_idx)?;
+                                        slot.defaults.get(param_idx).copied()
+                                    })
                                     .unwrap_or(desc.default);
                                 let next =
                                     desc.clamp(if current > 0.5 { 0.0 } else { 1.0 });
+                                if crate::step_print::automate_bus_edit(
+                                    app, ctx.shared, bus_idx, slot_idx, &[(param_idx, next)],
+                                ) {
+                                    return;
+                                }
                                 match app.apply_recorded_bus_effect_value_mutation(
                                     bus_idx,
                                     slot_idx,

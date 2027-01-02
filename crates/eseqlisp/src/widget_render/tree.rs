@@ -727,6 +727,30 @@ fn row_is_marked(row: &TreeRow, mark: Option<&(String, String)>) -> bool {
     })
 }
 
+/// The values in use now: `:current-value` is a string, or a list of
+/// `{:value :on}` maps of which those with `:on` true (or a bound float read
+/// now) count. The bound form moves the mark with a repaint, without
+/// re-rendering the view that builds the items.
+fn current_marks(props: &HashMap<String, Value>) -> Vec<(String, String)> {
+    let Some(Value::List(entries)) = props.get("current-value") else {
+        return marked_item_value(props, "current").into_iter().collect();
+    };
+    let key = get_string_prop(props, "current-key").unwrap_or_else(|| "name".to_string());
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let entry = entry.borrow();
+            let on = get_item_field(&entry, "on");
+            if !super::bool_prop_value(on.as_ref(), false) {
+                return None;
+            }
+            item_string_field(&entry, "value")
+                .filter(|value| !value.is_empty())
+                .map(|value| (key.clone(), value))
+        })
+        .collect()
+}
+
 /// With `:activate-parents true`, double-clicking a row that has children
 /// fires `on-activate` like a leaf (the default reserves parent rows for
 /// expand/collapse only).
@@ -794,6 +818,14 @@ fn get_string_prop(props: &HashMap<String, Value>, key: &str) -> Option<String> 
     }
 }
 
+fn item_field_matches(item: &Value, field: &str, needle: &str) -> bool {
+    match get_item_field(item, field) {
+        Some(Value::String(s)) => s == needle,
+        Some(other) => crate::vm::format_lisp_value(&other) == needle,
+        None => field == "label" && matches!(item, Value::String(s) if s == needle),
+    }
+}
+
 /// Locate an item by field value, returning its index path and identity path.
 fn find_item_path_by_field(
     items: &Value,
@@ -820,16 +852,7 @@ fn find_item_path_by_field(
         let mut id_path = parent_id_path.to_vec();
         id_path.push(item_identity(&item, &label));
 
-        let field_matches = match get_item_field(&item, field) {
-            Some(Value::String(s)) => s == needle,
-            Some(other) => crate::vm::format_lisp_value(&other) == needle,
-            None if field == "label" => match &*item {
-                Value::String(s) => s == needle,
-                _ => false,
-            },
-            None => false,
-        };
-        if field_matches {
+        if item_field_matches(&item, field, needle) {
             return Some((path, id_path));
         }
 
@@ -988,12 +1011,23 @@ fn sync_state_with_external_selection(
 
     state.external_selected_row = None;
     state.cursor_view_active = false;
-    if let Some((path, id_path)) = find_item_path_by_field(items, field, &needle, &[], &[]) {
+    // An item can be listed twice (a sample in two packs). The row the cursor
+    // is on wins when it matches, so clicking the second copy does not select,
+    // unfold and scroll to the first.
+    let cursor_match = state.cursor_id.as_ref().and_then(|cursor_id| {
+        cached_rows(widget_id, items, &state.expanded, expand_all)
+            .iter()
+            .find(|row| &row.id_path == cursor_id)
+            .filter(|row| item_field_matches(&row.item_value, field, &needle))
+            .map(|row| (row.path.clone(), row.id_path.clone()))
+    });
+    if let Some((path, id_path)) =
+        cursor_match.or_else(|| find_item_path_by_field(items, field, &needle, &[], &[]))
+    {
         if !expand_all {
             state.expanded.extend(ancestor_paths(&id_path));
         }
-        let mut rows = Vec::new();
-        flatten_items(items, 0, &[], &state.expanded, expand_all, &mut rows);
+        let rows = cached_rows(widget_id, items, &state.expanded, expand_all);
         if let Some(row_idx) = rows.iter().position(|row| row.path == path) {
             if row_is_interactive(&rows[row_idx]) {
                 state.external_selected_row = Some(row_idx);
@@ -1507,7 +1541,9 @@ too) receives the pointer event map with the row's item as :item (nil below the 
 row). :selected-path or :selected-label (strings) highlight and reveal the row whose \
 :path or label matches; :selection-follows-external true stops clicks from moving \
 that highlight. :current-value (matched against the field named by :current-key, \
-default name) marks the item in use, :loading-value (with :loading-key) shows a \
+default name) marks the item in use; a list of {:value :on} maps marks every one \
+whose :on is true, which may be a binding (#'t.selected) so the mark moves without \
+a re-render. :loading-value (with :loading-key) shows a \
 spinner on one. Drag and drop: :drag-type \"t\" makes leaves draggable with the item \
 as payload (an item's own :drag-type wins, :draggable false opts one out); :on-drop \
 with :drop-types accepts drops and receives a map with :drag-type, :payload and \
@@ -2065,7 +2101,7 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
 
         let bg_alt = resolve_named_color(&node.props, "row-bg-alt", theme::TREE_ROW_ALT_BG());
         let selected_bg = resolve_named_color(&node.props, "selected-bg", theme::WIDGET_FOCUS_BG());
-        let current_mark = marked_item_value(&node.props, "current");
+        let current_marks = current_marks(&node.props);
         let loading_mark = marked_item_value(&node.props, "loading");
         let current_bg = resolve_named_color(&node.props, "current-bg", {
             let muted = theme::FG_MUTED();
@@ -2119,7 +2155,8 @@ row, so put it in a scroll, which keeps the selected row in view. Example: (scro
             let is_selected = is_interactive && raw_selected;
             // The keyboard/click selection keeps the accent; the in-use row
             // shows grey only while the selection is elsewhere.
-            let is_current = is_interactive && !is_selected && row_is_marked(row, current_mark.as_ref());
+            let is_current = is_interactive && !is_selected
+                && current_marks.iter().any(|mark| row_is_marked(row, Some(mark)));
             let is_loading = row_is_marked(row, loading_mark.as_ref());
             let show_bg = is_interactive && (is_selected || is_current || i % 2 == 1);
             if show_bg {
@@ -3035,6 +3072,29 @@ mod expansion_identity_tests {
         idle.props.remove("loading-value");
         assert!(!TREE_WIDGET.wants_animation_frames(&idle));
         assert!(dots(&TREE_WIDGET.build_primitives("tree", &idle, viewport(0.0))).is_empty());
+    }
+
+    #[test]
+    fn current_value_list_marks_the_entries_that_are_on_now() {
+        let slots = crate::reactive::ReactiveBindingStore::default();
+        let mark = |value: &str, on: Value| {
+            let cell = |value| std::rc::Rc::new(RefCell::new(value));
+            Value::Map(HashMap::from([
+                ("value".to_string(), cell(Value::String(value.to_string()))),
+                ("on".to_string(), cell(on)),
+            ]))
+        };
+        let bound = slots.seeded_float_ref("TRACK", "selected", 0.0);
+        let props = HashMap::from([
+            ("current-key".to_string(), Value::String("label".to_string())),
+            (
+                "current-value".to_string(),
+                list(vec![mark("melt", bound), mark("triton", Value::Bool(false))]),
+            ),
+        ]);
+        assert!(current_marks(&props).is_empty());
+        slots.write_float("TRACK", "selected", 1.0);
+        assert_eq!(current_marks(&props), [("label".to_string(), "melt".to_string())]);
     }
 
     #[test]

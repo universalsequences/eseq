@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 use crate::sequencer::ClipId;
 
 use super::App;
+use super::automation_lane::CurveEdit;
 
 /// Who drives the macro engine's single scene push slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -139,7 +140,7 @@ impl App {
                             .filter(|span| plays(span.start_beat, span.end_beat))
                             .cloned()
                             .collect();
-                        (!spans.is_empty()).then(|| (lane.track, lane.target.clone(), spans))
+                        (!spans.is_empty()).then(|| (lane.scope, lane.target.clone(), spans))
                     })
                     .collect();
                 (regions, lanes)
@@ -149,8 +150,8 @@ impl App {
         let automation: Vec<_> = self
             .automation_heard(lanes, held)
             .into_iter()
-            .filter_map(|(track, target, spans)| {
-                let param = self.automatable_param(track, &target)?;
+            .filter_map(|(scope, target, spans)| {
+                let param = self.automatable_param(scope, &target)?;
                 let outranked = self.macro_engine.macro_holds(&param.key)
                     || (live_push && self.macro_engine.scene_push_holds(&param.key));
                 (!outranked).then(|| crate::sequencer::ScheduledAutomation {
@@ -240,6 +241,40 @@ impl App {
         }
         self.replace_scene_push("Resize scene push", id, move |region| {
             region.resized(start_beat, end_beat)
+        })
+    }
+
+    /// Edit the curves of the recorded pushes, as [`App::edit_shown_automation`]
+    /// does automation's. Outside a push there is nothing to add a point to:
+    /// only a push has a scene to go to.
+    pub fn edit_scene_push_curve(&mut self, edit: CurveEdit) -> Result<(), String> {
+        let gone = || "That scene push is no longer there".to_string();
+        let (span, index) = match edit {
+            CurveEdit::Clear { start, end } => return self.scene_pushes_clear_span(start, end),
+            CurveEdit::AddPoint { beat, value } => {
+                return self.edit_arrangement("Edit scene push", move |arrangement, _scenes| {
+                    (arrangement.push_lane.iter_mut())
+                        .find(|region| region.start_beat <= beat && beat < region.end_beat)
+                        .ok_or("There is no scene push there")?
+                        .insert_point(beat, value.clamp(0.0, 1.0));
+                    Ok(())
+                });
+            }
+            CurveEdit::MovePoint { span, index, .. } | CurveEdit::DeletePoint { span, index } => (span, index),
+        };
+        self.edit_arrangement("Edit scene push", move |arrangement, _scenes| {
+            let region = (arrangement.push_lane.iter_mut())
+                .find(|region| region.id == span && index < region.points.len())
+                .ok_or_else(gone)?;
+            if let CurveEdit::MovePoint { beat, value, .. } = edit {
+                region.move_point(index, beat, value.clamp(0.0, 1.0));
+            } else if region.points.len() > 1 {
+                region.points.remove(index);
+            } else {
+                // The last point takes the push along.
+                arrangement.take_scene_push(span);
+            }
+            Ok(())
         })
     }
 

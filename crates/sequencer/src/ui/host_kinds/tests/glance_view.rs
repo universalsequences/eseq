@@ -147,6 +147,9 @@ fn fx_layout(h: &mut Harness) -> std::sync::Arc<eseqlisp::layout::LayoutNode> {
         .id;
     h.editor.set_active_buffer(id);
     settle(h);
+    if h.editor.active_buffer().name != "*fx*" {
+        h.editor.set_active_buffer(id);
+    }
     h.editor.widget_layout().expect("layout")
 }
 

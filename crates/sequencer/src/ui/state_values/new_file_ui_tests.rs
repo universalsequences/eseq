@@ -20,21 +20,11 @@ fn eval(editor: &mut eseqlisp::Editor, form: &str) -> Value {
 }
 
 fn dialog_layout(editor: &mut eseqlisp::Editor) -> std::sync::Arc<LayoutNode> {
-    // The form is mounted by eseq.file-dialogs in the step-panel buffers.
-    let sequencer_id = editor
-        .buffers
-        .iter()
-        .find(|buffer| buffer.name == "*sequencer*")
-        .expect("sequencer buffer")
-        .id;
-    editor.set_active_buffer(sequencer_id);
-    editor.runtime_mut().run_reactive_cycle();
-    editor.refresh_runtime_side_effects();
+    // The form is mounted by eseq.file-dialogs in the *modals* overlay.
+    let layout = modals_layout(editor);
     if let Some(status) = editor.runtime_mut().take_status_message() {
         panic!("status after refresh: {status}");
     }
-    editor.set_layout_viewport(160, 60);
-    let layout = editor.widget_layout().expect("sequencer layout");
     assert_finite_layout_tree(&layout);
     layout
 }

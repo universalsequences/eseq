@@ -745,6 +745,39 @@ mod macos_file_drag {
     }
 }
 
+/// `ESEQ_DEBUG_RECORD_STAMP=1` traces how live notes are recorded: each key's
+/// wait for the app, slow UI passes, and every stamp decision, so a note heard
+/// or written misplaced can be tied to what delayed it.
+pub fn record_stamp_debug() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("ESEQ_DEBUG_RECORD_STAMP").is_ok_and(|value| value == "1"))
+}
+
+/// With [`record_stamp_debug`], print when macOS took the key press being
+/// handled and how long it waited for the app to come back to its event loop.
+/// The times of Space and of the first note tell the player's own gap from
+/// delay the app added (bead eseq-x4iy6).
+#[cfg(target_os = "macos")]
+pub(crate) fn trace_key_delivery(key: &winit::keyboard::PhysicalKey) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEventType};
+    use objc2_foundation::NSProcessInfo;
+
+    if !record_stamp_debug() {
+        return;
+    }
+    let Some(event) = MainThreadMarker::new()
+        .and_then(|mtm| NSApplication::sharedApplication(mtm).currentEvent())
+        .filter(|event| event.r#type() == NSEventType::KeyDown)
+    else {
+        return;
+    };
+    let pressed = event.timestamp();
+    let waited_ms = (NSProcessInfo::processInfo().systemUptime() - pressed) * 1000.0;
+    eprintln!("[record-stamp] key {key:?} pressed at {pressed:.3}s, waited {waited_ms:.1}ms for the app");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

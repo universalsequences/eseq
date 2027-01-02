@@ -30,6 +30,7 @@ pub(super) fn handle(
                 "Rescanned instruments and effects; a custom panel failed to load (see log)"
                     .to_string()
             };
+            sync_sidebar_browser(app, current_track.load(Ordering::Relaxed));
             editor.handle_host_event(HostEvent::Status(message));
             ui_epoch.fetch_add(1, Ordering::Relaxed);
         }

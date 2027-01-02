@@ -1145,6 +1145,10 @@ pub(crate) mod f {
     pub(crate) const GROUP_RACKS: FieldKey = (GROUP, "racks");
     pub(crate) const GROUP_PARENT: FieldKey = (GROUP, "parent");
     pub(crate) const GROUP_ARMED: FieldKey = (GROUP, "armed");
+    pub(crate) const GROUP_AUTOMATION_OPEN: FieldKey = (GROUP, "automation-open");
+    pub(crate) const GROUP_AUTOMATION: FieldKey = (GROUP, "automation");
+    pub(crate) const GROUP_AUTOMATION_OPTIONS: FieldKey = (GROUP, "automation-options");
+    pub(crate) const GROUP_AUTOMATION_OVERRIDDEN: FieldKey = (GROUP, "automation-overridden");
     pub(crate) const GROUP_DELETE_TARGET: FieldKey = (GROUP, "delete-target");
     pub(crate) const GROUP_PADS: FieldKey = (GROUP, "pads");
     pub(crate) const GROUP_CLIPS: FieldKey = (GROUP, "clips");
@@ -1411,6 +1415,8 @@ pub(crate) mod f {
     pub(crate) const TRANSPORT_RECORD_QUANTIZE: FieldKey = (TRANSPORT, "record-quantize");
     /// What recording targets: "pattern" (overdub only) or "take" (arrangement capture + takes) (unified-transport spec 5).
     pub(crate) const TRANSPORT_RECORD_TARGET: FieldKey = (TRANSPORT, "record-target");
+    /// The transport's `+`: a recorded take is mixed with the notes on its lane.
+    pub(crate) const TRANSPORT_TAKE_OVERDUB: FieldKey = (TRANSPORT, "take-overdub");
     pub(crate) const TRANSPORT_ROLL_RATE: FieldKey = (TRANSPORT, "roll-rate");
     pub(crate) const TRANSPORT_SEQUENCE_ROLLING: FieldKey = (TRANSPORT, "sequence-rolling");
     pub(crate) const TRANSPORT_TRACK_EVENTS: FieldKey = (TRANSPORT, "track-events");
@@ -2081,6 +2087,10 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::GROUP_RACKS, "(list-of group)", Model),
     (f::GROUP_PARENT, "group", Model),
     (f::GROUP_ARMED, ":bool", Live),
+    (f::GROUP_AUTOMATION_OPEN, ":bool", Model),
+    (f::GROUP_AUTOMATION, ":any", Model),
+    (f::GROUP_AUTOMATION_OPTIONS, "(list-of :any)", Model),
+    (f::GROUP_AUTOMATION_OVERRIDDEN, ":bool", Model),
     (f::GROUP_DELETE_TARGET, ":bool", Live),
     (f::GROUP_PADS, "(list-of pad)", Model),
     (f::GROUP_CLIPS, "(list-of rack-clip)", Model),
@@ -2106,6 +2116,7 @@ pub(crate) const PUBLISHED: &[(FieldKey, &str, Feed)] = &[
     (f::TRANSPORT_ROLL_MODE, ":bool", Live),
     (f::TRANSPORT_RECORD_QUANTIZE, ":string", Live),
     (f::TRANSPORT_RECORD_TARGET, ":string", Live),
+    (f::TRANSPORT_TAKE_OVERDUB, ":bool", Live),
     (f::TRANSPORT_ROLL_RATE, ":string", Live),
     (f::TRANSPORT_SEQUENCE_ROLLING, ":bool", Live),
     // Read only when the history's revision moved (`events.rs`).
@@ -2947,7 +2958,7 @@ struct ModelRevision {
     device_registry: u64,
     /// The display tint and palette track colors go through (a theme change
     /// bumps no epoch).
-    track_tint: ThemeTint,
+    track_tint: eseqlisp::theme::TrackDisplayKey,
     /// The same for p-lock variant and sound palette colors (the sound
     /// palette's sync compares it; read once per tick here).
     variant_tint: ThemeTint,

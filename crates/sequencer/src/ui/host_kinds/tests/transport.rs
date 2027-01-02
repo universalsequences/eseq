@@ -381,8 +381,8 @@ fn titlebar_loop_and_roll_buttons_support_session_loop_selector_and_shift_hold_r
     let layout = layout_titlebar(&mut h);
     let loop_rect = find_node(&layout, "rail-loop-toggle").expect("rail-loop-toggle").rect;
     let roll_rect = find_node(&layout, "rail-roll-toggle").expect("rail-roll-toggle").rect;
-    let rate_rect = find_node(&layout, "rail-roll-rate").expect("rail-roll-rate").rect;
-    for (name, r) in [("loop", loop_rect), ("roll", roll_rect), ("rate", rate_rect)] {
+    assert!(find_node(&layout, "rail-roll-rate").is_none(), "off, the square shows its slashes");
+    for (name, r) in [("loop", loop_rect), ("roll", roll_rect)] {
         assert!(r.width.is_finite() && r.width > 0.0, "{name} width: {r:?}");
         assert!(r.height.is_finite() && r.height > 0.0, "{name} height: {r:?}");
     }
@@ -402,7 +402,7 @@ fn titlebar_loop_and_roll_buttons_support_session_loop_selector_and_shift_hold_r
     ] {
         assert!(
             tb_bound.contains(&(id, field.to_string())),
-            "loop-icon must reactively bind {field}: {tb_bound:?}"
+            "loop-chip must reactively bind {field}: {tb_bound:?}"
         );
     }
     h.shared.state.transport.playing.store(true, Ordering::Relaxed);
@@ -490,9 +490,9 @@ fn titlebar_loop_and_roll_buttons_support_session_loop_selector_and_shift_hold_r
         "releasing momentary roll restores the pre-click roll resolution"
     );
 
-    // 5. Plain drag on the rate readout changes roll rate and keeps it on release.
-    let rate_rect = find_node(&layout, "rail-roll-rate").expect("rail-roll-rate").rect;
-    let (tx, ty) = (rate_rect.col + rate_rect.width * 0.5, rate_rect.row + rate_rect.height * 0.5);
+    // 5. Plain drag on the square changes roll rate, keeps it on release and
+    // leaves roll-mode alone.
+    let (tx, ty) = (rx, ry);
     mouse(&mut h, MouseEventKind::Down(MouseButton::Left), tx, ty, KeyModifiers::NONE);
     mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), tx, ty - 1.2, KeyModifiers::NONE);
     mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), tx, ty - 2.4, KeyModifiers::NONE);
@@ -503,10 +503,48 @@ fn titlebar_loop_and_roll_buttons_support_session_loop_selector_and_shift_hold_r
         sequencer::sequencer::Timebase::Sixteenth as u32,
         "plain rate drag persists on release"
     );
+    assert!(!h.shared.state.transport.roll_mode.load(Ordering::Acquire), "a drag is not a click");
 
     // 6. Plain click on Roll toggles roll-mode without starting sequence roll.
     mouse(&mut h, MouseEventKind::Down(MouseButton::Left), rx, ry, KeyModifiers::NONE);
     mouse(&mut h, MouseEventKind::Up(MouseButton::Left), rx, ry, KeyModifiers::NONE);
     assert!(h.shared.state.transport.roll_mode.load(Ordering::Acquire));
     assert!(!h.shared.state.transport.sequence_rolling.load(Ordering::Acquire));
+    let layout = layout_titlebar(&mut h);
+    assert!(find_node(&layout, "rail-roll-rate").is_some(), "on, the square shows the rate");
+
+    // 7. The record buttons: the dot records into the arrangement, the ring
+    // into the pattern; stopped, one takes over from the other, and the lit
+    // one turns Record off.
+    let click = |h: &mut Harness, name: &str| {
+        let layout = layout_titlebar(h);
+        let r = find_node(&layout, name).unwrap_or_else(|| panic!("{name}")).rect;
+        let (x, y) = (r.col + r.width * 0.5, r.row + r.height * 0.5);
+        mouse(h, MouseEventKind::Down(MouseButton::Left), x, y, KeyModifiers::NONE);
+        mouse(h, MouseEventKind::Up(MouseButton::Left), x, y, KeyModifiers::NONE);
+        h.sync();
+    };
+    let record = |h: &mut Harness| {
+        (h.eval_all("transport.recording"), h.eval_all("transport.record-target"))
+    };
+    let target = |name: &str| Value::String(name.to_string());
+    click(&mut h, "titlebar-record");
+    assert_eq!(record(&mut h), (Value::Bool(true), target("take")));
+    click(&mut h, "titlebar-session-record");
+    assert_eq!(record(&mut h), (Value::Bool(true), target("pattern")));
+    // Mid-pass the other button does nothing.
+    h.shared.state.transport.playing.store(true, Ordering::Relaxed);
+    h.sync();
+    click(&mut h, "titlebar-record");
+    assert_eq!(record(&mut h), (Value::Bool(true), target("pattern")));
+    h.shared.state.transport.playing.store(false, Ordering::Relaxed);
+    h.sync();
+    click(&mut h, "titlebar-session-record");
+    assert_eq!(record(&mut h), (Value::Bool(false), target("pattern")));
+
+    // 8. Arrangement overdub.
+    click(&mut h, "titlebar-overdub");
+    assert!(h.shared.state.transport.take_overdub.load(Ordering::Relaxed));
+    click(&mut h, "titlebar-overdub");
+    assert!(!h.shared.state.transport.take_overdub.load(Ordering::Relaxed));
 }

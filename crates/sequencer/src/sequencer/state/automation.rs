@@ -7,6 +7,7 @@
 //! every place it is used. Playback is `app::automation`.
 
 use super::*;
+use crate::macro_engine::ParamScope;
 use crate::process::ParamTarget;
 
 /// One stretch of the timeline `[start_beat, end_beat)` a curve drives a
@@ -92,15 +93,44 @@ impl AutomationSpan {
 }
 scene_push_lane::curve_region!(AutomationSpan);
 
-/// Every automated span of one parameter of one track.
+/// Every automated span of one parameter of one track, or of one group's bus.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AutomationLane {
-    pub track: usize,
+    /// Saved as `"track": <position>` or `"bus": <id>`.
+    #[serde(flatten, with = "saved_scope")]
+    pub scope: ParamScope,
     /// Names the device and parameter. Its `param_id` is a live node id and
     /// is never stored ([`automation_target`]).
     pub target: ParamTarget,
     /// Sorted and non-overlapping.
     pub spans: Vec<AutomationSpan>,
+}
+
+mod saved_scope {
+    use super::{BusId, ParamScope};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Saved {
+        Track(usize),
+        Bus(u64),
+    }
+
+    pub fn serialize<S: Serializer>(scope: &ParamScope, serializer: S) -> Result<S::Ok, S::Error> {
+        match *scope {
+            ParamScope::Track(track) => Saved::Track(track),
+            ParamScope::Bus(bus) => Saved::Bus(bus.0),
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ParamScope, D::Error> {
+        Ok(match Saved::deserialize(deserializer)? {
+            Saved::Track(track) => ParamScope::Track(track),
+            Saved::Bus(bus) => ParamScope::Bus(BusId(bus)),
+        })
+    }
 }
 
 impl AutomationLane {
@@ -147,23 +177,29 @@ impl ScheduledAutomation {
 }
 
 impl ProjectArrangement {
-    pub fn automation_lane(&self, track: usize, target: &ParamTarget) -> Option<&AutomationLane> {
+    pub fn automation_lane(
+        &self,
+        scope: impl Into<ParamScope>,
+        target: &ParamTarget,
+    ) -> Option<&AutomationLane> {
+        let scope = scope.into();
         let target = automation_target(target);
-        self.automation.iter().find(|lane| lane.track == track && lane.target == target)
+        self.automation.iter().find(|lane| lane.scope == scope && lane.target == target)
     }
 
     /// Clear `[start, end)` of one parameter's automation: covered spans go,
     /// straddling ones are trimmed or split.
     pub fn occlude_automation_span(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
         start: f64,
         end: f64,
     ) -> Result<(), String> {
+        let scope = scope.into();
         let target = automation_target(target);
         let Some(index) =
-            (self.automation.iter()).position(|lane| lane.track == track && lane.target == target)
+            (self.automation.iter()).position(|lane| lane.scope == scope && lane.target == target)
         else {
             return Ok(());
         };
@@ -183,37 +219,39 @@ impl ProjectArrangement {
         Ok(())
     }
 
-    /// Automate `target` of `track` over `[start, end)` with `points`
+    /// Automate `target` of `scope` over `[start, end)` with `points`
     /// (offsets from `start`), replacing that parameter's automation there.
     /// The arrangement grows to hold it.
     pub fn write_automation(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         target: &ParamTarget,
         (start, end): (f64, f64),
         points: Vec<ScenePushPoint>,
         shape: AutomationShape,
     ) -> Result<ClipId, String> {
-        self.occlude_automation_span(track, target, start, end)?;
+        let scope = scope.into();
+        self.occlude_automation_span(scope, target, start, end)?;
         let id = self.allocate_clip_id()?;
         let span = AutomationSpan { id, start_beat: start, end_beat: end, points, shape };
         let target = automation_target(target);
         match (self.automation.iter_mut())
-            .find(|lane| lane.track == track && lane.target == target)
+            .find(|lane| lane.scope == scope && lane.target == target)
         {
             Some(lane) => insert_sorted(&mut lane.spans, span),
-            None => self.automation.push(AutomationLane { track, target, spans: vec![span] }),
+            None => self.automation.push(AutomationLane { scope, target, spans: vec![span] }),
         }
         self.end_beat = self.end_beat.max(end);
         Ok(id)
     }
 
-    /// `track`'s automation inside `[start, end)`, cut at its edges, beats
+    /// `scope`'s automation inside `[start, end)`, cut at its edges, beats
     /// relative to `start`: what a clip or region over that stretch takes
     /// along. Ids are reassigned on paste.
-    pub fn track_automation_in(&self, track: usize, start: f64, end: f64) -> Vec<AutomationLane> {
+    pub fn automation_in(&self, scope: impl Into<ParamScope>, start: f64, end: f64) -> Vec<AutomationLane> {
+        let scope = scope.into();
         (self.automation.iter())
-            .filter(|lane| lane.track == track)
+            .filter(|lane| lane.scope == scope)
             .filter_map(|lane| {
                 let spans: Vec<_> = (lane.spans.iter())
                     .filter(|span| span.start_beat < end && span.end_beat > start)
@@ -223,69 +261,78 @@ impl ProjectArrangement {
                     })
                     .collect();
                 let target = lane.target.clone();
-                (!spans.is_empty()).then_some(AutomationLane { track, target, spans })
+                (!spans.is_empty()).then_some(AutomationLane { scope, target, spans })
             })
             .collect()
     }
 
-    /// Clear `[start, end)` of all of `track`'s automation.
-    pub fn occlude_track_automation(&mut self, track: usize, start: f64, end: f64) -> Result<(), String> {
+    /// Clear `[start, end)` of all of `scope`'s automation.
+    pub fn occlude_automation(
+        &mut self,
+        scope: impl Into<ParamScope>,
+        start: f64,
+        end: f64,
+    ) -> Result<(), String> {
+        let scope = scope.into();
         let targets: Vec<_> = (self.automation.iter())
-            .filter(|lane| lane.track == track)
+            .filter(|lane| lane.scope == scope)
             .map(|lane| lane.target.clone())
             .collect();
         for target in &targets {
-            self.occlude_automation_span(track, target, start, end)?;
+            self.occlude_automation_span(scope, target, start, end)?;
         }
         Ok(())
     }
 
-    /// Replace `track`'s automation over `[dest, dest + len)` with `lanes`
-    /// (from [`Self::track_automation_in`]).
-    pub fn paste_track_automation(
+    /// Replace `scope`'s automation over `[dest, dest + len)` with `lanes`
+    /// (from [`Self::automation_in`]).
+    pub fn paste_automation(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         lanes: &[AutomationLane],
         dest: f64,
         len: f64,
     ) -> Result<(), String> {
-        self.occlude_track_automation(track, dest, dest + len)?;
+        let scope = scope.into();
+        self.occlude_automation(scope, dest, dest + len)?;
         for lane in lanes {
             for span in &lane.spans {
                 let (start, end) = (dest + span.start_beat, dest + span.end_beat);
-                self.write_automation(track, &lane.target, (start, end), span.points.clone(), span.shape)?;
+                self.write_automation(scope, &lane.target, (start, end), span.points.clone(), span.shape)?;
             }
         }
         Ok(())
     }
 
-    /// A clip over `[start, end)` of `track` lands at `dest`, taking the
+    /// A clip over `[start, end)` of `scope` lands at `dest`, taking the
     /// automation under it along; `copy` leaves the original there too.
-    pub fn carry_track_automation(
+    pub fn carry_automation(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         (start, end): (f64, f64),
         dest: f64,
         copy: bool,
     ) -> Result<(), String> {
-        let lanes = self.track_automation_in(track, start, end);
+        let scope = scope.into();
+        let lanes = self.automation_in(scope, start, end);
         if !copy {
-            self.occlude_track_automation(track, start, end)?;
+            self.occlude_automation(scope, start, end)?;
         }
-        self.paste_track_automation(track, &lanes, dest, end - start)
+        self.paste_automation(scope, &lanes, dest, end - start)
     }
 
-    /// Open `[insert, insert + len)` on `track`'s automation: what is from
+    /// Open `[insert, insert + len)` on `scope`'s automation: what is from
     /// `insert` on slides right, a span across it is split there.
-    pub fn ripple_track_automation_right(
+    pub fn ripple_automation_right(
         &mut self,
-        track: usize,
+        scope: impl Into<ParamScope>,
         insert: f64,
         len: f64,
     ) -> Result<(), String> {
+        let scope = scope.into();
         // Splits a straddling span, giving its tail an id of its own.
-        self.occlude_track_automation(track, insert, insert)?;
-        for lane in self.automation.iter_mut().filter(|lane| lane.track == track) {
+        self.occlude_automation(scope, insert, insert)?;
+        for lane in self.automation.iter_mut().filter(|lane| lane.scope == scope) {
             for span in &mut lane.spans {
                 if span.start_beat >= insert {
                     *span = span.moved_to(span.start_beat + len);
@@ -302,17 +349,21 @@ impl ProjectArrangement {
     ) -> Result<(), String> {
         for (index, lane) in self.automation.iter().enumerate() {
             let name = format!("Automation lane {}", index + 1);
-            if lane.track >= track_count {
-                return Err(format!(
-                    "{name} is on track {} but the project has {track_count} track(s)",
-                    lane.track + 1
-                ));
+            // A bus that is gone (its group was dissolved) keeps its lanes,
+            // unheard: undo brings both back.
+            if let ParamScope::Track(track) = lane.scope {
+                if track >= track_count {
+                    return Err(format!(
+                        "{name} is on track {} but the project has {track_count} track(s)",
+                        track + 1
+                    ));
+                }
             }
             if lane.spans.is_empty() {
                 return Err(format!("{name} has no automation"));
             }
             if (self.automation[..index].iter())
-                .any(|other| other.track == lane.track && other.target == lane.target)
+                .any(|other| other.scope == lane.scope && other.target == lane.target)
             {
                 return Err(format!("{name} repeats a parameter that already has a lane"));
             }
@@ -342,10 +393,12 @@ pub(super) fn remap_automation_after_track_delete(
     arrangement: &mut ProjectArrangement,
     deleted_track: usize,
 ) {
-    arrangement.automation.retain(|lane| lane.track != deleted_track);
+    arrangement.automation.retain(|lane| lane.scope != ParamScope::Track(deleted_track));
     for lane in &mut arrangement.automation {
-        if lane.track > deleted_track {
-            lane.track -= 1;
+        if let ParamScope::Track(track) = &mut lane.scope {
+            if *track > deleted_track {
+                *track -= 1;
+            }
         }
     }
 }
@@ -357,7 +410,9 @@ pub(super) fn remap_automation_after_track_move(
     to: usize,
 ) {
     for lane in &mut arrangement.automation {
-        lane.track = remap_scene_index_after_move(lane.track, from, to);
+        if let ParamScope::Track(track) = &mut lane.scope {
+            *track = remap_scene_index_after_move(*track, from, to);
+        }
     }
 }
 
@@ -435,23 +490,23 @@ mod tests {
             arrangement.automation_lane(0, &cutoff()).and_then(|lane| lane.value_at(beat))
         };
         // Beats 4 to 8 move to 20, whatever else the curve covers.
-        arrangement.carry_track_automation(0, (4.0, 8.0), 20.0, false).unwrap();
+        arrangement.carry_automation(0, (4.0, 8.0), 20.0, false).unwrap();
         check(&arrangement);
         assert_eq!(read(&arrangement, 2.0), Some(2.0));
         assert_eq!(read(&arrangement, 6.0), None);
         assert_eq!(read(&arrangement, 9.0), Some(9.0));
         assert_eq!(read(&arrangement, 22.0), Some(6.0));
         // A move onto part of itself loses nothing.
-        arrangement.carry_track_automation(0, (20.0, 24.0), 22.0, false).unwrap();
+        arrangement.carry_automation(0, (20.0, 24.0), 22.0, false).unwrap();
         check(&arrangement);
         assert_eq!([21.0, 22.0, 25.0].map(|beat| read(&arrangement, beat)), [None, Some(4.0), Some(7.0)]);
         // A copy leaves the original; a clip without any clears what it covers.
-        arrangement.carry_track_automation(0, (8.0, 16.0), 0.0, true).unwrap();
+        arrangement.carry_automation(0, (8.0, 16.0), 0.0, true).unwrap();
         assert_eq!([1.0, 9.0].map(|beat| read(&arrangement, beat)), [Some(9.0), Some(9.0)]);
-        arrangement.carry_track_automation(0, (28.0, 30.0), 0.0, false).unwrap();
+        arrangement.carry_automation(0, (28.0, 30.0), 0.0, false).unwrap();
         assert_eq!([1.0, 3.0].map(|beat| read(&arrangement, beat)), [None, Some(11.0)]);
         // Opening a gap in the middle of a curve.
-        arrangement.ripple_track_automation_right(0, 12.0, 4.0).unwrap();
+        arrangement.ripple_automation_right(0, 12.0, 4.0).unwrap();
         check(&arrangement);
         assert_eq!([11.0, 13.0, 17.0].map(|beat| read(&arrangement, beat)), [Some(11.0), None, Some(13.0)]);
     }
@@ -468,11 +523,29 @@ mod tests {
         remap_automation_after_track_move(&mut arr, 2, 1);
         remap_automation_after_track_delete(&mut arr, 0);
         assert_eq!(arr.automation.len(), 1);
-        assert_eq!((arr.automation[0].track, &arr.automation[0].target), (0, &cutoff()));
+        assert_eq!((arr.automation[0].scope, &arr.automation[0].target), (ParamScope::Track(0), &cutoff()));
 
         let saved = serde_json::to_string(&arr).unwrap();
         assert_eq!(serde_json::from_str::<ProjectArrangement>(&saved).unwrap(), arr);
         let plain = serde_json::to_string(&ProjectArrangement::empty(1)).unwrap();
         assert!(!plain.contains("automation"), "projects without any stay as they were");
+    }
+
+    /// A lane says whose parameter it drives; a track's is written as it was
+    /// before buses had any.
+    #[test]
+    fn a_bus_lane_is_apart_from_the_tracks_and_survives_a_save() {
+        let mut arr = ProjectArrangement::empty(2);
+        let (bus, volume) = (BusId(1), ParamTarget::TrackVolume);
+        arr.write_automation(1, &volume, (0.0, 4.0), ramp(0.1, 0.2, 4.0), AutomationShape::Linear).unwrap();
+        arr.write_automation(bus, &volume, (0.0, 4.0), ramp(0.8, 0.9, 4.0), AutomationShape::Linear).unwrap();
+        check(&arr);
+        assert_eq!(arr.automation_lane(bus, &volume).unwrap().value_at(0.0), Some(0.8));
+        let saved = serde_json::to_value(&arr).unwrap();
+        assert_eq!((&saved["automation"][0]["track"], &saved["automation"][1]["bus"]), (&1.into(), &1.into()));
+        assert_eq!(serde_json::from_value::<ProjectArrangement>(saved).unwrap(), arr);
+        remap_automation_after_track_delete(&mut arr, 1);
+        assert_eq!(arr.automation.len(), 1);
+        assert_eq!(arr.automation[0].scope, ParamScope::Bus(bus));
     }
 }

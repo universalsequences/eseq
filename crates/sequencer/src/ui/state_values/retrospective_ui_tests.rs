@@ -115,10 +115,7 @@ fn retrospective_modal_derives_the_crop_end_from_bars_and_whole_bpm() {
         ("/retrospective-bpm", 40.0, 3.0, 2.0, 70.0),
         ("/retrospective-bars", 4.0, 3.0, 4.0, 70.0),
     ] {
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         let picker = find_layout_node_by_stable_key_suffix(&layout, key).unwrap();
         assert_finite_nonzero_rect(picker, key);
         editor.runtime_mut().invoke(picker.props["on-change"].clone(), vec![Value::Number(value)]).unwrap();
@@ -153,10 +150,7 @@ fn retrospective_modal_derives_the_crop_end_from_bars_and_whole_bpm() {
         ("/retrospective-prev-note", 20.02),
         ("/retrospective-prev-note", 18.49),
     ] {
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         let button = find_layout_node_by_stable_key_suffix(&layout, key).unwrap();
         assert_finite_nonzero_rect(button, key);
         editor.runtime_mut().invoke(button.props["on-click"].clone(), vec![Value::Nil]).unwrap();
@@ -166,7 +160,7 @@ fn retrospective_modal_derives_the_crop_end_from_bars_and_whole_bpm() {
         assert!((end - (start + 480.0 / 117.0)).abs() < 1e-9, "{key}: end {end}");
     }
     // The roll's grid follows the crop.
-    let layout = editor.widget_layout().unwrap();
+    let layout = modals_layout(&mut editor);
     let roll = find_layout_node_by_stable_key_suffix(&layout, "/retrospective-roll").unwrap();
     let ruler = format!("{:?}", roll.props["time-ruler"]);
     assert!(ruler.contains("tempo"), "{ruler}");
@@ -222,9 +216,9 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
         editor.runtime_mut().run_reactive_cycle();
         editor.refresh_runtime_side_effects();
         let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == buffer).unwrap();
+        let tile = frame.tiles.iter().find(|tile| tile.frame.buffer_name == "*modals*").unwrap();
         let offset = (tile.rect.col, tile.rect.row + tile.header_rows);
-        let layout = editor.widget_layout().unwrap();
+        let layout = editor.layout_for_buffer_named("*modals*").unwrap();
         assert_finite_layout_tree(&layout);
         for key in ["/retrospective-roll", "/retrospective-start", "/retrospective-bpm",
             "/retrospective-bars", "/retrospective-detect", "/retrospective-send",
@@ -262,10 +256,7 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
         // The marquee's 3.666 s over 2 bars snaps to 131 BPM.
         let end = 20.123 + 480.0 / 131.0;
         assert!((eval_number(&mut editor, &crop_field("end")) - end).abs() < 1e-9);
-        editor.runtime_mut().run_reactive_cycle();
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         paint_modal(&layout);
         let audition = find_layout_node_by_stable_key_suffix(&layout, "/retrospective-audition").unwrap();
         let col = offset.0 + audition.rect.col + audition.rect.width * 0.5;
@@ -290,11 +281,7 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
         editor.drain_host_commands();
         for frame in 0..4 {
             set_kind_field(&mut editor, "retro", "playhead", Value::Number(21.0 + frame as f64 * 0.1));
-            editor.runtime_mut().run_reactive_cycle();
-            editor.refresh_runtime_side_effects();
-            let layout_frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-            drop(layout_frame);
-            paint_modal(&editor.widget_layout().unwrap());
+            paint_modal(&modals_layout(&mut editor));
         }
         let restarts: Vec<_> = editor.drain_host_commands().into_iter().filter_map(|command| match command {
             HostCommand::Custom { name, .. } if name.starts_with("retrospective-") => Some(name),
@@ -303,9 +290,7 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
         assert!(restarts.is_empty(), "redraws restarted the preview: {restarts:?}");
         // The roll binds the host's playhead (seconds): it repaints only.
         set_kind_field(&mut editor, "retro", "playhead", Value::Number(21.5));
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         let roll = find_layout_node_by_stable_key_suffix(&layout, "/retrospective-roll").unwrap();
         let Some(Value::ReactiveRef { slot, .. }) = roll.props.get("playhead-time") else {
             panic!("preview playhead binding: {:?}", roll.props.get("playhead-time"));
@@ -325,9 +310,7 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
             "(eseq.retrospective/action (dict :type :zoom-view :anchor-time 22 :factor 2))").unwrap();
         // Stop uses the normal transport state machine and keeps the crop.
         set_kind_field(&mut editor, "transport", "playing", Value::Bool(true));
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         paint_modal(&layout);
         let stop = find_layout_node_by_stable_key_suffix(&layout, "/retrospective-stop").unwrap();
         assert_finite_nonzero_rect(stop, "stop playback");
@@ -346,9 +329,7 @@ fn retrospective_modal_crops_unsnapped_time_and_sends_one_import_command() {
                 && *payload == Value::Bool(false))).count();
         assert_eq!(stops, 1, "Stop playback sets transport.playing false");
         set_kind_field(&mut editor, "transport", "playing", Value::Bool(false));
-        editor.refresh_runtime_side_effects();
-        let _ = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 160, 60);
-        let layout = editor.widget_layout().unwrap();
+        let layout = modals_layout(&mut editor);
         paint_modal(&layout);
         let send = find_layout_node_by_stable_key_suffix(&layout, "/retrospective-send").unwrap();
         let col = offset.0 + send.rect.col + send.rect.width * 0.5;

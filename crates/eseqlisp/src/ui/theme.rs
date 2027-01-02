@@ -32,6 +32,21 @@ pub struct Theme {
     pub track_palette_5: Color,
     pub track_palette_6: Color,
     pub track_palette_7: Color,
+    /// What each of the 12 stock track colors is drawn as (alpha ignored).
+    /// The defaults are the stock colors themselves; a slot moved off its
+    /// default is shown exactly, bypassing `track_palette_*` / `track_tint`.
+    pub track_color_pink: Color,
+    pub track_color_orange: Color,
+    pub track_color_yellow: Color,
+    pub track_color_green: Color,
+    pub track_color_teal: Color,
+    pub track_color_sky: Color,
+    pub track_color_blue: Color,
+    pub track_color_violet: Color,
+    pub track_color_magenta: Color,
+    pub track_color_red: Color,
+    pub track_color_aqua: Color,
+    pub track_color_lime: Color,
     pub bg: Color,
     pub fg: Color,
     pub fg_muted: Color,
@@ -776,6 +791,18 @@ theme_slots!(
     (track_palette_5, TRACK_PALETTE_5, Color::rgba(0.0, 0.0, 0.0, 0.0)),
     (track_palette_6, TRACK_PALETTE_6, Color::rgba(0.0, 0.0, 0.0, 0.0)),
     (track_palette_7, TRACK_PALETTE_7, Color::rgba(0.0, 0.0, 0.0, 0.0)),
+    (track_color_pink, TRACK_COLOR_PINK, Color::rgba(0.96, 0.28, 0.52, 1.0)),
+    (track_color_orange, TRACK_COLOR_ORANGE, Color::rgba(0.98, 0.56, 0.20, 1.0)),
+    (track_color_yellow, TRACK_COLOR_YELLOW, Color::rgba(0.95, 0.78, 0.18, 1.0)),
+    (track_color_green, TRACK_COLOR_GREEN, Color::rgba(0.22, 0.78, 0.36, 1.0)),
+    (track_color_teal, TRACK_COLOR_TEAL, Color::rgba(0.10, 0.74, 0.68, 1.0)),
+    (track_color_sky, TRACK_COLOR_SKY, Color::rgba(0.12, 0.64, 0.96, 1.0)),
+    (track_color_blue, TRACK_COLOR_BLUE, Color::rgba(0.34, 0.48, 0.98, 1.0)),
+    (track_color_violet, TRACK_COLOR_VIOLET, Color::rgba(0.62, 0.38, 0.98, 1.0)),
+    (track_color_magenta, TRACK_COLOR_MAGENTA, Color::rgba(0.86, 0.30, 0.92, 1.0)),
+    (track_color_red, TRACK_COLOR_RED, Color::rgba(0.90, 0.18, 0.24, 1.0)),
+    (track_color_aqua, TRACK_COLOR_AQUA, Color::rgba(0.38, 0.86, 0.82, 1.0)),
+    (track_color_lime, TRACK_COLOR_LIME, Color::rgba(0.74, 0.86, 0.24, 1.0)),
     (bg, BG, Color::from_hex(0x0a, 0x0a, 0x0a)),
     (fg, FG, Color::from_hex(0xe0, 0xe0, 0xe0)),
     (fg_muted, FG_MUTED, Color::from_hex(0x50, 0x50, 0x50)),
@@ -1678,10 +1705,35 @@ pub fn track_palette() -> [Color; TRACK_PALETTE_SLOTS] {
     ]
 }
 
+/// Number of stock track colors, each with a `:track-color-<name>` slot.
+pub const TRACK_COLOR_SLOTS: usize = 12;
+
+/// The `:track-color-<name>` slots, in stock palette order.
+pub fn track_colors() -> [Color; TRACK_COLOR_SLOTS] {
+    let t = current();
+    [
+        t.track_color_pink,
+        t.track_color_orange,
+        t.track_color_yellow,
+        t.track_color_green,
+        t.track_color_teal,
+        t.track_color_sky,
+        t.track_color_blue,
+        t.track_color_violet,
+        t.track_color_magenta,
+        t.track_color_red,
+        t.track_color_aqua,
+        t.track_color_lime,
+    ]
+}
+
+/// Tint, snap palette and stock color replacements: see [`track_display_key`].
+pub type TrackDisplayKey = (Color, [Color; TRACK_PALETTE_SLOTS], [Color; TRACK_COLOR_SLOTS]);
+
 /// Everything that decides how an authored track color displays. A change
 /// here means the published track / group colors must be rebuilt.
-pub fn track_display_key() -> (Color, [Color; TRACK_PALETTE_SLOTS]) {
-    (TRACK_TINT(), track_palette())
+pub fn track_display_key() -> TrackDisplayKey {
+    (TRACK_TINT(), track_palette(), track_colors())
 }
 
 /// Same for the p-lock variant / sound palette colors.

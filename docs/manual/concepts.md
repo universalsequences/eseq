@@ -162,7 +162,7 @@ Session and arrangement share one transport. While the timeline plays, launching
 
 Play always starts the arrangement. If every lane is empty at the cursor, as in a new project, eseq launches the current scene instead. An override lasts, even through Stop, until you click Back to Arrangement. See [Arrangement](arrangement).
 
-The view you are in when recording starts decides what is recorded. Started in session view, recording overdubs into the looping pattern. Started in arrangement view, it records a take. Switching views during the pass does not change that. See [Recording](recording).
+The record button decides what is recorded. Session Record (the ring) overdubs into the looping pattern; Arrangement Record (the dot) records a take. See [Recording](recording).
 
 ## What happens when a step plays
 

@@ -3878,7 +3878,7 @@
                 .iter()
                 .map(|tile| tile.frame.buffer_name.clone())
                 .collect();
-            for required in ["*sequencer*", "*fx*", "*mixer*", "*transport*"] {
+            for required in ["*sequencer*", "*fx*", "*mixer*"] {
                 assert!(
                     visible_buffers.iter().any(|name| name == required),
                     "the production layout must show {required}, got {visible_buffers:?}"
@@ -5139,7 +5139,7 @@
                 .iter()
                 .map(|tile| tile.frame.buffer_name.clone())
                 .collect();
-            for required in ["*sequencer*", "*fx*", "*mixer*", "*transport*"] {
+            for required in ["*sequencer*", "*fx*", "*mixer*"] {
                 assert!(
                     visible_buffers.iter().any(|name| name == required),
                     "the production layout must show {required}, got {visible_buffers:?}"
@@ -8807,7 +8807,7 @@
                 .iter()
                 .map(|tile| tile.frame.buffer_name.clone())
                 .collect();
-            for required in ["*sequencer*", "*fx*", "*mixer*", "*transport*"] {
+            for required in ["*sequencer*", "*fx*", "*mixer*"] {
                 assert!(
                     visible_buffers.iter().any(|name| name == required),
                     "the production layout must show {required}, got {visible_buffers:?}"
@@ -9750,15 +9750,10 @@
                 .expect("the production layout must show *sequencer*");
             editor.switch_active_tile(sequencer_tile);
 
-            let transport_visible = editor_has_visible_buffer(&editor, "*transport*");
             let fx_visible = editor_has_visible_buffer(&editor, "*fx*");
             let mixer_visible = editor_has_visible_buffer(&editor, "*mixer*");
             assert!(fx_visible, "production layout must show the *fx* panel");
             assert!(mixer_visible, "production layout must show the *mixer* strip");
-            assert!(
-                transport_visible,
-                "production layout must show the *transport* bar"
-            );
             assert!(
                 !editor_has_visible_buffer(&editor, "*arrangement*"),
                 "the owner-switch probe must measure the Seq view"
@@ -9917,7 +9912,7 @@
                 .iter()
                 .map(|tile| tile.frame.buffer_name.clone())
                 .collect();
-            for required in ["*sequencer*", "*fx*", "*mixer*", "*transport*"] {
+            for required in ["*sequencer*", "*fx*", "*mixer*"] {
                 assert!(
                     visible_buffers.iter().any(|name| name == required),
                     "the production layout must show {required}, got {visible_buffers:?}"
@@ -11316,7 +11311,7 @@
                 visible_buffers.len() >= 3,
                 "the production layout must keep at least 3 tiles visible, got {visible_buffers:?}"
             );
-            for required in ["*sequencer*", "*fx*", "*mixer*", "*transport*"] {
+            for required in ["*sequencer*", "*fx*", "*mixer*"] {
                 assert!(
                     visible_buffers.iter().any(|name| name == required),
                     "the production layout must show {required}, got {visible_buffers:?}"

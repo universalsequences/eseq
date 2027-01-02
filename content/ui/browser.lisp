@@ -20,7 +20,7 @@
 
 (import eseq.track-collapse)
 (import eseq.drum-rack-v2)
-(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing palette-color-names))
+(import eseq.view-kit :refer (open-menu! menu-of listed? find nothing palette-color-names track-palette))
 (import eseq.preview-strip :refer (sync-preview! toggle-preview! preview-strip))
 (import eseq.kinds :refer (track tracks scenes groups project selection browser banks
                            instance-row activate-instance-like-bank! purge-unused-instances!))
@@ -187,7 +187,7 @@
           ;; Bumped when a project's star or tags change so the listing
           ;; reads `project_meta.json` again.
           (projects-meta-epoch 0)
-          ;; Panels provider set by ui/views.lisp: (dict :count fn :render fn).
+          ;; Panels provider set by ui/main.lisp: (dict :count fn :render fn).
           (packages-panels :any :default nil)
           (revision 0)))
 
@@ -1175,7 +1175,7 @@
 
 ;; Shared colored-collection items for both preset and sample context menus.
 (def collection-menu-items (key-prefix current-color on-pick)
-  (let ((palette (seq-track-palette)))
+  (let ((palette (track-palette)))
     (append
       (each (range 0 (len palette)) |i|
         (menu-item (nth palette-color-names i)
@@ -1218,10 +1218,12 @@
 ;; that drags anywhere. Rows of songs being split say how far along they are.
 
 ;; Moved by the host (`poll_stem_jobs`) whenever a stem job moves.
-(defstate stem-jobs-epoch 0)
+(def-kind stem-jobs-view
+  :key ()
+  :state ((epoch 0)))
 
 (def stem-jobs-changed ()
-  (set! stem-jobs-epoch (+ stem-jobs-epoch 1)))
+  (set! stem-jobs-view.epoch (+ stem-jobs-view.epoch 1)))
 
 (def stem-job-for (jobs path)
   (find |job| (= (get job :path) path) jobs))
@@ -1236,7 +1238,7 @@
 ;; `items` (the flat list's rows) with each song's stems nested under it and
 ;; its job's progress as the row's detail.
 (def nest-song-stems (items)
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (let ((index (stem-song-index))
         (jobs (stem-jobs)))
     (map |item|
@@ -1276,7 +1278,7 @@
         (status (str "Deleted " removed " sample" (if (= removed 1) "" "s")))))))
 
 (def stem-menu-items (item)
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (let ((path (get item :path))
         (recipes (song-recipes (get item :path))))
     (if (> (len recipes) 0)
@@ -1904,9 +1906,10 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; The tree greys that row (Finder's unfocused selection), leaving blue to
 ;; mean "Enter loads this". The load itself is announced by the app toast;
 ;; the row being compiled carries a spinner (:loading-value).
-(def current-track-instrument-id ()
-  (let ((t selection.track))
-    (if t t.instrument-id "")))
+;; Each track's `selected` is bound, so selecting a track repaints the tree
+;; instead of rebuilding the library listing around it.
+(def track-instrument-marks ()
+  (map (lambda (t) (dict :value t.instrument-id :on #'t.selected)) (tracks)))
 
 (def create-picker ()
   (v-stack :key "create-picker-panel" :width :fill :gap 0.5 :flex 1
@@ -1926,7 +1929,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           :on-select (lambda (item) (focus-create-item item))
           :on-activate (lambda (item) (select-create-item item))
           :current-key "instrument-id"
-          :current-value (current-track-instrument-id)
+          :current-value (track-instrument-marks)
           :loading-value instrument-pick.loading)))))
 
 (def tab-items ()
@@ -1958,12 +1961,12 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; In the Sounds tab a collected row shows its color where the others show
 ;; their type's icon. In a collection's own tab the color is the tab, so
 ;; every row keeps its type icon there.
-(def preset-row (p)
+(def preset-row (palette p)
   (let ((color (preset-collection p))
         (chip (and (>= (preset-collection p) 0) (not (= browser-view.tab "collection")))))
     (dict :kind p.type :label p.name :name p.name :path p.path
           :icon (if chip nil p.icon)
-          :swatch (if chip (nth (seq-track-palette) color) nil)
+          :swatch (if chip (nth palette color) nil)
           :collection color
           :pads p.pads :author p.author :tags p.tags)))
 
@@ -1971,10 +1974,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; the chosen collection, as tree rows.
 (def preset-rows (files)
   (let ((search (string-downcase browser-view.search))
-        (wanted (if (= browser-view.tab "collection") browser-view.collection -1)))
+        (wanted (if (= browser-view.tab "collection") browser-view.collection -1))
+        (palette (track-palette)))
     browser-view.collections-epoch
     (filter (lambda (row) (or (< wanted 0) (= (get row :collection) wanted)))
-      (map preset-row
+      (map (lambda (p) (preset-row palette p))
         (if (= search "")
           files
           (filter |p| (string-contains? (string-downcase p.name) search) files))))))
@@ -1985,7 +1989,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
   (let ((used (append
                 (map preset-collection (append browser.sound-presets browser.kit-presets))
                 (seq-collection-sample-colors))))
-    (filter (lambda (i) (listed? i used)) (range 0 (len (seq-track-palette))))))
+    (filter (lambda (i) (listed? i used)) (range 0 (len palette-color-names)))))
 
 ;; Show collection `i`'s tab.
 (def select-collection (i)
@@ -2808,7 +2812,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; and only re-renders when `SAMPLE_BROWSER.generation` advances with new results.
 (observe
   browser-view.tab
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (seq-sample-browser :request
     browser-view.search
     sample-pick.tags
@@ -2817,7 +2821,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 
 (def samples-panel-with-activation (tree-key activation)
   browser-view.collections-epoch
-  stem-jobs-epoch
+  stem-jobs-view.epoch
   (let ((listing (seq-sample-browser)))
       (let ((tags (get listing :tags))
           (origins (get listing :origins))
@@ -3122,7 +3126,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 :on-modified-activate (lambda (item) (select-create-item item))
                 :on-right-click (lambda (event) (open-instrument-menu event))
                 :current-key "instrument-id"
-                :current-value (current-track-instrument-id)
+                :current-value (track-instrument-marks)
                 :loading-value instrument-pick.loading))))))))
 
 (def audio-fx-toolbar ()
@@ -4124,7 +4128,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 (def rail-tab-column ()
   (let ((tabs (rail-tabs))
       (used (collections-in-use))
-      (palette (seq-track-palette)))
+      (palette (track-palette)))
     (box :key "icon-tabs" :width 3.8 :height :fill :padding 0
       (scroll :key "icon-tabs-scroll" :width :fill :height :fill :scrollbar :auto
         (v-stack :key "icon-tabs-column" :width 3.0 :gap 0.28
@@ -4288,9 +4292,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; The patch editor's save / run mode / leave controls are its toolbar's
 ;; (ui/patch-toolbar.lisp), so the browser is the browser while it is open.
 (def build-widgets ()
-  (do
-    (sync-track-search)
-    (list (tabbed-content))))
+  (list (tabbed-content)))
+
+;; Not in the render: it reads the current track, so each selection would
+;; re-render the whole browser.
+(observe (sync-track-search))
 
 ;; ── Reactive rendering (like ui/main.lisp) ──
 

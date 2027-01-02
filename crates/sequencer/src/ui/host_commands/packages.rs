@@ -335,6 +335,10 @@ pub(crate) fn register_installed_packages_live(
     // from `module_load_roots` on the next tick.
     let scratch = app.state.scratch_source();
     app.state.set_scratch_source(scratch);
+    // A package's preset banks may overlay instruments already looked up, the
+    // shown track's among them.
+    sequencer::lisp_host::clear_instrument_preset_bank_cache();
+    sync_sidebar_browser(app, ctx.shared.current_track.load(Ordering::Relaxed));
     ctx.shared.ui_epoch.fetch_add(1, Ordering::Relaxed);
     ctx.shared.fx_epoch.fetch_add(1, Ordering::Relaxed);
     let _ = editor.runtime_mut().eval_str("(eseq.browser/refresh-buffer)");

@@ -2574,13 +2574,12 @@ fn prop_string_rc(map: &HashMap<String, Rc<RefCell<Value>>>, key: &str) -> Optio
     }
 }
 
-fn explicit_subtree_root_metadata(value: &Value) -> Option<(u64, String)> {
-    let Value::Map(map) = value else {
-        return None;
-    };
-    let root_id = prop_u64_rc(map, SUBTREE_ROOT_ID_PROP)?;
-    let stable_key = prop_string_rc(map, STABLE_KEY_PROP)?;
-    Some((root_id, stable_key))
+/// The root id of a keyed subtree's own root. Its descendants carry the same
+/// id, but as their parent root too.
+fn explicit_subtree_root_id(map: &HashMap<String, Rc<RefCell<Value>>>) -> Option<u64> {
+    let root_id = prop_u64_rc(map, SUBTREE_ROOT_ID_PROP);
+    let parent_root_id = prop_u64_rc(map, PARENT_SUBTREE_ROOT_ID_PROP);
+    root_id.filter(|_| crate::buffer::is_subtree_boundary(root_id, parent_root_id))
 }
 
 fn same_subtree_render_identity(a: &Value, b: &Value) -> bool {
@@ -2711,11 +2710,20 @@ fn annotate_widget_tree_stable_ids(
         return annotation.value.clone();
     }
 
+    // A keyed subtree is annotated from two places: inside its full tree, and
+    // alone when only it re-renders. Its ids must agree, or the state kept by
+    // stable id (scroll offsets, open tree folders) is lost on each switch, so
+    // it starts a namespace of its own, whatever tree surrounds it.
+    let mut subtree_path = Vec::new();
+    let (id_parent, path) = match explicit_subtree_root_id(map) {
+        Some(root_id) => (Some(root_id), &mut subtree_path),
+        None => (parent_stable_id, path),
+    };
     let key = prop_string_rc(map, STABLE_KEY_PROP).or_else(|| stable_key_value(map));
     let stable_id = stable_widget_hash(
         source_buffer_id,
         target,
-        parent_stable_id,
+        id_parent,
         &widget_type,
         path,
         key.as_deref(),

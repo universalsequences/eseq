@@ -10,7 +10,7 @@
 
 target arm64-apple-macos
 python 3.11
-uv_lock_sha256 944b28b0896cc650bbe737462e91ed2195786a3aa2dbf30d28644ac97645173e
+uv_lock_sha256 a052f3c928026bb143b32a8988f8110cfd12966c315e9f27483601ee38252ee8
 
 # mlx-audio-separator's model index, pinned to an application_data commit.
 file separator/download_checks.json 28267 d3622e1fa19c161d3cf704927711b453d593a3f1eb0f2e0838c3136907935151 https://raw.githubusercontent.com/TRvlvr/application_data/3826b05b570dbd4fbedbc807758803b35348ba1b/filelists/download_checks.json
@@ -24,6 +24,10 @@ convert separator/model_bs_roformer_ep_317_sdr_12.9755.ckpt ca2d6756a0bd08f82944
 file separator/BS-Roformer-SW.ckpt 699412152 24e7d35ee9c64415673d3fd33e06a67cac2c103c5df6267ba1576459c775916e https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/BS-Roformer-SW.ckpt
 file separator/BS-Roformer-SW.yaml 4653 b558996f1e25eb48798bd6502505a5de94c4f966d6edfb1a0420f06cc40b501a https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/BS-Roformer-SW.yaml
 convert separator/BS-Roformer-SW.ckpt 5d1896b1da333e82d23c64e8caaa981196d47feb61e005d9d887bb95956137a3
+
+# All four stems: Stem Fission v1-Small (facebookresearch/stem-fission, MIT) - recipe "fission-small".
+file stem-fission/stem-fission-v1-Small-encoder-da2aaa09.pt 1612655987 da2aaa09c546e89a4cb7329797e0dc8c7430befb42652e62fe184f6b71b3ceee https://huggingface.co/facebook/stem-fission/resolve/ae009a93ae9a4eeecc05568b55ce9f13056ca335/stem-fission-v1-Small-encoder-da2aaa09.pt
+file stem-fission/stem-fission-v1-Small-separator-967e9642.pt 161745483 967e9642af28005e741453542be00846cccb0dbd58bff67c0164514f60ebcef3 https://huggingface.co/facebook/stem-fission/resolve/ae009a93ae9a4eeecc05568b55ce9f13056ca335/stem-fission-v1-Small-separator-967e9642.pt
 
 # Structure: all-in-one (Harmonix, 8-fold ensemble) MLX weights, at the
 # revision and sha256s allin1-mlx itself pins (allin1_mlx/models/loaders_mlx.py).

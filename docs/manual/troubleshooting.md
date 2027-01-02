@@ -69,7 +69,7 @@ If a track is armed and the keys still do not play:
 
 While any track or rack is armed, the note keys (`A` `W` `S` `E` `D` `F` `T` `G` `Y` `H` `U` `J` `K` `O` `L`) play notes and `Z` and `X` shift the octave, instead of running their shortcuts. In the step grid that includes the keys that choose the expanded track's parameter tab, such as `D` for duration and `X` for the process lanes. Keys that play no note, including Space, `.` and the arrow keys, keep their bindings. Disarm the track to get the shortcuts back.
 
-With **ROLL** on in the transport, keys `1` to `8` choose the roll rate, whether or not a track is armed. A focused number field still receives digits. Press `;` or click **ROLL** to turn roll mode off.
+With roll on in the transport, keys `1` to `8` choose the roll rate, whether or not a track is armed. A focused number field still receives digits. Press `;` or click **ROLL** to turn roll mode off.
 
 ### A shortcut does nothing
 
@@ -192,9 +192,9 @@ The roll lane repeats a window at the lane's **rate**, and the rate must be fine
 
 ### Recording went to the wrong place
 
-The view that is visible when recording starts decides what is written. Started in session view, recording overdubs into the pattern each armed track is playing. Started in arrangement view, it records takes onto the timeline. Switching views during the pass does not change this. See [Recording](recording).
+The record button decides what is written. Session Record (the ring) overdubs into the pattern each armed track is playing. Arrangement Record (the dot beside Play) records takes onto the timeline. The `.` key repeats whichever was used last. See [Recording](recording).
 
-In session view, recording writes into the pattern the track is playing. If that pattern is shared with other scenes, the new notes appear there too.
+Session Record writes into the pattern the track is playing. If that pattern is shared with other scenes, the new notes appear there too.
 
 ### Recorded notes or knob moves are missing
 

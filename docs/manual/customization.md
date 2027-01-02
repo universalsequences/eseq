@@ -170,6 +170,8 @@ eseq ships 15 color themes. Each is a command: run `M-x`, type `theme`, and pick
 
 The theme applies at once, and a message confirms its name. It is not remembered: eseq starts in the default theme. To keep one, add its command to `init.lisp`, for example `(seq-theme-aura)`.
 
+To change a theme's colors, run **Edit Theme** from `M-x`. Click a color to open the picker; the interface updates as you drag, and **Save** writes the change into the theme. The 12 track colors are the `track-color-` entries, `track-color-pink` for example: changing one recolors every track, group, scene and collection that uses it, in every project, while that theme is on. Colors a project got from elsewhere, such as an import, stay as they are.
+
 ## init.lisp and the project scratch
 
 Two Lisp files belong to you rather than to eseq.

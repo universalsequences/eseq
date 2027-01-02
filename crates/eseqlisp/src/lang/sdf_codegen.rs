@@ -572,7 +572,8 @@ impl ShaderEmitter {
                     "mod" => self.emit_binary_op("%", args),
 
                     // 3-arg math intrinsics
-                    "clamp" | "smoothstep" => self.emit_func_call(head, args),
+                    "clamp" => self.emit_clamp(args),
+                    "smoothstep" => self.emit_func_call(head, args),
                     "mix" => self.emit_mix(args),
 
                     // SDF compositing forms (Milestone 2)
@@ -1557,6 +1558,29 @@ impl ShaderEmitter {
             parts.push(self.emit_expr(arg)?);
         }
         Ok(format!("{}({})", metal_name, parts.join(", ")))
+    }
+
+    /// `(clamp v lo hi)`. WGSL has no overload for a vector between scalar
+    /// bounds, so they are splatted to its width; Metal converts them.
+    fn emit_clamp(&mut self, args: &[Expression]) -> Result<String, CodegenError> {
+        let vector = args
+            .first()
+            .and_then(|value| self.expr_type(value))
+            .filter(|type_name| vector_width(type_name) > 1);
+        let (ShaderLanguage::Wgsl, Some(vector)) = (self.language, vector) else {
+            return self.emit_func_call("clamp", args);
+        };
+        let mut parts = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let part = self.emit_expr(arg)?;
+            let scalar = self.expr_type(arg).is_none_or(|type_name| vector_width(type_name) <= 1);
+            parts.push(if index > 0 && scalar {
+                format!("{}({part})", self.type_name(vector))
+            } else {
+                part
+            });
+        }
+        Ok(format!("clamp({})", parts.join(", ")))
     }
 
     fn emit_mix(&mut self, args: &[Expression]) -> Result<String, CodegenError> {
@@ -3137,6 +3161,8 @@ mod tests {
             "(let ((v (vec4 x y 1 2)) (w v.zw)) (rgba w.x w.y 0 1))",
             // Extra intrinsics.
             "(rgba (acos (clamp x -1 1)) (step 0.5 y) (sign x) 1)",
+            // A vector clamped between scalars.
+            "(let ((c (clamp (vec3 x y 2) 0 1))) (rgba c.r c.g c.b 1))",
             "(rgba (distance (vec2 x y) (vec2 0.1 0.2)) (atan x) (tan 0.3) 1)",
             "(rgba (floor-mod (- x) 0.3) (log (+ 2 y)) (asin 0.2) 1)",
             // Noise, also fed from a uniform-derived vector.

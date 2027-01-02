@@ -518,10 +518,26 @@ fn group_menu_color_row_opens_its_submenu_on_first_hover() {
         find_layout_node_by_stable_key_suffix(layout, "/track-menu-:set-color-0").is_some(),
         "hovering Color opens the palette submenu",
     );
+
+    // Hovering another row closes it: the menu's identity changes across the
+    // relayout that opened the submenu, which used to latch Color open.
+    let ungroup = find_layout_node_by_stable_key_suffix(layout, "/track-menu-:ungroup").expect("ungroup row");
+    let at = (
+        tile.rect.col + ungroup.rect.col + ungroup.rect.width * 0.5 - scroll_left,
+        tile.rect.row + ungroup.rect.row + ungroup.rect.height * 0.5 - scroll_top,
+    );
+    pointer_at(&mut editor, MouseEventKind::Moved, at);
+    let frame = eseqlisp::frame::build_tiled_render_frame_borderless(&mut editor, 180, 70);
+    let tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").unwrap();
+    let layout = tile.frame.widget_layout.as_deref().unwrap();
+    assert!(
+        find_layout_node_by_stable_key_suffix(layout, "/track-menu-:set-color-0").is_none(),
+        "hovering another row closes the palette submenu",
+    );
 }
 
 #[test]
-fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer() {
+fn mixer_height_grows_clips_anchors_meters_and_collapses_or_restores_sequencer() {
     let mut editor = full_grid_editor_for_scroll_tests();
     set_full_grid_track_count(&mut editor, 3, 16);
     editor.runtime_mut().eval_str("(eseq.seq-layout/apply-fx-layout)").unwrap();
@@ -533,7 +549,7 @@ fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer()
     let mix_tile = frame.tiles.iter().find(|t| t.frame.buffer_name == "*mixer*").expect("mixer tile");
     let compact_mix_h = mix_tile.rect.height;
     assert!(
-        (10.0..=14.0).contains(&compact_mix_h),
+        (10.0..=15.0).contains(&compact_mix_h),
         "starts at comfortable compact mixer height: {compact_mix_h}"
     );
     let compact_layout = mix_tile.frame.widget_layout.as_deref().expect("mixer layout");
@@ -571,8 +587,8 @@ fn mixer_height_grows_meters_anchors_sends_and_collapses_or_restores_sequencer()
         .expect("tall track buttons")
         .rect;
     assert!(
-        tall_meter.height > compact_meter.height + 14.0,
-        "meter height should grow with the mixer: compact={}, tall={}",
+        (tall_meter.height - compact_meter.height).abs() < 0.1,
+        "the meter section keeps its own height; the clips take the growth: compact={}, tall={}",
         compact_meter.height,
         tall_meter.height
     );

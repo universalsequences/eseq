@@ -1009,6 +1009,9 @@ fn arming_a_track_for_takes_holds_it_on_the_next_tick() {
     assert_eq!(held(&mut h), Value::Bool(false), "Pattern recording keeps the pattern");
     h.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
     h.tick();
+    assert_eq!(held(&mut h), Value::Bool(false), "arming alone, with Record off, holds nothing");
+    h.shared.recording.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.tick();
     assert_eq!(held(&mut h), Value::Bool(true));
     h.shared.record_armed.lock().unwrap()[0] = false;
     h.tick();
