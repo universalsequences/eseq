@@ -556,6 +556,7 @@ pub(crate) fn run_event_loop(
         Ok(server) => Some(server),
         Err(error) => { eprintln!("UI benchmark endpoint unavailable: {error}"); None }
     };
+    let mut live_endpoint = agent_pane::endpoint::Switch::new(backend.event_loop_waker());
     shared.sample_browser.borrow().set_waker(backend.event_loop_waker());
     // The default query was prefetched during runtime init; settle it before
     // Frame 1 so the sample browser never flashes empty and jumps layout.
@@ -701,6 +702,7 @@ pub(crate) fn run_event_loop(
                 "Failed to query samples.db browser state: {error}"
             )));
         }
+        live_endpoint.sync(&mut editor);
         agent_pane::publish(&mut editor, Some(&mut *backend), &mut frame.prev_agent_pane_generation);
         super::drag_preview::publish(&mut editor, &mut frame.prev_drag_preview_generation);
         if let Some(watcher) = lisp_hot_reload_watcher.as_mut() {

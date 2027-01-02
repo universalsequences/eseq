@@ -1920,15 +1920,18 @@
 
 ;; Lane l's selector label. Default project lanes read like the built-in
 ;; step params ("prob", "acc A"); a lane the user added to this track reads
-;; as its minted instance name ("grab 2"), qualified by the inlet only when
-;; the process carries more than one lane. Anything unnamed keeps the
-;; numbered class/inlet form.
+;; as its minted instance name ("grab 2"). A process with more than one lane
+;; names its first lane that way and qualifies the others by inlet ("grab 2
+;; trk"). Anything unnamed keeps the numbered class/inlet form.
 (def process-lane-option-label (l)
   (let ((p l.process))
     (if p.default-lane
       l.short-label
       (if (and p.roster (not (= p.instance-name "")))
-        (if (> (len p.lanes) 1) (str p.instance-name " " l.inlet) p.instance-name)
+        (let ((head (first p.lanes)))
+          (if (and (> (len p.lanes) 1) (not (= l.inlet head.inlet)))
+            (str p.instance-name " " l.inlet)
+            p.instance-name))
         (str (+ l.position 1) " " l.short-label)))))
 
 (def process-lane-options (t)
@@ -3075,10 +3078,11 @@
 ;; menu-button: typing narrows the classes and picking one adds it at once.
 
 ;; The default lane classes, in project-layer order (process.rs DEFAULT_LANES),
-;; then lane classes that are only ever added per track (length).
+;; with the lane classes that are only ever added per track (listen, length)
+;; beside their kin.
 (def lane-add-default-classes
   (list "lane-prob" "lane-reset" "lane-rand" "lane-count" "lane-acc"
-        "lane-grab" "lane-cmp" "lane-veto" "lane-roll" "lane-length"))
+        "lane-grab" "lane-listen" "lane-cmp" "lane-veto" "lane-roll" "lane-length"))
 
 ;; The default lanes read better without the `lane-` prefix every
 ;; def-process name needs.

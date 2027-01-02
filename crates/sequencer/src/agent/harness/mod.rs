@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
-pub use live::{LiveAction, LiveRequest, MixTarget, ProjectAction, RenderSection};
+pub use live::{client_key, host as live_host, LiveAction, LiveContext, LiveHost, LiveRequest, MixTarget, ProjectAction, RenderSection};
 pub use project_tools::Render;
 pub use section_tool::{SectionAnswer, SectionQuestion};
 pub use mcp_client::{McpClient, ServerHandle, ToolBackend, ToolResult};
@@ -71,8 +71,9 @@ they say \"this\", \"line 111\" or \"here\", they mean what it names. It may als
 with notes on what they did in the pane since your last turn (renamed or rejected a \
 package); take both as the current state.\n\
 \n\
-Most of your tools run against a separate, headless eseq with its own project. These read the \
-user's own window instead: `read_buffer` (any open buffer's text as on their screen, unsaved \
+Most of your tools run against a separate, headless eseq with its own project. The project \
+tools, and `track_names`, `find_sounds`, `add_sound_track`, `set_tempo`, `module_kinds` and \
+`add_module`, act on the user's own project. These read the user's own window instead: `read_buffer` (any open buffer's text as on their screen, unsaved \
 edits included), `read_patch` (an open patcher's live DGenLisp, local defmacros and unwired \
 boxes, unsaved edits included), `view_state_live` (the state a drawn view shows: which track is \
 selected, which steps are on), `look` and `what_draws_live` (an image of it, and what draws a \
@@ -193,7 +194,7 @@ impl SessionConfig {
 
     /// Where the agent's renders of the project go; emptied when a session
     /// starts, since only that session's pane lists them.
-    fn renders_dir(&self) -> PathBuf {
+    pub fn renders_dir(&self) -> PathBuf {
         self.conversations_dir.with_file_name("renders")
     }
 }
@@ -223,19 +224,31 @@ struct Shared {
     notes: Mutex<Vec<String>>,
     /// This conversation's folder, named when its first turn starts.
     conversation: Mutex<Option<PathBuf>>,
-    /// `try` calls waiting for the UI thread.
-    live: Mutex<Vec<LiveRequest>>,
-    /// The mixes the agent rendered this conversation, oldest first.
-    renders: Mutex<Vec<Render>>,
-    /// What the agent changed in the mix this conversation, net.
-    mix_changes: Mutex<mix_changes::MixChanges>,
-    /// How far the user lets the agent reach into the project: one of
-    /// [`project_tools::REACHES`].
-    reach: Mutex<String>,
     /// The section the agent is asking the user to pick, while it waits.
     question: Mutex<Option<SectionQuestion>>,
     /// The user's answer to the question with this id.
     answer: Mutex<Option<(u64, SectionAnswer)>>,
+    /// The names of the running app's Lisp agent tools, as listed when the
+    /// tools started: calls to them go to the app.
+    app_lisp_tools: Mutex<Vec<String>>,
+}
+
+impl LiveContext for Shared {
+    fn host(&self) -> &LiveHost {
+        live::host()
+    }
+
+    fn cancel(&self) -> &AtomicBool {
+        &self.cancel
+    }
+
+    fn renders_dir(&self) -> PathBuf {
+        self.config.renders_dir()
+    }
+
+    fn changed(&self) {
+        lock(&self.transcript).touch();
+    }
 }
 
 impl Shared {
@@ -272,12 +285,9 @@ impl AgentSession {
                 choice: Mutex::new(choice),
                 notes: Mutex::new(Vec::new()),
                 conversation: Mutex::new(None),
-                live: Mutex::new(Vec::new()),
-                renders: Mutex::new(Vec::new()),
-                mix_changes: Mutex::new(mix_changes::MixChanges::default()),
-                reach: Mutex::new(project_tools::DEFAULT_REACH.to_string()),
                 question: Mutex::new(None),
                 answer: Mutex::new(None),
+                app_lisp_tools: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -319,8 +329,9 @@ impl AgentSession {
         lock(&self.shared.history).clear();
         lock(&self.shared.workspace).clear();
         lock(&self.shared.notes).clear();
-        lock(&self.shared.renders).clear();
-        lock(&self.shared.mix_changes).clear();
+        lock(&live::host().renders).clear();
+        lock(&live::host().mix_changes).clear();
+        live::host().clear_outside_changes();
         *lock(&self.shared.conversation) = None;
         let (generation, shape) = (transcript.generation + 1, transcript.shape + 1);
         // The composer's images wait for the next message, as its text does.
@@ -363,7 +374,7 @@ impl AgentSession {
 
     /// How far the agent may reach into the project.
     pub fn reach(&self) -> String {
-        lock(&self.shared.reach).clone()
+        lock(&live::host().reach).clone()
     }
 
     /// Let the agent reach this far (one of [`project_tools::REACHES`]),
@@ -372,7 +383,7 @@ impl AgentSession {
         if !project_tools::REACHES.contains(&reach) {
             return Err(format!("Unknown reach {reach}."));
         }
-        *lock(&self.shared.reach) = reach.to_string();
+        *lock(&live::host().reach) = reach.to_string();
         self.touch();
         Ok(())
     }
@@ -394,20 +405,12 @@ impl AgentSession {
 
     /// What the agent changed in the user's mix this conversation, net.
     pub fn mix_changes(&self) -> Vec<mix_changes::MixChange> {
-        // Grouped by channel, channels in the order first touched.
-        let changes = lock(&self.shared.mix_changes).list().to_vec();
-        let mut channels: Vec<&str> = Vec::new();
-        for change in &changes {
-            if !channels.contains(&change.channel.as_str()) {
-                channels.push(&change.channel);
-            }
-        }
-        channels.iter().flat_map(|channel| changes.iter().filter(move |change| change.channel == *channel).cloned()).collect()
+        lock(&live::host().mix_changes).grouped()
     }
 
     /// The mixes the agent rendered this conversation, oldest first.
     pub fn renders(&self) -> Vec<Render> {
-        lock(&self.shared.renders).clone()
+        lock(&live::host().renders).clone()
     }
 
     /// The section the agent is waiting for the user to pick, if any.
@@ -421,14 +424,14 @@ impl AgentSession {
     pub fn show_mix_demo(&self, path: &Path) -> Result<(), String> {
         let question = section_tool::question_for(path, "Which part of the reference should the mix match?")?;
         *lock(&self.shared.question) = Some(question);
-        let mut renders = lock(&self.shared.renders);
+        let mut renders = lock(&live::host().renders);
         renders.clear();
         renders.push(Render { label: "before".to_string(), wav: path.to_path_buf(), integrated_lufs: -14.2 });
         renders.push(Render { label: "after EQ".to_string(), wav: path.to_path_buf(), integrated_lufs: -14.6 });
         drop(renders);
         {
             use serde_json::json;
-            let mut changes = lock(&self.shared.mix_changes);
+            let mut changes = lock(&live::host().mix_changes);
             changes.clear();
             let set = |name: &str, unit: &str, was: serde_json::Value, value: serde_json::Value| json!({ "name": name, "unit": unit, "was": was, "value": value });
             changes.record(
@@ -463,11 +466,11 @@ impl AgentSession {
         use serde_json::json;
         let bypass = |on: bool| json!({ "on": "bus 4 (hero kit)", "effect": "vulf-core-study", "set": [{ "name": "enabled", "was": on, "value": !on }] });
         let input = json!({ "bus": 4, "slot": 1 });
-        let mut changes = lock(&self.shared.mix_changes);
+        let mut changes = lock(&live::host().mix_changes);
         match step {
             0 => {
                 changes.clear();
-                let mut renders = lock(&self.shared.renders);
+                let mut renders = lock(&live::host().renders);
                 renders.clear();
                 renders.push(Render { label: "before".to_string(), wav: path.to_path_buf(), integrated_lufs: -21.9 });
                 renders.push(Render { label: "ssl bypassed (test)".to_string(), wav: path.to_path_buf(), integrated_lufs: -31.6 });
@@ -504,12 +507,6 @@ impl AgentSession {
         };
         *lock(&self.shared.answer) = Some((id, answer));
         true
-    }
-
-    /// The `try` calls waiting for the app, for the UI thread to run and
-    /// answer.
-    pub fn take_live_requests(&self) -> Vec<LiveRequest> {
-        std::mem::take(&mut *lock(&self.shared.live))
     }
 
     /// Tell the agent, with its next message, what the user did in the pane,
@@ -724,6 +721,22 @@ fn take_turn(shared: &Shared, text: &str, images: &[PathBuf]) -> Result<(), Stri
     result
 }
 
+/// Make live or project tool call `name` on the running app for `context`
+/// and wait for its answer; None when `name` is neither kind of tool.
+pub fn call_live_tool(context: &dyn LiveContext, name: &str, input: &Value) -> Option<ToolResult> {
+    if live::is_live_tool(name) {
+        Some(live::call(context, name, input))
+    } else if project_tools::is_project_tool(name) {
+        Some(project_tools::call(context, name, input))
+    } else if name == project_tools::SNAPSHOT_TOOL {
+        Some(project_tools::snapshot(context, input))
+    } else if name == live::LISP_TOOLS_TOOL {
+        Some(live::ask_as(context.host(), context.cancel(), context.client(), LiveAction::LispTools))
+    } else {
+        None
+    }
+}
+
 /// The tool server, noting each package before a tool writes it and
 /// publishing what changed after.
 struct Tracking<'a> {
@@ -734,6 +747,23 @@ struct Tracking<'a> {
 impl ToolBackend for Tracking<'_> {
     fn tools(&mut self) -> Result<Vec<Value>, String> {
         let mut tools = self.tools.tools()?;
+        // The running app's Lisp tools act on the user's project: they take
+        // the place of the headless session's tools of the same names. An
+        // app that does not answer leaves the headless ones.
+        // A process with no app serving the host (a bench) is not asked.
+        let app_lisp = if live::host().served() {
+            live::lisp_tools(self.shared).unwrap_or_else(|why| {
+                let notice = format!("The app did not list its own tools ({why}) so `find_sounds` and the like act on the headless project this session.");
+                lock(&self.shared.transcript).push(Entry::Notice(notice));
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let names: Vec<String> = app_lisp.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect();
+        tools.retain(|tool| !tool["name"].as_str().is_some_and(|name| names.iter().any(|known| known == name)));
+        tools.extend(app_lisp);
+        *lock(&self.shared.app_lisp_tools) = names;
         tools.extend(live::tools());
         tools.extend(audio_tools::tools());
         tools.extend(section_tool::tools());
@@ -743,7 +773,7 @@ impl ToolBackend for Tracking<'_> {
 
     fn call(&mut self, name: &str, input: &Value) -> ToolResult {
         if live::is_live_tool(name) {
-            return live::call(&self.shared.live, &self.shared.cancel, name, input);
+            return live::call(self.shared, name, input);
         }
         if audio_tools::is_audio_tool(name) {
             return audio_tools::call(name, input);
@@ -753,6 +783,9 @@ impl ToolBackend for Tracking<'_> {
         }
         if project_tools::is_project_tool(name) {
             return project_tools::call(self.shared, name, input);
+        }
+        if lock(&self.shared.app_lisp_tools).iter().any(|known| known == name) {
+            return live::call_lisp_tool(self.shared, name, input);
         }
         let module = input["module"].as_str().filter(|_| WRITE_TOOLS.contains(&name));
         if let Some(module) = module {

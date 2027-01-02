@@ -21,10 +21,9 @@ use sequencer::agent::forms;
 use sequencer::agent::protocol::ToolSpec;
 
 use super::super::capture::HeadlessSession;
+use crate::agent_pane::lisp_tools::{input_schema, json_to_value, lisp_spec, squash, Param, REGISTRY_MODULE};
 use super::stdio::capture_output;
 
-/// The Lisp module that holds the tool registry.
-const REGISTRY_MODULE: &str = "eseq.agent-tools";
 const DEFAULT_CAPTURE_SIZE: (u32, u32) = (1600, 900);
 /// Longest captured log returned with a result; the head is kept, where
 /// the first error is.
@@ -67,7 +66,6 @@ impl ToolOutput {
 }
 
 /// One parameter: name, JSON Schema type, description, required.
-type Param<'a> = (&'a str, &'a str, &'a str, bool);
 
 struct HostTool {
     name: &'static str,
@@ -1112,61 +1110,6 @@ fn lisp_tool_specs(session: &mut HeadlessSession) -> Vec<ToolSpec> {
     specs.iter().filter_map(|spec| lisp_spec(&spec.borrow())).collect()
 }
 
-/// `(dict :name "x" :doc "…" :params ((name :string "doc") (n :number "doc" :optional true)))`
-/// as a tool spec.
-fn lisp_spec(spec: &Value) -> Option<ToolSpec> {
-    let Value::Map(map) = spec else { return None };
-    let field = |key: &str| map.get(key).map(|cell| cell.borrow().clone());
-    let Some(Value::String(name)) = field("name") else { return None };
-    let doc = match field("doc") {
-        Some(Value::String(doc)) => doc,
-        _ => String::new(),
-    };
-    let mut params: Vec<(String, &str, String, bool)> = Vec::new();
-    if let Some(Value::List(list)) = field("params") {
-        for param in list {
-            let Value::List(parts) = &*param.borrow() else { continue };
-            let parts: Vec<Value> = parts.iter().map(|part| part.borrow().clone()).collect();
-            let Some(Value::Symbol(pname) | Value::String(pname)) = parts.first().cloned() else { continue };
-            let kind = match parts.get(1) {
-                Some(Value::Keyword(kind)) => match kind.trim_start_matches(':') {
-                    "number" => "number",
-                    "integer" => "integer",
-                    "bool" | "boolean" => "boolean",
-                    _ => "string",
-                },
-                _ => "string",
-            };
-            let pdoc = match parts.get(2) {
-                Some(Value::String(doc)) => doc.clone(),
-                _ => String::new(),
-            };
-            let optional = parts.windows(2).any(|pair| {
-                matches!(&pair[0], Value::Keyword(key) if key.trim_start_matches(':') == "optional")
-                    && !matches!(pair[1], Value::Nil | Value::Bool(false))
-            });
-            params.push((pname, kind, pdoc, !optional));
-        }
-    }
-    Some(ToolSpec {
-        name,
-        description: squash(&doc),
-        input_schema: input_schema(params.iter().map(|(n, k, d, r)| (n.as_str(), *k, d.as_str(), *r))),
-    })
-}
-
-fn input_schema<'a>(params: impl Iterator<Item = Param<'a>>) -> Json {
-    let mut properties = serde_json::Map::new();
-    let mut required = Vec::new();
-    for (name, kind, doc, needed) in params {
-        properties.insert(name.to_string(), json!({ "type": kind, "description": doc }));
-        if needed {
-            required.push(name.to_string());
-        }
-    }
-    json!({ "type": "object", "properties": properties, "required": required })
-}
-
 fn call_lisp_tool(session: &mut HeadlessSession, name: &str, args: &Json) -> ToolOutput {
     let (result, log) = capture_output(|| {
         let runtime = session.editor.runtime_mut();
@@ -1196,21 +1139,6 @@ fn call_lisp_tool(session: &mut HeadlessSession, name: &str, args: &Json) -> Too
     }
 }
 
-/// JSON arguments as Lisp data: objects become maps keyed like `(dict :k v)`.
-fn json_to_value(json: &Json) -> Value {
-    let cell = |value| Rc::new(RefCell::new(value));
-    match json {
-        Json::Null => Value::Nil,
-        Json::Bool(value) => Value::Bool(*value),
-        Json::Number(number) => Value::Number(number.as_f64().unwrap_or(0.0)),
-        Json::String(text) => Value::String(text.clone()),
-        Json::Array(items) => Value::List(items.iter().map(|item| cell(json_to_value(item))).collect()),
-        Json::Object(entries) => Value::Map(
-            entries.iter().map(|(key, value)| (key.clone(), cell(json_to_value(value)))).collect::<HashMap<_, _>>(),
-        ),
-    }
-}
-
 /// `text`, then the log the call printed, if any (bounded).
 fn with_log(text: String, log: &str) -> String {
     // The renderer announces shader reloads; they are not about the call.
@@ -1229,10 +1157,6 @@ fn with_log(text: String, log: &str) -> String {
 }
 
 /// Descriptions are written wrapped in source; send them as one paragraph.
-fn squash(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 
 /// `dgen_docs`: the DGen API catalog's entries for each query.
 fn dgen_docs(query: &str, limit: usize) -> Result<ToolOutput, String> {
@@ -1320,42 +1244,11 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&module).unwrap(), "new");
     }
 
-    fn eval(runtime: &mut eseqlisp::Runtime, code: &str) -> Value {
-        runtime.eval_str(code).unwrap().unwrap_or(Value::Nil)
-    }
-
     #[test]
-    fn a_lisp_tool_spec_becomes_a_tool_with_required_and_optional_params() {
-        let mut runtime = eseqlisp::Runtime::new();
-        let spec = eval(
-            &mut runtime,
-            "(dict :name \"rings\" :doc \"Ring lengths.\" \
-               :params '((count :integer \"How many\") (label :string \"Name\" :optional true) (on :bool \"Lit\")))",
-        );
-        let spec = lisp_spec(&spec).unwrap();
-        assert_eq!((spec.name.as_str(), spec.description.as_str()), ("rings", "Ring lengths."));
-        assert_eq!(
-            spec.input_schema,
-            json!({
-                "type": "object",
-                "properties": {
-                    "count": { "type": "integer", "description": "How many" },
-                    "label": { "type": "string", "description": "Name" },
-                    "on": { "type": "boolean", "description": "Lit" },
-                },
-                "required": ["count", "on"],
-            })
-        );
-        assert!(lisp_spec(&eval(&mut runtime, "(dict :doc \"no name\")")).is_none());
-    }
-
-    #[test]
-    fn json_arguments_read_in_lisp_like_a_dict() {
-        let mut runtime = eseqlisp::Runtime::new();
-        let args = json_to_value(&json!({ "bars": 2, "name": "kick", "steps": [1, 0], "on": true }));
-        eval(&mut runtime, "(def read-args (args) (list args.bars (get args :name) (nth args.steps 1) args.on))");
-        let read = runtime.invoke_global("read-args", vec![args]).unwrap().unwrap();
-        assert_eq!(runtime.format_value(&read), "(2 \"kick\" 0 true)");
+    fn every_host_tool_name_is_kept_from_the_apps_lisp_tools() {
+        let reserved = sequencer::agent::harness::live::HEADLESS_HOST_TOOLS;
+        let host: Vec<&str> = HOST_TOOLS.iter().map(|tool| tool.name).collect();
+        assert_eq!(host, reserved, "keep HEADLESS_HOST_TOOLS in step with HOST_TOOLS");
     }
 
     #[test]

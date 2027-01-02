@@ -368,7 +368,12 @@ impl AppPaths {
     /// Mutable, machine-managed user data.
     pub fn user_data_root(&self) -> PathBuf {
         match self {
-            AppPaths::Dev { workspace_root, .. } => workspace_root.join(".local"),
+            // ESEQ_DEV_DATA_ROOT lets a second dev instance keep its own
+            // library, e.g. to try a library move between two windows.
+            AppPaths::Dev { workspace_root, .. } => std::env::var_os("ESEQ_DEV_DATA_ROOT")
+                .filter(|root| !root.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| workspace_root.join(".local")),
             AppPaths::Release {
                 application_support, ..
             } => application_support.clone(),

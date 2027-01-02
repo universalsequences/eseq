@@ -2731,6 +2731,19 @@ fragment float4 live_spectrogram_frag(
         /// Draws a widget whose shader reads the frame time: its pixels
         /// change every frame though the run does not.
         animates: bool,
+        /// Live spectrograms the run draws, each with the stamp of the data
+        /// it last drew: new audio data changes its pixels though the run
+        /// does not.
+        spectrograms: Vec<(String, (u64, u32))>,
+    }
+
+    /// What a live spectrogram's pixels depend on besides its primitive: the
+    /// published frame's revision and the waterfall's scroll phase.
+    fn live_spectrogram_stamp(data_key: &str) -> (u64, u32) {
+        (
+            live_audio::spectrogram_frame(data_key).map_or(u64::MAX, |frame| frame.revision),
+            live_audio::spectrogram_scroll_phase(data_key).to_bits(),
+        )
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2763,11 +2776,20 @@ fragment float4 live_spectrogram_frag(
     impl RetainedTilePrimitives {
         fn scan_run_metadata(
             primitives: &[widget_render::GpuPrimitive],
-        ) -> (Vec<usize>, Vec<(usize, Option<Rect>)>, bool) {
+        ) -> (Vec<usize>, Vec<(usize, Option<Rect>)>, bool, Vec<(String, (u64, u32))>) {
             let mut unsupported = Vec::new();
             let mut clips = Vec::new();
             let mut animates = false;
+            let mut spectrograms = Vec::new();
             for (offset, primitive) in primitives.iter().enumerate() {
+                if let widget_render::GpuPrimitive::LiveSpectrogram(spectrogram) =
+                    widget_render::innermost_primitive(primitive)
+                {
+                    spectrograms.push((
+                        spectrogram.data_key.clone(),
+                        live_spectrogram_stamp(&spectrogram.data_key),
+                    ));
+                }
                 if let widget_render::GpuPrimitive::WidgetInstance { widget_type, .. } =
                     widget_render::innermost_primitive(primitive)
                 {
@@ -2787,7 +2809,7 @@ fragment float4 live_spectrogram_frag(
                     _ => {}
                 }
             }
-            (unsupported, clips, animates)
+            (unsupported, clips, animates, spectrograms)
         }
 
         fn update(
@@ -2855,7 +2877,7 @@ fragment float4 live_spectrogram_frag(
                         old.fill_extra_cols = fill_extra_cols;
                         old.layout_width = layout_width;
                     } else {
-                        let (unsupported, clips, animates) = Self::scan_run_metadata(&run.primitives);
+                        let (unsupported, clips, animates, spectrograms) = Self::scan_run_metadata(&run.primitives);
                         let start = old.primitive_start;
                         *old = OffsetGpuPrimitiveRun {
                             scene_id,
@@ -2867,12 +2889,13 @@ fragment float4 live_spectrogram_frag(
                             unsupported,
                             clips,
                             animates,
+                            spectrograms,
                         };
                     }
                 } else {
                     let start = self.total_primitives;
                     let len = run.primitives.len();
-                    let (unsupported, clips, animates) = Self::scan_run_metadata(&run.primitives);
+                    let (unsupported, clips, animates, spectrograms) = Self::scan_run_metadata(&run.primitives);
                     self.run_indices.resize(start + len, index);
                     self.total_primitives = start + len;
                     self.runs.push(OffsetGpuPrimitiveRun {
@@ -2885,19 +2908,38 @@ fragment float4 live_spectrogram_frag(
                         unsupported,
                         clips,
                         animates,
+                        spectrograms,
                     });
                 }
             }
-            if same_runs {
-                for run in self.runs.iter().filter(|run| run.animates) {
-                    changed.push(ChangedRun {
-                        primitives: std::rc::Rc::clone(&run.source.primitives),
-                        translation: run.translation,
-                        layout_width: run.layout_width,
-                        fill_extra_cols: run.fill_extra_cols,
-                        clips_changed: false,
-                    });
+            // Stamps are refreshed even when the runs were reshaped: that
+            // frame is redrawn in full and shows the current data.
+            for run in &mut self.runs {
+                let mut fresh: Vec<&str> = Vec::new();
+                for (data_key, stamp) in &mut run.spectrograms {
+                    let now = live_spectrogram_stamp(data_key);
+                    if std::mem::replace(stamp, now) != now { fresh.push(data_key); }
                 }
+                if !(same_runs && (run.animates || !fresh.is_empty())) { continue; }
+                // Only the spectrograms with new data are damaged, not the
+                // run: a patcher's run holds cables, which have no bounds
+                // and would redraw the whole window for every slice.
+                let primitives = if run.animates {
+                    std::rc::Rc::clone(&run.source.primitives)
+                } else {
+                    std::rc::Rc::new(run.source.primitives.iter().filter(|primitive| matches!(
+                        widget_render::innermost_primitive(primitive),
+                        widget_render::GpuPrimitive::LiveSpectrogram(spectrogram)
+                            if fresh.contains(&spectrogram.data_key.as_str())
+                    )).cloned().collect())
+                };
+                changed.push(ChangedRun {
+                    primitives,
+                    translation: run.translation,
+                    layout_width: run.layout_width,
+                    fill_extra_cols: run.fill_extra_cols,
+                    clips_changed: false,
+                });
             }
             same_runs
         }
@@ -12804,6 +12846,68 @@ tab_icon_glyphs.push((widget, glyph));
     mod native_host_probe;
     #[cfg(feature = "capture-harness")]
     pub use native_host_probe::run as run_native_host_probe;
+
+    #[cfg(test)]
+    mod live_spectrogram_damage_tests {
+        use super::*;
+
+        fn publish(key: &str, revision: u64) {
+            live_audio::publish_spectrogram_frame(key, live_audio::SpectrogramFrame {
+                revision, bins: 2, time_slices: 1, write_head: 0, sample_rate: 48_000.0,
+                waterfall: Arc::new(vec![0.0; 2]), smoothed: Arc::new(vec![0.0; 2]),
+            });
+        }
+
+        /// New audio data repaints no run, so the run that draws the
+        /// spectrum has to be reported as damaged on its own: otherwise the
+        /// EQ's spectrum stands still until the periodic full redraw.
+        #[test]
+        fn new_spectrogram_data_damages_the_run_that_draws_it() {
+            let key = "test:live-spectrogram-damage";
+            let color = Color::rgba(0.0, 0.0, 0.0, 1.0);
+            // As in a patcher node or the EQ editor: the spectrogram shares
+            // its run with other primitives.
+            let primitives = std::rc::Rc::new(vec![
+                widget_render::GpuPrimitive::Rect(widget_render::GpuRectPrimitive {
+                    rect: Rect { col: 0.0, row: 0.0, width: 40.0, height: 12.0 }, color,
+                }),
+                widget_render::GpuPrimitive::ZLayer {
+                    z_index: 1,
+                    primitive: Box::new(widget_render::GpuPrimitive::LiveSpectrogram(
+                        widget_render::GpuLiveSpectrogramPrimitive {
+                            rect: Rect { col: 1.0, row: 2.0, width: 30.0, height: 8.0 },
+                            data_key: key.to_string(), mode: 1, freq_scale: 0, min_hz: 20.0, max_hz: 20_000.0,
+                            min_color: color, mid_color: color, max_color: color,
+                            eq_line_color: color, eq_fill_color: color, background_color: color,
+                        },
+                    )),
+                },
+            ]);
+            let runs = || vec![widget_render::retained_scene::PreparedRun {
+                widget_id: 7, ordinal: 0, revision: 1,
+                primitives: std::rc::Rc::clone(&primitives), translation: [0.0, 0.0],
+            }];
+            let mut retained = RetainedTilePrimitives::default();
+            let update = |retained: &mut RetainedTilePrimitives| {
+                let mut changed = Vec::new();
+                retained.update(0, runs(), [0.0, 0.0], 40.0, 0.0, &mut changed);
+                // Only the spectrogram is damaged, not the rest of its run.
+                assert!(changed.iter().all(|run| run.primitives.len() == 1));
+                changed.len()
+            };
+
+            publish(key, 1);
+            update(&mut retained);
+            assert_eq!(update(&mut retained), 0, "unchanged data must not damage the run");
+
+            publish(key, 2);
+            assert_eq!(update(&mut retained), 1, "a new frame must damage the run");
+            assert_eq!(update(&mut retained), 0, "the new frame is drawn once");
+
+            live_audio::set_spectrogram_scroll_phase(key, 0.5);
+            assert_eq!(update(&mut retained), 1, "a scrolled waterfall must damage the run");
+        }
+    }
 
     #[cfg(test)]
     mod input_queue_tests {

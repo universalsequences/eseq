@@ -946,7 +946,7 @@ pub(in crate::lisp_host) fn register_process_natives(
         runtime.register_native_with_docs(
             "track",
             "(track index :param [:steps-ago n | :trigs-ago n | :pattern | :output])",
-            "Construct a track read source: the previous-tick resolved value (optionally n steps or trigs back), or with :pattern the authored value on the step the track is currently on, visible the same tick. :note, :note+b (that note plus the source bar's transpose, the Cirklon 'nte+B') and :chord (a list of the step's chord notes, or its single note) are only readable as :pattern. :chord and :key are also readable as :output: what the track's instrument is actually sounding, whatever drove it (steps, graph nodes, processes), after MIDI FX and fit-to-scale — :chord the pitches whose gate spans now (else the newest onset's, held), lowest first; :key the pitch classes sounded over the last four bars. Nil until the track has sounded.",
+            "Construct a track read source: the previous-tick resolved value (optionally n steps or trigs back), with :pattern the authored value on the step the track is currently on, or with :output what the track actually plays. :output reads follow the notes the track's instrument is sent, whatever drove them (steps, lanes, graph nodes, neural sequencers), after its lanes, MIDI FX and fit-to-scale and before scene transpose, and they keep working while the track is muted: :note the newest note's lowest pitch in semitones from the track root (its accumulators and bar transpose included, so :note+b is the same), :velocity, :pan and the other step values as that note played, :duration its length in the reading track's steps, :onset 1 when a note started during the reader's current step else 0, :chord the pitches whose gate spans now (else the newest onset's, held), lowest first, and :key the pitch classes sounded over the last four bars. A note a step plays is heard from that step's boundary, the same tick, even when groove or delay sounds it later. Every :output read holds the last note through the track's silent steps and is nil until the track has played. :note, :note+b and :chord are also readable as :pattern.",
             move |args, _ctx| {
                 if args.len() != 2 && args.len() != 3 && args.len() != 4 {
                     return Err(
@@ -962,10 +962,13 @@ pub(in crate::lisp_host) fn register_process_natives(
                 if args.len() == 3 {
                     let mode = process_symbol_name(&args[2])?;
                     if mode == "output" {
-                        if !matches!(param.as_str(), "chord" | "key") {
-                            return Err(format!(
-                                "track :{param} is not readable as :output; use :chord or :key"
-                            ));
+                        if !matches!(
+                            param.as_str(),
+                            "chord" | "key" | "note" | "note+b" | "onset" | "gate" | "length"
+                        ) {
+                            parse_step_param_arg(&[EValue::Keyword(param.clone())], 0).map_err(
+                                |_| format!("track :{param} is not readable as :output"),
+                            )?;
                         }
                         return Ok(process_map([
                             ("kind", EValue::Keyword("track-read".to_string())),
@@ -1590,6 +1593,58 @@ pub(in crate::lisp_host) fn register_process_natives(
                         .transpose()?;
                     let param_name = string_field("param")?;
                     if mode.as_deref() == Some("output") {
+                        // What the track plays, never its pattern: the newest
+                        // note it sent its instrument up to this tick,
+                        // whatever drove it (steps, lanes, graph nodes,
+                        // neural sequencers), held through its silent steps.
+                        if !matches!(param_name.as_str(), "chord" | "key") {
+                            // A step lane listening to its own track hears
+                            // nothing: this step has not played yet, and the
+                            // Cirklon's grab from its own track changes
+                            // nothing either.
+                            let from_step = match &ctx.event {
+                                Some(EValue::Map(map)) => !map.contains_key("origin"),
+                                _ => true,
+                            };
+                            if from_step
+                                && ctx.step_context.as_ref().is_some_and(|step| step.track == track)
+                            {
+                                return Ok(EValue::Nil);
+                            }
+                            let Some(played) = ctx
+                                .reads
+                                .tracks
+                                .get(track)
+                                .and_then(|track| track.output_played)
+                            else {
+                                return Ok(EValue::Nil);
+                            };
+                            let step_beats = ctx
+                                .step_context
+                                .as_ref()
+                                .map(|step| f64::from(step.step_beats))
+                                .unwrap_or(0.0);
+                            return Ok(EValue::Number(match param_name.as_str() {
+                                // A played note already carries its bar
+                                // transpose, so nte and nte+B are one value.
+                                "note" | "note+b" => f64::from(played.note),
+                                "onset" | "gate" => {
+                                    if played.started_within(ctx.beat, step_beats) {
+                                        1.0
+                                    } else {
+                                        0.0
+                                    }
+                                }
+                                "duration" | "dur" | "length" => {
+                                    f64::from(played.duration_in_steps(step_beats))
+                                }
+                                _ => {
+                                    let param =
+                                        parse_step_param_arg(&[EValue::Keyword(param_name)], 0)?;
+                                    f64::from(played.values[param.index()])
+                                }
+                            }));
+                        }
                         let Some(track) = ctx
                             .reads
                             .tracks

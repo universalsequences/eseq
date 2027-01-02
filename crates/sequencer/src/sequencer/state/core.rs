@@ -1103,6 +1103,17 @@ pub struct TrackOutputEvent {
     pub velocity: f32,
     /// What the instrument sounds, for `(read (track n :chord :output))`.
     pub harmony: TrackOutputPitches,
+    /// Every step value the trigger played with, indexed by `StepParam`
+    /// (resolved: after the track's lanes, accumulators and MIDI FX), for
+    /// `(read (track n :velocity :output))` and the other played-value reads.
+    pub values: [f32; crate::sequencer::NUM_PARAMS],
+    /// The straight step boundary (transport beats) of the step trigger that
+    /// played this, when a step played it. Groove and per-step delay can put
+    /// `beat` after the boundary; a listener running on the same boundary
+    /// still hears the note (docs/manual/process-lanes.md, "Listening to
+    /// another track"). `None` for graph, neural, generator and process
+    /// emissions, which are heard from `beat`.
+    pub step_beat: Option<f64>,
 }
 
 /// The pitches one enqueued trigger sounds (semitones from the track root,
@@ -1112,6 +1123,9 @@ pub struct TrackOutputEvent {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TrackOutputPitches {
     pub end_beat: f64,
+    /// Length of one of the playing track's steps in beats, so a listener
+    /// can measure the note's duration in its own steps.
+    pub step_beats: f64,
     pub count: usize,
     pub pitches: [f32; crate::audio::MAX_VOICES],
 }
