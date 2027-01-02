@@ -16,7 +16,8 @@ use wgpu::util::DeviceExt;
 
 use crate::capture_scenes::{
     glyph_atlas_pixels, image_pixels, image_vertices, live_spectrogram_instances,
-    patch_cable_instances, sha256_hex, spectrogram_smoothed, spectrogram_waterfall, text_vertices,
+    patch_cable_instances, proportional_text_vertices, sha256_hex, spectrogram_smoothed,
+    spectrogram_waterfall, text_vertices,
     waveform_buckets, waveform_instance, wavetable_bank, wavetable_instance,
     widget_instances_for_scene, widget_scene_shader,
 };
@@ -345,7 +346,11 @@ impl CaptureRenderer {
         let spectrogram_pipelines =
             pipelines::live_spectrogram_pipelines(&self.device, &storage2, FORMAT);
 
-        let text_vertices = text_vertices();
+        let text_vertices = if scene == "proportional-text" {
+            proportional_text_vertices()
+        } else {
+            text_vertices()
+        };
         let text_buffer = self.instance_buffer(&text_vertices);
         let image_verts = image_vertices();
         let image_buffer = self.instance_buffer(&image_verts);

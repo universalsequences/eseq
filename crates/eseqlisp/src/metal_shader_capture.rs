@@ -36,7 +36,7 @@ use objc2_metal::{
 
 use crate::capture_scenes::{
     HEIGHT, SCENES, WIDTH, glyph_atlas_pixels, image_pixels, image_vertices,
-    live_spectrogram_instances, patch_cable_instances, sha256_hex, spectrogram_smoothed,
+    live_spectrogram_instances, patch_cable_instances, proportional_text_vertices, sha256_hex, spectrogram_smoothed,
     spectrogram_waterfall, text_vertices, waveform_buckets, waveform_instance, wavetable_bank,
     wavetable_instance, widget_instances_for_scene, widget_scene_shader,
 };
@@ -339,7 +339,11 @@ impl MetalCaptureRenderer {
         unsafe {
             match scene {
                 "text" | "proportional-text" => {
-                    let vertices = text_vertices();
+                    let vertices = if scene == "text" {
+                        text_vertices()
+                    } else {
+                        proportional_text_vertices()
+                    };
                     let buffer = self.buffer(&vertices)?;
                     let atlas =
                         self.texture(64, 64, MTLPixelFormat::R8Unorm, 1, &glyph_atlas_pixels())?;
