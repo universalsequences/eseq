@@ -297,6 +297,7 @@ const WARP_BPM_MAX: f32 = 400.0;
 pub const WARP_MODE_BEATS: i32 = 0;
 pub const WARP_MODE_COMPLEX: i32 = 1;
 pub const WARP_MODE_REPITCH: i32 = 2;
+pub const WARP_MODE_COMPLEX_PRO: i32 = 3;
 // Beats-mode tail fill when the segment runs out of natural content before
 // the next boundary is due (project slower than sample).
 pub const SEG_LOOP_OFF: i32 = crate::instruments::beats_warp::FILL_OFF;
@@ -1283,7 +1284,10 @@ unsafe fn sampler_process_segment(
     // only consulted for Preserve=Transients boundary snapping, so warp no
     // longer requires analysis to have finished.
     let warp_beats = warp_enabled && warp_mode == WARP_MODE_BEATS;
-    let warp_complex = warp_enabled && warp_mode == WARP_MODE_COMPLEX && !complex_ptr.is_null();
+    let warp_complex = warp_enabled
+        && (warp_mode == WARP_MODE_COMPLEX || warp_mode == WARP_MODE_COMPLEX_PRO)
+        && !complex_ptr.is_null();
+    let warp_complex_pro = warp_enabled && warp_mode == WARP_MODE_COMPLEX_PRO;
     let warp_active = warp_beats || warp_complex;
     let warp_repitch = warp_enabled && !warp_active;
     let reverse = reverse_param && !warp_active;
@@ -1369,6 +1373,7 @@ unsafe fn sampler_process_segment(
         ),
         pitch_ratio: rate_smooth.max(0.01),
         region_loop: loop_mode == 2 || loop_mode == 3,
+        formant_preserve: warp_complex_pro,
     };
     let read_complex_src = |pos: f64| -> (f32, f32) {
         let src_pos = if reverse_param {

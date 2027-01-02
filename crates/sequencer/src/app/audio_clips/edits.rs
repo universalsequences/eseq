@@ -79,7 +79,7 @@ pub fn effective_slice_duration_seconds(
     let canvas_bpm = canvas_bpm.clamp(20.0, 400.0);
     match warp_mode {
         SliceWarpMode::Off => raw_sec / pitch_speed,
-        SliceWarpMode::Beats | SliceWarpMode::Complex => {
+        SliceWarpMode::Beats | SliceWarpMode::Complex | SliceWarpMode::ComplexPro => {
             let src_bpm = slice_bpm.map_or(canvas_bpm, f64::from).clamp(20.0, 400.0);
             raw_sec * (src_bpm / canvas_bpm)
         }
@@ -419,7 +419,8 @@ pub fn render_warp_offline_cancellable(
                 out[i * 2 + 1] = ticked.right;
             }
         }
-        WarpMode::Complex => {
+        WarpMode::Complex | WarpMode::ComplexPro => {
+            let formant_preserve = warp.mode == WarpMode::ComplexPro;
             let mut complex = ComplexWarp::new();
             let first_bpm = map.bpm_at(start_beat, src_rate);
             let first_ratio = (render_bpm / first_bpm).clamp(0.05, 16.0) as f32;
@@ -444,6 +445,7 @@ pub fn render_warp_offline_cancellable(
                 ratio_coeff,
                 pitch_ratio: speed as f32,
                 region_loop: false,
+                formant_preserve,
             };
             let source_at_frame = |frame_f: f64| -> f64 {
                 let b = start_beat + frame_f / out_fpb;
@@ -469,6 +471,7 @@ pub fn render_warp_offline_cancellable(
                     ratio_coeff,
                     pitch_ratio: speed as f32,
                     region_loop: false,
+                    formant_preserve,
                 };
                 let ticked = complex.tick_mapped(&block, expected, &|d| source_at_frame(i_f + d), &read_bounded);
                 out[i * 2] = ticked.left;
@@ -855,7 +858,7 @@ fn prepare_slice(
     let transpose = transpose.clamp(-48.0, 48.0);
 
     match warp_mode {
-        SliceWarpMode::Beats | SliceWarpMode::Complex => {
+        SliceWarpMode::Beats | SliceWarpMode::Complex | SliceWarpMode::ComplexPro => {
             let src_bpm = slice_bpm.map_or(canvas_bpm, f64::from).clamp(20.0, 400.0);
             let sr_ratio = f64::from(slice.sample_rate.max(1)) / f64::from(canvas_rate.max(1));
             let stretch_factor = src_bpm / canvas_bpm;
@@ -896,10 +899,10 @@ fn prepare_slice(
             let warped_buf = if let Some(hit) = cache.get_warped_slice(&cache_key) {
                 hit
             } else {
-                let mode = if warp_mode == SliceWarpMode::Complex {
-                    WarpMode::Complex
-                } else {
-                    WarpMode::Beats
+                let mode = match warp_mode {
+                    SliceWarpMode::Complex => WarpMode::Complex,
+                    SliceWarpMode::ComplexPro => WarpMode::ComplexPro,
+                    _ => WarpMode::Beats,
                 };
                 let warp = RegionWarp {
                     enabled: true,

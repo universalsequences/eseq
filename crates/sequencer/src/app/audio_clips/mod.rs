@@ -696,6 +696,7 @@ impl App {
                 (false, _) => SessionWarp::Off,
                 (true, WarpMode::Beats) => SessionWarp::Beats,
                 (true, WarpMode::Complex) => SessionWarp::Complex,
+                (true, WarpMode::ComplexPro) => SessionWarp::ComplexPro,
                 (true, WarpMode::Repitch) => SessionWarp::Repitch,
             },
             preserve: found.warp.preserve,

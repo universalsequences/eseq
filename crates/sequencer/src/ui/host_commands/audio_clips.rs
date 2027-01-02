@@ -229,6 +229,9 @@ fn edit_fields(map: &Map, edit: &mut AudioClip) {
         Some("off") => edit.warp.enabled = false,
         Some("beats") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Beats),
         Some("complex") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Complex),
+        Some("complex-pro" | "complex_pro" | "complex pro" | "pro") => {
+            (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::ComplexPro)
+        }
         Some("repitch" | "re-pitch") => (edit.warp.enabled, edit.warp.mode) = (true, WarpMode::Repitch),
         _ => {}
     }
@@ -531,6 +534,7 @@ fn apply(
             let mode = match map_string(map, "warp").as_deref() {
                 Some("beats") => Some(WarpMode::Beats),
                 Some("complex") => Some(WarpMode::Complex),
+                Some("complex-pro" | "complex_pro" | "complex pro" | "pro") => Some(WarpMode::ComplexPro),
                 Some("repitch" | "re-pitch") => Some(WarpMode::Repitch),
                 _ => None,
             };

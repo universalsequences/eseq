@@ -89,12 +89,15 @@
 
 ;; ── Session shape ─────────────────────────────────────────────────────────
 
-;; Per-stem (card) warp algorithm: `:complex` (default) or `:beats`
-;; (Beats mode with preserve = 6 = Transients).
+;; Per-stem (card) warp algorithm: `:complex` (default), `:complex-pro`
+;; (formant-preserving), or `:beats` (Beats mode with preserve = 6 = Transients).
 (def preserve-transients 6)
 
 (def normalize-warp-mode (mode)
-  (if (or (= mode :beats) (= mode "beats")) :beats :complex))
+  (cond
+    ((or (= mode :beats) (= mode "beats")) :beats)
+    ((or (= mode :complex-pro) (= mode "complex-pro") (= mode :pro) (= mode "pro")) :complex-pro)
+    (else :complex)))
 
 (def card-warp-mode (c)
   (normalize-warp-mode (if (map? c) (get c :warp-mode) nil)))
@@ -568,9 +571,10 @@
       nil)))
 
 (def apply-clip-warp-mode! (ti cid mode)
-  (if (= (normalize-warp-mode mode) :beats)
-    (audio-clip-set! ti cid :warp :beats :preserve preserve-transients)
-    (audio-clip-set! ti cid :warp :complex)))
+  (let ((wm (normalize-warp-mode mode)))
+    (if (= wm :beats)
+      (audio-clip-set! ti cid :warp :beats :preserve preserve-transients)
+      (audio-clip-set! ti cid :warp wm))))
 
 (def create-segment-clip! (ti song hash doc sec orig warp-mode slot-row name)
   (let ((sr (sample-rate-of doc hash orig))
@@ -591,7 +595,7 @@
             :start spec.start
             :loop (list spec.loop-start spec.loop-end)
             :looping false
-            :warp :complex
+            :warp wm
             :anchor spec.anchor
             :sample-bpm spec.sample-bpm
             :warp-marker-frames spec.markers))

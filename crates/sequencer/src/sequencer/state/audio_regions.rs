@@ -96,6 +96,7 @@ pub enum WarpMode {
     #[default]
     Beats,
     Complex,
+    ComplexPro,
     Repitch,
 }
 
@@ -104,6 +105,7 @@ impl WarpMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "beats" => Some(Self::Beats),
             "complex" => Some(Self::Complex),
+            "complex-pro" | "complex_pro" | "complex pro" | "pro" => Some(Self::ComplexPro),
             "repitch" | "re-pitch" => Some(Self::Repitch),
             _ => None,
         }
@@ -113,6 +115,7 @@ impl WarpMode {
         match self {
             Self::Beats => "beats",
             Self::Complex => "complex",
+            Self::ComplexPro => "complex-pro",
             Self::Repitch => "repitch",
         }
     }
@@ -421,7 +424,7 @@ impl AudioRegion {
             let sample_bpm = self.warp.effective_sample_bpm(project_bpm);
             let base = (60.0 / sample_bpm) * rate;
             match self.warp.mode {
-                WarpMode::Beats | WarpMode::Complex => base,
+                WarpMode::Beats | WarpMode::Complex | WarpMode::ComplexPro => base,
                 WarpMode::Repitch => base * self.speed(),
             }
         } else {

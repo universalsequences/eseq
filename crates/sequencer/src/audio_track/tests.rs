@@ -740,6 +740,7 @@ fn complex_warp_preserves_pitch_across_tempo_stretch_and_transpose() {
         fill: crate::instruments::beats_warp::FILL_LOOP,
         decay: 0.0,
         voice_step: 1.0,
+        formant_preserve: false,
     });
     let playback = AudioTrackPlayback { regions: vec![r], ..Default::default() };
     let mut p = player();
@@ -765,6 +766,7 @@ fn complex_warp_preserves_pitch_across_tempo_stretch_and_transpose() {
         fill: crate::instruments::beats_warp::FILL_LOOP,
         decay: 0.0,
         voice_step: 1.0,
+        formant_preserve: false,
     });
     let playback2 = AudioTrackPlayback { regions: vec![r2], ..Default::default() };
     let mut p2 = player();
