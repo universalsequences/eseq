@@ -84,6 +84,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let eseq: URL
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     var snap = Snapshot()
+    /// Albums being imported, the running import first.
+    var imports: [[URL]] = []
+    lazy var queueWindow = QueueWindow { [weak self] in self?.refresh() }
 
     init(library: URL, eseq: URL) {
         self.library = library
@@ -101,6 +104,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func refresh() {
         snap = scan(jobsDir)
+        queueWindow.update(snap)
         let running = snap.with("running").first
         let queued = snap.with("queued").count
         let failed = snap.with("failed").count
@@ -115,6 +119,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             text = " \(queued)"
         }
         if failed > 0 { text += " ⚠︎\(failed)" }
+        if !imports.isEmpty { text += " +" }
         if let button = item.button {
             let symbol = snap.serverPid == nil ? "waveform.slash"
                 : snap.paused ? "pause.circle"
@@ -159,6 +164,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             summary += " · ~\(duration(avg * Double(queued.count + running.count))) left"
         }
         header(menu, summary)
+        for folders in imports { header(menu, "Importing \(albumNames(folders))…") }
 
         if !running.isEmpty {
             menu.addItem(.separator())
@@ -171,7 +177,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
             header(menu, "Up next")
             for job in queued.prefix(8) { add(menu, job.title, dir: job.dir) }
-            if queued.count > 8 { header(menu, "  … and \(queued.count - 8) more") }
+            if queued.count > 8 { action(menu, "Show All \(queued.count)…", #selector(showQueue)) }
         }
         if !failed.isEmpty {
             menu.addItem(.separator())
@@ -186,6 +192,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.addItem(.separator())
+        // The import goes to this checkout's library, so it is only offered
+        // when that is the one being shown.
+        if library.standardizedFileURL.path == URL(fileURLWithPath: defaultLibrary).standardizedFileURL.path {
+            action(menu, "Queue Album…", #selector(queueAlbum), key: "o")
+        }
+        action(menu, "Show Queue…", #selector(showQueue), key: "l")
         action(menu, snap.paused ? "Resume Splitting" : "Pause Splitting", #selector(togglePause), key: "p")
         if snap.serverPid == nil {
             action(menu, "Start Server", #selector(startServer))
@@ -229,6 +241,115 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let dir = sender.representedObject as? URL else { return }
         NSWorkspace.shared.activateFileViewerSelecting([dir])
     }
+
+    func albumNames(_ folders: [URL]) -> String {
+        folders.count == 1 ? folders[0].lastPathComponent : "\(folders.count) albums"
+    }
+
+    @objc func queueAlbum() {
+        let panel = NSOpenPanel()
+        panel.message = "Choose album folders to import and split into stems"
+        panel.prompt = "Queue"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = true
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        let folders = panel.urls
+        let songs = audioFileCount(folders)
+        if songs == 0 {
+            showAlert("No songs found", "There are no audio files in \(albumNames(folders)). If the album is a zip, unzip it first.")
+            return
+        }
+        // The import looks in subfolders too: catch picking all of Downloads.
+        if songs > 60 && !confirm("Queue \(songs) songs?", "\(albumNames(folders)): \(songs) audio files, counting subfolders.") {
+            return
+        }
+        imports.append(folders)
+        if imports.count == 1 { runNextImport() }
+        refresh()
+    }
+
+    /// Run the first waiting import. One at a time: they write one library.
+    func runNextImport() {
+        guard let folders = imports.first else { return }
+        let p = Process()
+        p.executableURL = eseq
+        p.arguments = ["samples", "import", "--stems", "--no-wait"] + folders.map(\.path)
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+        DispatchQueue.global(qos: .utility).async {
+            var output = ""
+            var ok = false
+            do {
+                try p.run()
+                output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                p.waitUntilExit()
+                ok = p.terminationStatus == 0
+            } catch {
+                output = "Could not run \(p.executableURL?.path ?? "eseq"): \(error.localizedDescription)"
+            }
+            DispatchQueue.main.async { self.importFinished(folders, ok: ok, output: output) }
+        }
+    }
+
+    func importFinished(_ folders: [URL], ok: Bool, output: String) {
+        imports.removeFirst()
+        runNextImport()
+        refresh()
+        let lines = output.split(separator: "\n")
+        let queued = lines.filter { $0.hasPrefix("queued ") }.count
+        let already = lines.filter { $0.hasPrefix("already queued or done") }.count
+        if !ok || queued + already == 0 {
+            showAlert("Could not queue \(albumNames(folders))", String(output.suffix(600)))
+            return
+        }
+        var body = "\(queued) song\(queued == 1 ? "" : "s") queued"
+        if already > 0 { body += ", \(already) already queued or done" }
+        // "imported 3 sample(s) into …, skipped 0 duplicate(s), 1 failed"
+        if let summary = lines.first(where: { $0.hasPrefix("imported ") }),
+           let failed = summary.split(separator: ",").last?.split(separator: " ").first.flatMap({ Int($0) }), failed > 0 {
+            body += ", \(failed) could not be imported"
+        }
+        if snap.paused { body += ". Splitting is paused." }
+        notify(albumNames(folders), body)
+    }
+
+    /// Counts what `eseq samples import` would pick up (`sample_import.rs`).
+    func audioFileCount(_ folders: [URL]) -> Int {
+        let audio: Set<String> = ["wav", "aif", "aiff", "mp3", "flac"]
+        var count = 0
+        for folder in folders {
+            let files = FileManager.default.enumerator(
+                at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            while let file = files?.nextObject() as? URL {
+                if audio.contains(file.pathExtension.lowercased()) { count += 1 }
+            }
+        }
+        return count
+    }
+
+    func showAlert(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    func confirm(_ title: String, _ detail: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "Queue")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    @objc func showQueue() { queueWindow.show(scan(jobsDir)) }
 
     @objc func startServer() {
         // Detached via nohup so the server outlives this app, logging where `eseq` does.

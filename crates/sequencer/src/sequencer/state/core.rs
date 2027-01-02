@@ -218,10 +218,14 @@ pub struct TransportState {
     pub record_clock: RecordClockAnchor,
     pub metronome_enabled: AtomicBool,
     /// What recording targets (unified-transport spec 5, the transport's
-    /// Take | Pattern toggle): true records takes, audio takes, and
+    /// record target): true records takes, audio takes, and
     /// scene/clip launches into the arrangement; false overdubs armed tracks
     /// into the playing pattern without recording into the arrangement.
     pub record_into_takes: AtomicBool,
+    /// The transport's `+` (arrangement overdub): a recorded take is mixed
+    /// with the notes already on its lane instead of replacing them. Read
+    /// when the pass commits.
+    pub take_overdub: AtomicBool,
     pub record_quantize_thresh: AtomicU32,
     /// Roll mode toggle (docs/rolling-core-spec.md 3): while on, held live
     /// keys retrigger on the roll grid instead of firing immediately.

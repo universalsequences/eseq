@@ -3281,6 +3281,25 @@ fn register_theme_editor_natives(runtime: &mut Runtime) {
     );
 
     runtime.register_native_with_docs(
+        "theme-slot-defaults",
+        "(theme-slot-defaults prefix)",
+        "The built-in colors of the theme slots whose names start with prefix, as (name color) pairs for apply-theme-slots.",
+        |args, _ctx| {
+            let prefix = slot_key(string_arg(&args, 0, "theme-slot-defaults")?);
+            let cell = |value: Value| Rc::new(RefCell::new(value));
+            Ok(Value::List(
+                theme::slot_colors_in(&theme::default_theme())
+                    .into_iter()
+                    .filter(|(name, _)| name.starts_with(&prefix))
+                    .map(|(name, color)| {
+                        cell(Value::List(vec![cell(Value::String(name)), cell(color_value(color))]))
+                    })
+                    .collect(),
+            ))
+        },
+    );
+
+    runtime.register_native_with_docs(
         "distinct-colors",
         "(distinct-colors colors)",
         "The distinct colors in a list (compared at 8-bit precision, alpha included) as (color count) pairs: greys dark to light, then by hue and lightness.",

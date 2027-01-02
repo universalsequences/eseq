@@ -153,23 +153,36 @@ ArrangementCapture`. `binding_str()` publishes `"stopped"` /
 the clock always shows the arrangement position while playing and the
 parked cursor while stopped, no fork.
 
-## 5. Recording — the Take | Pattern toggle
+## 5. Recording — two record buttons
 
 Loop overdub is essential (it is how patterns are built) and arrangement
-capture is essential. A toggle beside Record picks which one recording
-targets: **Take** or **Pattern** (`transport.record-target`, `"take"` /
-`"pattern"`, default Pattern, saved with the project as
-`eseq.transport.record-target`). It is an icon (a step grid for Pattern,
-staggered clip bars for Take), and a click toasts what the new choice
-means until hover help exists. The view does not matter.
+capture is essential. As in Live, each has its own button: **Arrangement
+Record** (the dot beside Play) and **Session Record** (the ring). Both turn
+on Record (`transport.recording`) and differ in where it writes,
+`transport.record-target`: `"take"` / `"pattern"`, default Pattern, saved
+with the project as `eseq.transport.record-target`. The lit one turns Record
+off. While a pass runs the other is dimmed and does nothing; stopped, it
+takes over. The Record command and the `.` key repeat the one used last. The
+view does not matter.
+
+**Arrangement Overdub** (the `+`; `transport.take-overdub`, off by default,
+saved as `eseq.transport.take-overdub`) is read when a `Capture` pass
+commits. Off, a take replaces what its span covers. On, `app/take_overdub.rs`
+mixes the recorded notes with those the lane plays there, in the same single
+undo entry. A take clip under the span that shares its step grid is taken up
+whole, so one clip results; a looping pattern clip is unrolled only under the
+recorded span. The same pitch on the same step is the newer note.
+
+Arming a track holds it on the arrangement (`sync_take_arm_holds`) only while
+Record is on for the arrangement; turning Record off keeps the hold.
 
 - Recording engages at Play-with-record-on, at Record engaged
   mid-playback, or at the first armed note while already playing
   (`promote_song_playback_to_capture` / `stamp_recording_kind_for_note`).
-- At that instant the toggle picks the kind, stamped for the whole
+- At that instant the target picks the kind, stamped for the whole
   recording on App (`recording_kind: Option<RecordingKind>`), cleared on
   stop/cancel (or when Record is disengaged during `SongPlayback`).
-  Flipping the toggle mid-recording reroutes nothing.
+  Changing the target mid-recording reroutes nothing.
 - `Capture` (Take): opens an `ArrangementCapture` pass — staging take,
   scene changes / clip launches / audio clip launches / scene pushes
   recorded into the arrangement, armed notes recorded into takes (takes
@@ -388,14 +401,18 @@ merge into latched lanes while a song is installed.
 
 ## 10.3 Override dimming (2026-08-03, Ableton-style, user-requested)
 
-Per-lane, not global: a latched lane's committed timeline clips render at
-35% color (`arrangement-lane-clip-color`), and the scene lane dims the same
-way while the scene identity is latched — "the arrangement is not what you
+Per-lane, not global: a latched lane's committed timeline clips render
+faint and mostly grey (`:dimmed`, `item_tint` in `timeline.rs`), and the
+scene lane dims the same way while the scene identity is latched — "the arrangement is not what you
 hear here until Back to Arrangement". Driven by two new bindings published
 from the latch atomics: `track.latched` and `song.scene-latched` (the host
 kinds, kind-bindings spec §14.2d; formerly `SEQ.song-track-latched` and
 `SEQ.song-scene-latched` from `sync_song_state`). Provisional
 (pending-capture) items never dim — they ARE what is being recorded.
+
+Groups (2026-12): a rack clip drawn on a member's lane, and a track's strip
+in a group's overview, dim with that track. A rack's own row dims once all of
+its members are latched. The overview draws provisional items too.
 
 Audio tracks (2026-12): a launched session clip overrides its track's
 regions, so `track.latched` and `song.manual-latch` read

@@ -110,6 +110,14 @@
 (import eseq.modals)
 (load "@/ui/effects/step-buffer.lisp")
 
+;; The browser's Packages tab lists the views' panels. Neither module imports the
+;; other, so they meet here, once both are loaded. The lambdas look the views
+;; functions up when called, so reloading views.lisp alone reaches the browser.
+(let ((b eseq.browser/browser-view))
+  (set! b.packages-panels
+    (dict :count (lambda (search) (eseq.views/panel-tray-count search))
+          :render (lambda (search) (eseq.views/panel-tray-rows search)))))
+
 ; Startup layout is applied by Rust after this file loads. Keep this file free of
 ; top-level layout side effects so hot reload and buffer re-evaluation do not
 ; replace the active editor layout.

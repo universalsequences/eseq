@@ -599,7 +599,7 @@ impl GraphController<'_> {
             for lane in arrangement.into_iter().flat_map(|arrangement| &arrangement.automation) {
                 let crate::process::ParamTarget::BusSend { bus } = lane.target else { continue };
                 let destination = crate::sequencer::BusId(bus);
-                if lane.track == track_idx
+                if lane.scope == crate::macro_engine::ParamScope::Track(track_idx)
                     && !requested_sends.iter().any(|send| send.destination == destination)
                 {
                     requested_sends

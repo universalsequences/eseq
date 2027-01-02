@@ -41,6 +41,8 @@
         add-batch-tag
         add-selection-tag
         add-file-tag
+        toggle-stems
+        choose-splitter
         ;; Tag editing pieces shared with the resample modal.
         chip-row
         tag-entry
@@ -285,6 +287,10 @@
   (seq-sample-import-set-stems (not (get summary :stems-on)))
   (bump))
 
+(def choose-splitter (label)
+  (seq-sample-import-set-splitter label)
+  (bump))
+
 (def stems-section (summary)
   (let ((on (get summary :stems-on)))
     (box :key "stems-section" :width :fill :padding 0.4 :corner-radius 8
@@ -296,6 +302,14 @@
           (label "Split stems & analyse (local)"
             :key "stems-label" :font-size 11 :color (if on :white :dim) :bg :transparent
             :on-click (lambda (event) (toggle-stems summary))))
+        (if on
+          (h-stack :key "splitter-row" :width :fill :gap 0.4 :align :center
+            (label "Splitter" :key "splitter-label" :font-size 10 :color :dim :bg :transparent)
+            (dropdown :key "stems-splitter" :flex 1 :height 1.1 :font-size 11
+              :value (get summary :splitter)
+              :options (get summary :splitters)
+              :on-change (lambda (v) (choose-splitter v))))
+          (box :width 0 :height 0 :bg :transparent))
         (section-hint "stems-hint"
           "Separates vocals, drums, bass and other on this Mac and finds tempo, beats, sections and key. Takes minutes per song; runs in the background.")))))
 

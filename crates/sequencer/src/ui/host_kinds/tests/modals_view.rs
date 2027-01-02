@@ -39,7 +39,7 @@ fn the_export_modal_follows_the_job_through_the_kinds() {
     show_on_screen(&mut h, "*sequencer*");
     h.eval("(eseq.export-song/open)");
     h.pkg_render();
-    let (tree, _) = h.buffer_tree("*sequencer*");
+    let (tree, _) = h.buffer_tree("*modals*");
     assert!(widget_keyed(&tree, "export-submit").is_some());
     assert!(widget_keyed(&tree, "export-cancel").is_none());
     crate::host_commands::export::publish_job_status(
@@ -48,7 +48,7 @@ fn the_export_modal_follows_the_job_through_the_kinds() {
         true,
     );
     h.pkg_render();
-    let (tree, _) = h.buffer_tree("*sequencer*");
+    let (tree, _) = h.buffer_tree("*modals*");
     assert!(widget_keyed(&tree, "export-cancel").is_some());
     assert!(widget_keyed(&tree, "export-submit").is_none());
     assert!(tree_has_string_prop(&tree, "text", "Exporting audio — 37%"));
@@ -61,7 +61,7 @@ fn the_export_modal_follows_the_job_through_the_kinds() {
         false,
     );
     h.pkg_render();
-    let (tree, _) = h.buffer_tree("*sequencer*");
+    let (tree, _) = h.buffer_tree("*modals*");
     assert!(widget_keyed(&tree, "export-reveal").is_some());
     assert!(tree_has_string_prop(&tree, "text", "Export complete."));
 }
@@ -100,7 +100,7 @@ fn the_promote_modal_reads_the_presented_promotion() {
     h.sync();
     h.eval("(eseq.factory-promote/open \"Chicken Kit\")");
     h.pkg_render();
-    let (tree, _) = h.buffer_tree("*sequencer*");
+    let (tree, _) = h.buffer_tree("*modals*");
     assert!(tree_has_string_prop(&tree, "text", "Promote kit"));
     assert!(tree_has_string_prop(&tree, "text", "content/kits/"));
     assert!(widget_keyed(&tree, "skip-0").is_some());
@@ -117,7 +117,7 @@ fn the_promote_modal_reads_the_presented_promotion() {
         view.blocking = "not factory".to_string()
     });
     h.pkg_render();
-    let (tree, _) = h.buffer_tree("*sequencer*");
+    let (tree, _) = h.buffer_tree("*modals*");
     assert!(widget_keyed(&tree, "blocking").is_some());
     h.custom_commands();
     h.eval("(eseq.factory-promote/commit)");

@@ -206,6 +206,7 @@ impl SequencerState {
                 record_clock: RecordClockAnchor::new(),
                 metronome_enabled: AtomicBool::new(false),
                 record_into_takes: AtomicBool::new(false),
+                take_overdub: AtomicBool::new(false),
                 record_quantize_thresh: AtomicU32::new(0.5_f32.to_bits()),
                 roll_mode: AtomicBool::new(false),
                 roll_rate: AtomicU32::new(Timebase::Sixteenth as u32),

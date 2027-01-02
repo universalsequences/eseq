@@ -152,6 +152,23 @@ macro_rules! curve_region {
                     ..self.clone()
                 }
             }
+
+            /// Add a point at arrangement beat `beat`.
+            pub fn insert_point(&mut self, beat: f64, value: f32) {
+                let beat = beat - self.start_beat;
+                let at = self.points.partition_point(|other| other.beat <= beat);
+                self.points.insert(at, ScenePushPoint { beat, value });
+            }
+
+            /// Move point `index`, which must exist, to arrangement beat
+            /// `beat`, no further than its neighbours.
+            pub fn move_point(&mut self, index: usize, beat: f64, value: f32) {
+                let before = index.checked_sub(1).map_or(0.0, |before| self.points[before].beat);
+                let after = (self.points.get(index + 1))
+                    .map_or(self.end_beat - self.start_beat, |after| after.beat);
+                let beat = (beat - self.start_beat).clamp(before, after.max(before));
+                self.points[index] = ScenePushPoint { beat, value };
+            }
         }
     };
 }

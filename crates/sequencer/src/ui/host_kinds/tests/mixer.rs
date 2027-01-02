@@ -211,7 +211,7 @@ fn new_set_paths_change_the_model() {
     h.eval_all("(set! transport.roll-mode false)");
     h.drain();
     assert!(!h.shared.state.transport.roll_mode.load(Ordering::Relaxed));
-    // The Take | Pattern toggle: Pattern until set.
+    // Where Record writes: patterns until set.
     assert_eq!(h.eval_all("transport.record-target"), s("pattern"));
     h.eval_all("(set! transport.record-target \"take\")");
     h.drain();

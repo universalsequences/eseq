@@ -184,6 +184,7 @@
         "partition-ir",
         "partitioned-convolve",
         "phase-vocoder",
+        "probe",
         "spectrum-delay",
         "spectrum-delay-mod",
         "svf-freq"
@@ -466,9 +467,10 @@
     },
     {
       "name": "@role",
-      "summary": "Envelope role for a param that declares @env.",
+      "summary": "Envelope role (attack, decay, sustain, release) for a param that declares @env, or signal role (trigger, gate, velocity, duration, note, mod) for an out that declares @modulator.",
       "type": "enum",
       "used_by": [
+        "out",
         "param"
       ]
     },
@@ -4672,12 +4674,26 @@
           "name": "@name",
           "summary": "Host-visible parameter, input, output, or tensor name.",
           "type": "string"
+        },
+        {
+          "name": "@role",
+          "summary": "Envelope role (attack, decay, sustain, release) for a param that declares @env, or signal role (trigger, gate, velocity, duration, note, mod) for an out that declares @modulator.",
+          "type": "enum",
+          "values": [
+            "trigger",
+            "gate",
+            "velocity",
+            "duration",
+            "note",
+            "mod"
+          ]
         }
       ],
       "attributes": [
         "@amp",
         "@modulator",
-        "@name"
+        "@name",
+        "@role"
       ],
       "category": "io",
       "documentation": {
@@ -4926,7 +4942,7 @@
         },
         {
           "name": "@role",
-          "summary": "Envelope role for a param that declares @env.",
+          "summary": "Envelope role (attack, decay, sustain, release) for a param that declares @env, or signal role (trigger, gate, velocity, duration, note, mod) for an out that declares @modulator.",
           "type": "enum",
           "values": [
             "attack",
@@ -5964,6 +5980,14 @@
       },
       "attribute_docs": [
         {
+          "aliases": [
+            "@hopSize"
+          ],
+          "name": "@hop",
+          "summary": "Hop size for STFT and hop-rate operators.",
+          "type": "int"
+        },
+        {
           "name": "@id",
           "summary": "Stable probe identity for the host and the patcher. Defaults to probe-<ordinal>; repeated ids get an occurrence index.",
           "type": "string"
@@ -5986,6 +6010,7 @@
         }
       ],
       "attributes": [
+        "@hop",
         "@id",
         "@name",
         "@view"

@@ -188,6 +188,51 @@ impl TrackPatternData {
             .cloned()
             .unwrap_or_default();
     }
+
+    /// Copy one step's device p-locks (instrument, effects, MIDI effects,
+    /// rack slots and macros), which [`Self::copy_step_content_from`] leaves
+    /// alone. Both are patterns of one track, so slots pair up by position;
+    /// a slot whose params differ is skipped.
+    pub fn copy_step_locks_from(
+        &mut self,
+        dst_step: usize,
+        src: &TrackPatternData,
+        src_step: usize,
+    ) {
+        if dst_step >= MAX_STEPS || src_step >= MAX_STEPS {
+            return;
+        }
+        fn copy_slots(
+            dst: &mut [EffectSlotSnapshot],
+            dst_step: usize,
+            src: &[EffectSlotSnapshot],
+            src_step: usize,
+        ) {
+            for (dst, src) in dst.iter_mut().zip(src) {
+                dst.copy_step_locks_from(dst_step, src, src_step);
+            }
+        }
+        self.instrument_slot
+            .copy_step_locks_from(dst_step, &src.instrument_slot, src_step);
+        copy_slots(&mut self.effect_slots, dst_step, &src.effect_slots, src_step);
+        copy_slots(&mut self.midi_fx_slots, dst_step, &src.midi_fx_slots, src_step);
+        let (Some(rack), Some(src_rack)) = (&mut self.rack_track, &src.rack_track) else {
+            return;
+        };
+        for (dst, src) in rack.macros.iter_mut().zip(&src_rack.macros) {
+            if let Some(lock) = dst.plocks.get_mut(dst_step) {
+                *lock = src.plocks.get(src_step).copied().flatten();
+            }
+        }
+        for (dst, src) in rack.slots.iter_mut().zip(&src_rack.slots) {
+            dst.param_plocks
+                .rows
+                .copy_step_from(dst_step, &src.param_plocks.rows, src_step);
+            dst.instrument_slot
+                .copy_step_locks_from(dst_step, &src.instrument_slot, src_step);
+            copy_slots(&mut dst.effect_slots, dst_step, &src.effect_slots, src_step);
+        }
+    }
 }
 
 /// Instrument-owned authoring state for one track pattern.  Structural

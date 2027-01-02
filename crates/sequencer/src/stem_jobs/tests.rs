@@ -94,6 +94,9 @@ fn stem_job_splits_imports_analyses_and_survives_a_rebuild() {
     let vocals = stems[0].hash.clone();
     let stored = store::stored_sample_path(&root.join("samples"), &vocals).unwrap();
     assert_eq!(stored.extension().unwrap(), "flac");
+    let out = fs::read_dir(root.join(JOBS_DIR)).unwrap().flatten().map(|entry| entry.path().join("out")).find(|out| out.is_dir()).unwrap();
+    assert!(!out.join("vocals.flac").exists(), "the store holds the stems; the job keeps no second copy");
+    assert!(out.join("analysis.json").is_file());
     let derivation = db.derivation_for(&vocals).unwrap().unwrap();
     assert_eq!(derivation.method, "stem");
     assert_eq!(derivation.parent_hash.as_deref(), Some(song.as_str()));
@@ -440,11 +443,35 @@ fn pause_stops_the_running_tool_and_holds_the_queue() {
     fs::write(&go, b"").unwrap();
     server::set_paused(&root, false).unwrap();
     worker.join().unwrap();
+    // `enqueue` started a worker too, and either may have taken the job.
+    wait_idle(&host);
     let job = host.jobs().pop().unwrap();
     assert_eq!(job.state.status, JobStatus::Done, "{:?}", job.state.error);
 }
 
 /// A song longer than the limit fails at once, before the tool starts.
+/// StemMenu's queue window edits the job folders under a running server.
+#[test]
+fn an_open_host_follows_reordered_and_removed_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    server::set_paused(dir.path(), true).unwrap();
+    let host = StemJobHost::open(dir.path(), None);
+    let songs: Vec<String> = ["a", "b", "c"].iter().map(|c| c.repeat(64)).collect();
+    for song in &songs {
+        host.enqueue(song, None, None, false).unwrap();
+    }
+    let folder = |song: &str| dir.path().join(JOBS_DIR).join(format!("{song}-{DEFAULT_RECIPE}"));
+    let request_path = folder(&songs[2]).join("request.json");
+    let mut request: JobRequest = read_json(&request_path).unwrap();
+    request.created_unix_ms = 1;
+    write_json(&request_path, &request).unwrap();
+    fs::remove_dir_all(folder(&songs[0])).unwrap();
+
+    host.reload();
+    let order: Vec<String> = host.jobs().into_iter().map(|job| job.request.song).collect();
+    assert_eq!(order, [songs[2].clone(), songs[1].clone()]);
+}
+
 #[test]
 fn a_song_over_the_length_limit_fails_before_the_tool_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -464,4 +491,25 @@ fn a_song_over_the_length_limit_fails_before_the_tool_runs() {
     assert_eq!(job.state.status, JobStatus::Failed);
     assert!(job.state.error.as_deref().unwrap().contains("minutes long"), "{:?}", job.state.error);
     assert!(!started.exists(), "the tool never ran");
+}
+
+/// A song split by another recipe is not split again by the default one,
+/// unless that recipe is named or the split is forced.
+#[test]
+fn a_split_by_any_recipe_counts_when_none_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = "a".repeat(64);
+    let job_dir = dir.path().join(JOBS_DIR).join(format!("{song}-hq"));
+    fs::create_dir_all(&job_dir).unwrap();
+    let request = JobRequest { song: song.clone(), recipe: "hq".into(), title: None, created_unix_ms: 1 };
+    write_json(&job_dir.join("request.json"), &request).unwrap();
+    write_json(&job_dir.join("state.json"), &JobState { status: JobStatus::Done, ..JobState::queued() }).unwrap();
+
+    let host = StemJobHost::open_client(dir.path(), None);
+    assert!(host.has_split(&song));
+    assert!(!host.enqueue(&song, None, None, false).unwrap());
+    assert!(host.enqueue(&song, None, Some(DEFAULT_RECIPE), false).unwrap());
+    let other = "b".repeat(64);
+    assert!(!host.has_split(&other));
+    assert!(host.enqueue(&other, None, None, false).unwrap());
 }

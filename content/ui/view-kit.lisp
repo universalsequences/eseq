@@ -9,12 +9,39 @@
 
 (export open-menu! menu-of menu-tree nothing hairline listed? index-of find without named prop-if
         bare-text rgb-part color-rgba dimmed dimmed-part track-color-part
-        palette-color-names)
+        palette-color-names track-palette)
 
 ;; The names of the track palette's colors, in `seq-track-palette` order.
 (def palette-color-names
   (list "Pink" "Orange" "Yellow" "Green" "Teal" "Sky"
         "Blue" "Violet" "Magenta" "Red" "Aqua" "Lime"))
+
+;; `seq-track-palette` for views: the native is not reactive, so read every
+;; theme slot it goes through (`track_display_key` in Rust); the view then
+;; redraws as they change. Bind it once per view, not per row.
+(def track-palette ()
+  THEME.track_tint
+  THEME.track_palette_0
+  THEME.track_palette_1
+  THEME.track_palette_2
+  THEME.track_palette_3
+  THEME.track_palette_4
+  THEME.track_palette_5
+  THEME.track_palette_6
+  THEME.track_palette_7
+  THEME.track_color_pink
+  THEME.track_color_orange
+  THEME.track_color_yellow
+  THEME.track_color_green
+  THEME.track_color_teal
+  THEME.track_color_sky
+  THEME.track_color_blue
+  THEME.track_color_violet
+  THEME.track_color_magenta
+  THEME.track_color_red
+  THEME.track_color_aqua
+  THEME.track_color_lime
+  (seq-track-palette))
 
 ;; m's context menu opens at the pointer event's grid point.
 (def open-menu! (m event)

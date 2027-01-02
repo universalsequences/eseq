@@ -145,7 +145,11 @@ impl Harness {
             app.graph.lg.0,
         );
         // Loading a root runs the startup schema check (a panic in debug).
-        let editor = create_editor_with_root(runtime, &app, None, root).expect("root loads");
+        let mut editor = create_editor_with_root(runtime, &app, None, root).expect("root loads");
+        // The bare root loads no mixer; a relayout asks it for a tile height.
+        if matches!(root, UiRoot::Bare) {
+            editor.runtime_mut().register_native("eseq.mixer/tile-start-height", |_args, _ctx| Ok(Value::Nil));
+        }
         let mut harness = Self {
             app,
             editor,

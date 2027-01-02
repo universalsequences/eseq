@@ -7,6 +7,7 @@
 //! rather than being handed a rectangle by the UI script. The Lisp side owns
 //! only the transient in-drag ghost.
 
+use crate::macro_engine::ParamScope;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -146,24 +147,35 @@ impl SongRegionSelection {
     }
 }
 
-/// Each track's display position (`App::display_track_order`), by index.
-
-/// A clip-bearing rack as the region ops see it: its rack row sits above
-/// its first member, and a collapsed one's row stands for its hidden members.
-struct RackRow {
+/// A group as the region ops see it. Its row sits above its first track; a
+/// collapsed one's row stands for the tracks it hides.
+struct GroupRow {
     group_id: u64,
-    members: Vec<usize>,
+    bus: crate::sequencer::BusId,
+    /// Every track in it, its racks' pads included.
+    tracks: Vec<usize>,
     collapsed: bool,
+    /// The plain group a rack is in.
+    parent: Option<u64>,
+    /// A rack with clips: its row is a lane of its own that a region can
+    /// cover (`RegionRow::rack`). Any other group's row is only in a region
+    /// as its first track.
+    clips: bool,
 }
 
-impl RackRow {
-    /// Its rack row sits above its first member in display order.
-    fn covered_by(&self, region: &SongRegionSelection, rank: &[usize]) -> bool {
-        self.members
-            .iter()
-            .min_by_key(|member| rank.get(**member).copied().unwrap_or(usize::MAX))
-            .is_some_and(|first| region.covers_row_ranked(RegionRow::rack(*first), rank))
+impl GroupRow {
+    fn row(&self, rank: &[usize]) -> Option<RegionRow> {
+        let first = (self.tracks.iter().copied())
+            .min_by_key(|track| rank.get(*track).copied().unwrap_or(usize::MAX))?;
+        Some(if self.clips { RegionRow::rack(first) } else { RegionRow::track(first) })
     }
+}
+
+/// The collapsed group whose row stands for what `hidden` says it hides; the
+/// outer one when a collapsed rack is inside it.
+fn collapsed_row<'a>(rows: &'a [GroupRow], hidden: impl Fn(&GroupRow) -> bool) -> Option<&'a GroupRow> {
+    let inner = rows.iter().filter(|row| row.collapsed && hidden(row));
+    inner.min_by_key(|row| row.parent.is_some())
 }
 
 /// One copied rack-lane clip span (docs/arrangement-rack-lanes-spec.md §5),
@@ -239,7 +251,7 @@ pub struct ArrangementClipboard {
     /// Every track the rectangle covers → its automation there. A track with
     /// none still appears, so paste clears the destination's. Empty for a
     /// clip copied from outside the arrangement, which leaves it alone.
-    pub automation: Vec<(usize, Vec<crate::sequencer::AutomationLane>)>,
+    pub automation: Vec<(ParamScope, Vec<crate::sequencer::AutomationLane>)>,
 }
 
 impl ArrangementClipboard {
@@ -364,50 +376,46 @@ impl App {
     /// with no visual feedback at all, so every region op iterates this
     /// instead of `track_a..=track_b`.
     ///
-    /// A collapsed clip-bearing rack hides its members behind its rack row,
-    /// which stands for them: they are in the region exactly when that row
-    /// is (docs/arrangement-rack-lanes-spec.md §5).
+    /// A collapsed group hides its tracks behind its row, which stands for
+    /// them: they are in the region exactly when that row is
+    /// (docs/arrangement-rack-lanes-spec.md §5).
     fn region_tracks(&self, region: &SongRegionSelection) -> Vec<usize> {
-        let racks = self.rack_rows();
+        let rows = self.group_rows();
         let rank = self.region_rank();
-        let hidden_rack = |track: usize| {
-            racks
-                .iter()
-                .find(|rack| rack.collapsed && rack.members.contains(&track))
+        let covered = |track: usize| {
+            match collapsed_row(&rows, |row| row.tracks.contains(&track)) {
+                Some(group) => {
+                    group.row(&rank).is_some_and(|row| region.covers_row_ranked(row, &rank))
+                }
+                None => {
+                    region.covers_row_ranked(RegionRow::track(track), &rank)
+                        && !self.track_collapsed.get(track).copied().unwrap_or(false)
+                }
+            }
         };
-        let mut tracks: Vec<usize> = (0..self.tracks.len())
-            .filter(|track| {
-                region.covers_row_ranked(RegionRow::track(*track), &rank)
-                    && hidden_rack(*track).is_none()
-            })
-            .filter(|track| !self.track_collapsed.get(*track).copied().unwrap_or(false))
-            .collect();
-        for rack in racks.iter().filter(|rack| rack.collapsed && rack.covered_by(region, &rank)) {
-            tracks.extend(&rack.members);
-        }
-        tracks.sort_unstable();
-        tracks.dedup();
-        tracks
+        (0..self.tracks.len()).filter(|track| covered(*track)).collect()
     }
 
-    /// Every clip-bearing rack: the racks the arrangement draws a rack row
-    /// for.
-    fn rack_rows(&self) -> Vec<RackRow> {
-        self.state.with_project_scenes(|scenes| {
-            scenes
-                .rack_banks()
-                .iter()
+    /// Every group with a track: the groups the arrangement draws a row for.
+    fn group_rows(&self) -> Vec<GroupRow> {
+        let banks: Vec<u64> = self.state.with_project_scenes(|scenes| {
+            (scenes.rack_banks().iter())
                 .filter(|bank| !bank.clips.is_empty() && !bank.members.is_empty())
-                .map(|bank| RackRow {
-                    group_id: bank.group_id,
-                    members: bank.members.clone(),
-                    collapsed: self
-                        .groups
-                        .iter()
-                        .any(|group| group.id == bank.group_id && group.collapsed),
-                })
+                .map(|bank| bank.group_id)
                 .collect()
-        })
+        });
+        (self.groups.iter())
+            .map(|group| GroupRow {
+                group_id: group.id,
+                bus: crate::sequencer::BusId(group.bus_id),
+                tracks: self.group_tracks(group),
+                collapsed: group.collapsed,
+                parent: crate::project::rack_parent(&self.groups, group.id)
+                    .map(|parent| self.groups[parent].id),
+                clips: banks.contains(&group.id),
+            })
+            .filter(|row| !row.tracks.is_empty())
+            .collect()
     }
 
     /// Each track's display position: region rows run in display order.
@@ -431,30 +439,48 @@ impl App {
             .collect()
     }
 
-    /// The racks whose rack row `region` covers, by group id.
+    /// The racks whose rack row `region` covers, by group id: one inside a
+    /// collapsed group when that group's row is covered.
     pub fn region_racks(&self, region: &SongRegionSelection) -> Vec<u64> {
         let rank = self.region_rank();
-        self.rack_rows()
-            .into_iter()
-            .filter(|rack| rack.covered_by(region, &rank))
+        let rows = self.group_rows();
+        (rows.iter())
+            .filter(|rack| rack.clips)
+            .filter(|rack| {
+                let shown = collapsed_row(&rows, |row| Some(row.group_id) == rack.parent);
+                (shown.unwrap_or(rack).row(&rank))
+                    .is_some_and(|row| region.covers_row_ranked(row, &rank))
+            })
             .map(|rack| rack.group_id)
             .collect()
     }
 
-    /// The tracks whose automation a region edit takes along: those it
-    /// covers, and the members of every rack whose lane it covers.
-    fn region_automation_tracks(
-        &self,
-        region: &SongRegionSelection,
-        scenes: &ProjectScenes,
-    ) -> Vec<usize> {
+    /// Whose automation a region edit takes along: the tracks it covers, the
+    /// members and bus of every rack whose lane it covers, and the bus of
+    /// every other group it covers all of.
+    fn region_automation(&self, region: &SongRegionSelection) -> Vec<ParamScope> {
+        let racks = self.region_racks(region);
         let mut tracks = self.region_tracks(region);
-        for group_id in self.region_racks(region) {
-            tracks.extend(crate::app::arr_edit::rack_clip_tracks(scenes, group_id));
+        // A track with no row cannot be swept, so it does not count.
+        let shown = |track: usize| !self.track_collapsed.get(track).copied().unwrap_or(false);
+        let covers = |tracks: &[usize], group: &[usize]| {
+            group.iter().any(|track| tracks.contains(track))
+                && group.iter().all(|track| tracks.contains(track) || !shown(*track))
+        };
+        let rows = self.group_rows();
+        let buses: Vec<_> = (rows.iter())
+            .filter(|row| match row.clips {
+                true => racks.contains(&row.group_id),
+                false => covers(&tracks, &row.tracks),
+            })
+            .map(|row| ParamScope::Bus(row.bus))
+            .collect();
+        for row in rows.iter().filter(|row| row.clips && racks.contains(&row.group_id)) {
+            tracks.extend(&row.tracks);
         }
         tracks.sort_unstable();
         tracks.dedup();
-        tracks
+        tracks.into_iter().map(ParamScope::Track).chain(buses).collect()
     }
 
     /// Advance a lane source's offset by `delta_beats` of playback, in the
@@ -585,8 +611,8 @@ impl App {
         if tracks.is_empty() && racks.is_empty() && audio.is_empty() {
             return Err("The selected region covers no existing track".to_string());
         }
-        let automation = (self.region_automation_tracks(&region, &scenes).into_iter())
-            .map(|track| (track, arrangement.track_automation_in(track, start_beat, end_beat)))
+        let automation = (self.region_automation(&region).into_iter())
+            .map(|scope| (scope, arrangement.automation_in(scope, start_beat, end_beat)))
             .collect();
         let len_beats = end_beat - start_beat;
         // Scene-lane regions carry the scene lane too (lane spec 8). The
@@ -841,8 +867,8 @@ impl App {
             for (track, _) in &clipboard.audio {
                 ripple_audio_lane_right(&mut arrangement, *track, insert_beat, len_beats, spb)?;
             }
-            for (track, _) in &clipboard.automation {
-                arrangement.ripple_track_automation_right(*track, insert_beat, len_beats)?;
+            for (scope, _) in &clipboard.automation {
+                arrangement.ripple_automation_right(*scope, insert_beat, len_beats)?;
             }
             if covers_every_track {
                 for event in &mut arrangement.scene_lane {
@@ -962,8 +988,8 @@ impl App {
             for (track, _) in &clipboard.audio {
                 arrangement.occlude_audio_span(*track, source_start, source_end, spb)?;
             }
-            for (track, _) in &clipboard.automation {
-                arrangement.occlude_track_automation(*track, source_start, source_end)?;
+            for (scope, _) in &clipboard.automation {
+                arrangement.occlude_automation(*scope, source_start, source_end)?;
             }
             // A scene-lane region moves its scene events too, restoring what
             // governed the vacated span's end so nothing after it changes.
@@ -1181,9 +1207,10 @@ impl App {
                 arrangement.insert_audio_region_sorted(target_track, pasted);
             }
         }
-        for (track, lanes) in &clipboard.automation {
-            if *track < arrangement.track_lanes.len() {
-                arrangement.paste_track_automation(*track, lanes, dest_beat, clipboard.len_beats)?;
+        for (scope, lanes) in &clipboard.automation {
+            let gone = |track: usize| track >= arrangement.track_lanes.len();
+            if !matches!(*scope, ParamScope::Track(track) if gone(track)) {
+                arrangement.paste_automation(*scope, lanes, dest_beat, clipboard.len_beats)?;
             }
         }
         if clipboard.scene_lane {
@@ -1405,8 +1432,8 @@ impl App {
         for track in self.region_tracks(&region).into_iter().filter(|t| self.is_audio_track(*t)) {
             arrangement.occlude_audio_span(track, start_beat, end_beat, spb)?;
         }
-        for track in self.region_automation_tracks(&region, &scenes) {
-            arrangement.occlude_track_automation(track, start_beat, end_beat)?;
+        for scope in self.region_automation(&region) {
+            arrangement.occlude_automation(scope, start_beat, end_beat)?;
         }
         if cleared == 0 {
             return Err("The selected region covers no existing track".to_string());

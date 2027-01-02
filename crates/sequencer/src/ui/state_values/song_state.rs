@@ -26,8 +26,8 @@ pub(crate) struct PendingLaneContent {
     /// a Stop taken at the last note's end the two spans are identical
     /// (spec 6 item 1, round trip).
     content_end_beat: f64,
-    /// Whether the take is still what the lane records: false once a launch
-    /// took the lane, and the span then stops at its content.
+    /// Whether the take runs on to the record head
+    /// (`PendingCaptureLane::growing`); if not, its span stops at its content.
     pub(crate) growing: bool,
     pub(crate) num_steps: usize,
     pub(crate) length_beats: f64,
@@ -109,16 +109,21 @@ pub(crate) fn quantized_pending_head(app: &app::App) -> Option<f64> {
     Some((head / PENDING_HEAD_QUANTUM).floor().max(0.0) * PENDING_HEAD_QUANTUM)
 }
 
+/// [`pending_content_key`]'s value.
+pub(crate) type PendingContentKey = (u64, u64, u64, bool);
+
 /// What the provisional content is built from, beyond the capture take
 /// itself (`App::pending_revision`, which also moves when a take begins or
 /// ends): the pool content and the project scenes the captured launches
 /// name (a launched pattern's steps / length, a scene's cell assignment).
+/// Overdub too: with it on, takes are drawn mixed with what they play over.
 /// The host kinds rebuild it only when this moves.
-pub(crate) fn pending_content_key(app: &app::App) -> (u64, u64, u64) {
+pub(crate) fn pending_content_key(app: &app::App) -> PendingContentKey {
     (
         app.pending_revision,
         app.state.pool_content_revision(),
         app.state.project_scenes_revision(),
+        app.state.transport.take_overdub.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 
@@ -159,7 +164,7 @@ fn build_pending_content(
                 punch_in_beat: lane.punch_in_beat,
                 step_beats: lane.step_beats,
                 content_end_beat: lane.punch_in_beat + total_len as f64 * lane.step_beats,
-                growing: !lane.superseded,
+                growing: lane.growing,
                 num_steps: total_len,
                 length_beats: total_len as f64 * lane.step_beats,
                 events,

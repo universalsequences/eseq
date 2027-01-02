@@ -21,17 +21,21 @@ fn find_widget<'a>(node: &'a LayoutNode, widget_type: &str) -> Option<&'a Layout
 }
 
 fn theme_editor_layout(editor: &mut eseqlisp::Editor) -> std::sync::Arc<LayoutNode> {
+    buffer_layout(editor, "*theme-editor*")
+}
+
+fn buffer_layout(editor: &mut eseqlisp::Editor, name: &str) -> std::sync::Arc<LayoutNode> {
     editor.runtime_mut().run_reactive_cycle();
     editor.refresh_runtime_side_effects();
     let buffer_id = editor
         .buffers
         .iter()
-        .find(|buffer| buffer.name == "*theme-editor*")
-        .expect("theme editor effect buffer")
+        .find(|buffer| buffer.name == name)
+        .expect("effect buffer")
         .id;
     editor.set_active_buffer(buffer_id);
     editor.set_layout_viewport(60, 60);
-    let layout = editor.widget_layout().expect("theme editor layout");
+    let layout = editor.widget_layout().expect("buffer layout");
     assert_finite_layout_tree(&layout);
     layout
 }
@@ -124,4 +128,65 @@ fn typing_or_pasting_a_hex_color_applies_without_pressing_enter() {
     assert_eq!((now.r, now.g, now.b), (1.0, 0.0, 0.0));
     assert_eq!(eval(&mut editor, "eseq.theme-editor/te-hex-draft"), Value::String("ff0000".into()));
     assert_eq!(eval(&mut editor, "(len eseq.theme-editor/te-edits)"), Value::Number(1.0));
+}
+
+#[test]
+fn track_color_slots_recolor_stock_tracks_and_reset_with_the_theme() {
+    use crate::state_values::themed_track_rgb;
+    use sequencer::track_color::TRACK_COLOR_PALETTE;
+    let mut editor = full_grid_editor_for_scroll_tests();
+    let load = |editor: &mut eseqlisp::Editor, theme: &str| {
+        eval(editor, &format!("(eseq.theme-editor/load-theme-for-editing {theme:?})"));
+        editor.refresh_runtime_side_effects();
+    };
+    let stock = TRACK_COLOR_PALETTE.map(|c| [c.r, c.g, c.b]);
+    let blue = [0.0, 0.0, 1.0];
+    // The slot defaults are the stock palette, in its order.
+    eseqlisp::theme::set_current(eseqlisp::theme::default_theme());
+    assert_eq!(eseqlisp::theme::track_colors().map(|c| [c.r, c.g, c.b]), stock);
+    assert_eq!(stock.map(themed_track_rgb), stock);
+    // Shipped themes may set their own track colors: compare with what they
+    // showed before the edit, not with the stock palette.
+    load(&mut editor, "mac-osx-rune");
+    let before = stock.map(themed_track_rgb);
+
+    let edit_pink = |editor: &mut eseqlisp::Editor| {
+        eval(editor, r#"(eseq.theme-editor/open-picker "track-color-pink")"#);
+        eval(editor, "(eseq.theme-editor/pick-color (list 0 0 1 1))");
+        editor.refresh_runtime_side_effects();
+    };
+    edit_pink(&mut editor);
+    assert_eq!(themed_track_rgb(stock[0]), blue);
+    assert_eq!(stock.map(themed_track_rgb)[1..], before[1..]);
+    let custom = [0.5, 0.4, 0.3];
+    assert_eq!(themed_track_rgb(custom), custom, "a custom color is left alone");
+
+    // Another theme does not inherit the edit.
+    load(&mut editor, "mac-osx-dark");
+    assert_ne!(themed_track_rgb(stock[0]), blue);
+
+    // A theme that tints every track still shows an edited color exactly.
+    load(&mut editor, "phosphor");
+    edit_pink(&mut editor);
+    assert_eq!(themed_track_rgb(stock[0]), blue);
+}
+
+#[test]
+fn views_reading_the_track_palette_redraw_on_every_slot_behind_it() {
+    let mut editor = full_grid_editor_for_scroll_tests();
+    eval(&mut editor, r#"(eseq.theme-editor/load-theme-for-editing "mac-osx-rune")"#);
+    eval(
+        &mut editor,
+        r#"(effect-buffer "*palette-probe*" (label (str (eseq.view-kit/track-palette)) :width 50))"#,
+    );
+    let mut shown = |form: &str| {
+        eval(&mut editor, form);
+        format!("{:?}", buffer_layout(&mut editor, "*palette-probe*"))
+    };
+    let mut last = shown("nil");
+    for slot in ["track-color-pink", "track-color-lime", "track-palette-7", "track-tint"] {
+        let next = shown(&format!("(apply-theme-slots (list (list {slot:?} (list 0 0 1 0.5))))"));
+        assert_ne!(next, last, "{slot} must redraw the view");
+        last = next;
+    }
 }

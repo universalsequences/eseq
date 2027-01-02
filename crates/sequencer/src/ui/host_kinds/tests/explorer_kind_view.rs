@@ -410,6 +410,9 @@ fn explorer_role_chips_clear_and_synth_knob_highlighting() {
     h.editor.set_active_buffer(fx_id);
     render(&mut h);
 
+    if h.editor.active_buffer().name != "*fx*" {
+        h.editor.set_active_buffer(fx_id);
+    }
     let fx_layout = h.editor.widget_layout().expect("armed fx layout");
     assert_laid_out(
         find_debug(&fx_layout, "fx-explorer-map-active-root").expect("explorer map root"),

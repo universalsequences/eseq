@@ -597,13 +597,13 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
             vec![
                 GraphActiveLockValue {
                     value: 2.5,
-                    level: 0.8,
+                    level: 0.75,
                     start_sample: 0,
                     end_sample: 100,
                 },
                 GraphActiveLockValue {
                     value: 4200.0,
-                    level: 0.6,
+                    level: 0.625,
                     start_sample: 200,
                     end_sample: 300,
                 },
@@ -674,7 +674,7 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
     );
     assert_eq!(
         h.eval_graph("n1.lock-values"),
-        h.eval_graph("(list (list 2.5 0.8))")
+        h.eval_graph("(list (list 2.5 0.75))")
     );
     h.shared.state.set_audio_rendered_sample(250);
     h.sync();
@@ -684,7 +684,7 @@ fn graph_syncs_follow_their_key_and_live_fields_are_observed_gated() {
     );
     assert_eq!(
         h.eval_graph("n1.lock-values"),
-        h.eval_graph("(list (list 4200 0.6))")
+        h.eval_graph("(list (list 4200 0.625))")
     );
     assert!(h.computed(f::GRAPH_NODE_SOUNDING) > 0);
     assert!(h.computed(f::GRAPH_NODE_LOCK_VALUES) > 0);

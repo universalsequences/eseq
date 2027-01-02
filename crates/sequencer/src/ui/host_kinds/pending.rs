@@ -16,7 +16,7 @@
 //! `build_pending_content`) is rebuilt only when `pending_content_key`
 //! (`App::pending_revision`, which also moves when a take begins or ends,
 //! plus the pool-content and project-scenes revisions the launches' clips
-//! are read from) or the arrangement structure (the track, scene and cell
+//! are read from, and whether overdub is on) or the arrangement structure (the track, scene and cell
 //! instances it names) moved; the record head, floored to the legacy
 //! quantum (`quantized_pending_head`), re-pushes `pending-head` and the
 //! lanes' `end` (`PendingLaneSpan::end_beat`) when it moves. Every push is
@@ -29,7 +29,7 @@ use super::*;
 pub(super) struct PendingState {
     /// (`pending_content_key`, structure generation, groups generation) the
     /// content was pushed under; `None` forces a rebuild.
-    content: Option<((u64, u64, u64), u64, u64)>,
+    content: Option<(PendingContentKey, u64, u64)>,
     /// The lanes last pushed, with what their ends follow the head by.
     lanes: Vec<(InstanceId, PendingLaneSpan)>,
     /// The quantized head last pushed.

@@ -1426,7 +1426,6 @@ mod tests {
         // defaults remain untouched while each family receives a p-lock.
         let midi_default_before =
             state.pattern.midi_fx_slots[TRACK][0].defaults.get(0);
-        let bus_default_before = app.buses[0].effect_slots[0].defaults[2];
         let rack_before = state.pattern.rack_tracks.lock().unwrap()[TRACK]
             .as_ref()
             .unwrap()
@@ -1458,18 +1457,12 @@ mod tests {
             Some(6.0),
             "printed MIDI-FX p-lock reaches the published scheduler snapshot",
         );
-        dispatch_custom_host_command(
-            "set-bus-effect-param",
-            number_payload(&[
-                ("bus", 0.0),
-                ("slot-idx", 0.0),
-                ("param-idx", 2.0),
-                ("value", 1_600.0),
-            ]),
-            &mut app,
-            &mut editor,
-            &mut ctx,
-        );
+        // Buses have no steps: their knob moves are never diverted into a print.
+        assert!(!crate::step_print::try_latch_param_print(
+            &shared,
+            TRACK,
+            &[(PrintTarget::BusEffect { bus_idx: 0, slot_idx: 0, param_idx: 2 }, 1_600.0)],
+        ));
         dispatch_custom_host_command(
             "set-rack-slot-gain",
             number_payload(&[("track", 0.0), ("slot", 0.0), ("value", 1.5)]),
@@ -1511,8 +1504,6 @@ mod tests {
         );
         state.print_boundary_log.record(TRACK, PRINT_STEP);
         assert!(tick_step_print(&mut app, &shared).printed);
-        assert_eq!(app.buses[0].effect_slots[0].defaults[2], bus_default_before);
-        assert_eq!(app.buses[0].effect_slots[0].plocks.cell(PRINT_STEP, 2).copied(), Some(1_600.0));
         let racks = state.pattern.rack_tracks.lock().unwrap();
         let rack = racks[TRACK].as_ref().unwrap();
         assert_eq!(rack.slots[0].gain, rack_before.slots[0].gain);

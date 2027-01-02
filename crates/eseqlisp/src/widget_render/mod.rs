@@ -789,6 +789,10 @@ pub fn ui_px_scale() -> f32 {
     ui_scale_factor() / UI_DESIGN_REFERENCE_SCALE
 }
 
+/// Marks what the arrangement automates: a knob's dot, a menu's, the curve.
+pub const AUTOMATED_COLOR: crate::backend::Color =
+    crate::backend::Color { r: 0.95, g: 0.33, b: 0.30, a: 1.0 };
+
 /// Convert a raw UI value authored in the macOS 2x design-pixel space into
 /// framebuffer pixels. Geometry derived from framebuffer dimensions or font
 /// metrics, and deliberate one-device-pixel hairlines, must not use this.
@@ -1543,7 +1547,6 @@ static WIDGET_DEFINITIONS: &[&dyn WidgetDefinition] = &[
     &drum_pad::DRUM_PAD_WIDGET,
     &color_picker::COLOR_PICKER_WIDGET,
     &automation_lane::AUTOMATION_LANE_WIDGET,
-    &timeline::curve_lane::CURVE_LANE_WIDGET,
     &curve_editor::CURVE_EDITOR_WIDGET,
 ];
 

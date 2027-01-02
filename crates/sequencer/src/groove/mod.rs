@@ -559,11 +559,11 @@ pub struct GroovePadSource {
     pub hits: Vec<HeardHit>,
 }
 
-fn step_active(pattern: &TrackPatternData, step: usize) -> bool {
+pub(crate) fn step_active(pattern: &TrackPatternData, step: usize) -> bool {
     pattern.track_bits[step / 64] >> (step % 64) & 1 == 1
 }
 
-fn step_timebase(pattern: &TrackPatternData, step: usize) -> Timebase {
+pub(crate) fn step_timebase(pattern: &TrackPatternData, step: usize) -> Timebase {
     pattern.timebase_plock_snapshot[step]
         .map(Timebase::from_index)
         .unwrap_or(pattern.track_params.timebase)

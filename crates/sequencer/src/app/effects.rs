@@ -5062,7 +5062,7 @@ impl App {
             modulator_node_id,
             node_param_idx,
             node_param_span,
-            stored_value,
+            self.effective_bus_slot_param_value(bus_idx, slot_idx, param_idx).unwrap_or(stored_value),
         );
         self.sync_bus_effect_mod_active_defaults(bus_idx, slot_idx);
         Ok(())
@@ -5300,7 +5300,9 @@ impl App {
                 slot.modulator_node_id,
                 param.node_param_idx,
                 param.node_param_span,
-                slot.defaults[param_idx],
+                // Automation or a macro keeps what it drives.
+                self.effective_bus_slot_param_value(bus_idx, slot_idx, param_idx)
+                    .unwrap_or(slot.defaults[param_idx]),
             );
         }
     }
@@ -9175,11 +9177,12 @@ mod tests {
         graph.process_block();
     }
 
-    /// A knob moved during a take is automation from there to the end of the
-    /// clip it is let go under, in what is heard and in what Stop writes; the
-    /// pattern keeps its value and one undo takes it all back.
+    /// A knob moved during a take is automation from there on, over the copies
+    /// of the clip it is let go under and until it is moved again, in what is
+    /// heard and in what Stop writes; the pattern keeps its value and one undo
+    /// takes it all back.
     #[test]
-    fn a_recorded_knob_holds_to_the_clips_end_and_spares_the_pattern() {
+    fn a_recorded_knob_holds_over_copies_of_its_clip_and_spares_the_pattern() {
         use crate::sequencer::{ArrClip, ClipId};
         use std::time::Instant;
         const CUTOFF: usize = 2;
@@ -9214,8 +9217,8 @@ mod tests {
         app.release_automation_at(true, 4.0);
         assert_eq!(heard(&mut app, 7.9), 3_000.0, "let go, it holds");
         let schedule = app.automation_heard(Vec::new(), app.held_automation());
-        assert_eq!((schedule[0].2[0].start_beat, schedule[0].2[0].end_beat), (2.0, 8.0));
-        assert_eq!(heard(&mut app, 8.0), before, "to the clip's end");
+        assert_eq!((schedule[0].2[0].start_beat, schedule[0].2[0].end_beat), (2.0, 16.0));
+        assert_eq!(heard(&mut app, 8.0), 3_000.0, "on into the clip's copy");
 
         // Grabbed again in the next clip, still held at Stop.
         assert!(app.record_automation_at(track, &target, 80.0, 9.0, now));
@@ -9228,7 +9231,7 @@ mod tests {
         let arrangement = app.state.committed_arrangement().unwrap();
         let lane = arrangement.automation_lane(track, &target).unwrap();
         let spans: Vec<_> = lane.spans.iter().map(|span| (span.start_beat, span.end_beat)).collect();
-        assert_eq!(spans, [(2.0, 8.0), (9.0, 16.0)]);
+        assert_eq!(spans, [(2.0, 9.0), (9.0, 16.0)]);
         for (beat, value) in [(2.0, 200.0), (3.0, 400.0), (3.98, 400.0), (4.0, 3_000.0), (7.0, 3_000.0), (15.0, 80.0)] {
             let played = lane.value_at(beat).unwrap();
             assert!((played / value - 1.0).abs() < 0.02, "beat {beat}: {played}");
@@ -9242,10 +9245,154 @@ mod tests {
         assert_eq!(heard(&mut app, 5.0), 3_000.0);
         assert!(app.override_automation(track, &target, 50.0));
         assert_eq!(heard(&mut app, 5.5), 50.0);
-        assert_eq!(heard(&mut app, 8.5), before, "only where automation plays");
+        assert_eq!(heard(&mut app, 1.5), before, "only where automation plays");
         assert_eq!(app.arrangement_overrides()[track], -2);
         app.back_to_song().unwrap();
         assert_eq!(heard(&mut app, 6.0), 3_000.0);
+
+        crate::app::edit::undo(&mut app);
+        assert!(app.state.committed_arrangement().unwrap().automation.is_empty());
+        app.drive_arrangement_automation(None);
+        graph.process_block();
+    }
+
+    /// Let go, a recorded knob holds from clip to clip while their own value
+    /// for it stays the same, whatever the automation has made of it; a
+    /// pattern set otherwise gets its value back, and automation further on
+    /// is kept.
+    #[test]
+    fn a_recorded_knob_holds_until_a_clip_sets_it_otherwise() {
+        use crate::sequencer::{ArrClip, ClipId, ScenePushPoint};
+        use std::time::Instant;
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("automation-hold", 64, 44_100, 2);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        let track = app.graph_controller().add_blank_sampler_track().unwrap();
+        app.add_builtin_effect_sync(track, "Filter").unwrap();
+        let set = |app: &mut App, value: f32| {
+            crate::app::command::apply_command(app, crate::app::command::AppCommand::SetEffectParam {
+                track, slot_idx: 0, param_idx: CUTOFF, value,
+            });
+        };
+        set(&mut app, 200.0);
+        let first = app.state.effective_track_pattern_id(track).unwrap().0;
+        let scene = app
+            .apply_recorded_scene_structure_mutation("Create scene", |app| Ok(crate::app::test_rig::new_scene(app)))
+            .unwrap();
+        app.apply_pattern_launch(&crate::quantized_launch::PatternLaunchTarget::Scene { scene }).unwrap();
+        set(&mut app, 900.0);
+        let second = app.state.effective_track_pattern_id(track).unwrap().0;
+        let clips = |app: &mut App, patterns: &[u64]| {
+            let patterns = patterns.to_vec();
+            app.edit_arrangement("Clips", move |arrangement, _| {
+                arrangement.track_lanes[track] = (patterns.iter().enumerate())
+                    .map(|(at, id)| {
+                        let start = at as f64 * 4.0;
+                        ArrClip::new(ClipId(100 + at as u64), start, start + 4.0, Some(*id))
+                    })
+                    .collect();
+                arrangement.next_clip_id = 200;
+                arrangement.automation.clear();
+                Ok(())
+            })
+            .unwrap();
+        };
+        let target = app.effect_automation_target(track, 0, CUTOFF).unwrap();
+        // Move the knob at beat 5, let go at 6 and stop at 7.
+        let recorded = |app: &mut App| -> Vec<(f64, f64)> {
+            app.begin_song_capture_take(0.0);
+            app.song_transport_mode = crate::app::song_transport::SongTransportMode::ArrangementCapture;
+            assert!(app.record_automation_at(track, &target, 3_000.0, 5.0, Instant::now()));
+            app.release_automation_at(true, 6.0);
+            app.song_transport_mode = crate::app::song_transport::SongTransportMode::SongPlayback;
+            app.finish_song_capture_take(7.0).unwrap();
+            let arrangement = app.state.committed_arrangement().unwrap();
+            let lane = arrangement.automation_lane(track, &target).unwrap();
+            lane.spans.iter().map(|span| (span.start_beat, span.end_beat)).collect()
+        };
+        clips(&mut app, &[first; 5]);
+        assert_eq!(recorded(&mut app), [(5.0, 20.0)], "over every copy, past Stop");
+        clips(&mut app, &[first, first, first, second, first]);
+        assert_eq!(recorded(&mut app), [(5.0, 12.0)], "to the clip that sets it otherwise");
+
+        clips(&mut app, &[first; 5]);
+        let points = vec![ScenePushPoint { beat: 0.0, value: 80.0 }];
+        app.automation_write(track, &target, (14.0, 18.0), points).unwrap();
+        assert_eq!(recorded(&mut app), [(5.0, 14.0), (14.0, 18.0)], "automation further on is kept");
+        graph.process_block();
+    }
+
+    /// A group is automated through its bus: a knob recorded on it holds to
+    /// the end of the last clip on its tracks, plays over what the scenes
+    /// set (a scene change does not knock it out), and one undo takes it back.
+    #[test]
+    fn a_groups_bus_effect_is_recorded_and_played_over_the_scenes() {
+        use crate::sequencer::{ArrClip, ClipId};
+        use std::time::Instant;
+        const CUTOFF: usize = 2;
+        let graph = TestLiveGraph::new("group-automation", 64, 44_100, 3);
+        let mut app = test_app_for_live_graph(&graph, 0);
+        for _ in 0..2 {
+            app.graph_controller().add_blank_sampler_track().unwrap();
+        }
+        let loose = app.add_bus_channel("Loose");
+        let bus = app.group_tracks_recorded(vec![0, 1]).unwrap();
+        let index = app.buses.iter().position(|entry| entry.id == bus).unwrap();
+        app.add_builtin_bus_effect_sync(index, "Filter").unwrap();
+        app.set_bus_effect_param(index, 0, CUTOFF, 500.0).unwrap();
+        let clip = |app: &App, track: usize, end: f64| {
+            let pattern = app.state.effective_track_pattern_id(track).unwrap().0;
+            vec![ArrClip::new(ClipId(track as u64 + 100), 0.0, end, Some(pattern))]
+        };
+        let lanes = [clip(&app, 0, 4.0), clip(&app, 1, 8.0)];
+        app.edit_arrangement("Clips", |arrangement, _| {
+            for (track, clips) in lanes.into_iter().enumerate() {
+                arrangement.track_lanes[track] = clips;
+            }
+            arrangement.next_clip_id = 200;
+            Ok(())
+        })
+        .unwrap();
+        let target = app.effect_automation_target(bus, 0, CUTOFF).unwrap();
+        let volume = crate::process::ParamTarget::TrackVolume;
+        assert!(!app.record_automation_at(loose, &volume, 0.5, 2.0, Instant::now()));
+        assert!(app.automation_write(loose, &volume, (0.0, 1.0), vec![]).is_err(), "no group has it");
+        let heard = |app: &mut App, beat: f64| {
+            app.drive_arrangement_automation(Some(beat));
+            app.effective_bus_slot_param_value(index, 0, CUTOFF).unwrap()
+        };
+
+        app.begin_song_capture_take(0.0);
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::ArrangementCapture;
+        assert!(app.record_automation_at(bus, &target, 3_000.0, 2.0, Instant::now()));
+        app.release_automation_at(true, 2.5);
+        assert_eq!(heard(&mut app, 6.0), 3_000.0, "past the first track's clip");
+        app.song_transport_mode = crate::app::song_transport::SongTransportMode::SongPlayback;
+        app.finish_song_capture_take(10.0).unwrap();
+        let arrangement = app.state.committed_arrangement().unwrap();
+        let spans: Vec<_> = (arrangement.automation_lane(bus, &target).unwrap().spans.iter())
+            .map(|span| (span.start_beat, span.end_beat))
+            .collect();
+        assert_eq!(spans, [(2.0, 8.0)]);
+        assert_eq!(heard(&mut app, 1.0), 500.0);
+        assert_eq!(heard(&mut app, 3.0), 3_000.0);
+
+        // What a scene change sets is stored, and heard once the span ends.
+        app.set_bus_effect_param(index, 0, CUTOFF, 900.0).unwrap();
+        assert_eq!(app.effective_bus_slot_param_value(index, 0, CUTOFF), Some(3_000.0));
+        assert_eq!(heard(&mut app, 8.0), 900.0);
+
+        // One member taken off the arrangement leaves the group on it.
+        app.state.latch_song_manual_override([0]);
+        assert_eq!(heard(&mut app, 3.0), 3_000.0);
+        app.state.clear_song_manual_latch();
+
+        // By hand over it, handed back for this group alone.
+        assert!(app.override_automation(bus, &target, 50.0));
+        assert_eq!(heard(&mut app, 4.0), 50.0);
+        assert!(app.automation_overridden(bus));
+        app.release_automation_overrides(Some(bus.into()));
+        assert_eq!(heard(&mut app, 4.0), 3_000.0);
 
         crate::app::edit::undo(&mut app);
         assert!(app.state.committed_arrangement().unwrap().automation.is_empty());
@@ -9306,7 +9453,7 @@ mod tests {
     /// automation and leave the patterns alone.
     #[test]
     fn the_automation_lane_shows_the_patterns_and_edits_over_them() {
-        use crate::app::automation_lane::AutomationEdit;
+        use crate::app::automation_lane::CurveEdit;
         use crate::sequencer::{ArrClip, ClipId};
         const CUTOFF: usize = 2;
         let graph = TestLiveGraph::new("automation-lane", 64, 44_100, 2);
@@ -9357,25 +9504,25 @@ mod tests {
         assert_eq!(line(&app), [(0.0, 8.0, 300.0), (8.0, 16.0, 700.0), (16.0, 24.0, 300.0)]);
 
         // Dragging the line automates that clip, from the pattern's value.
-        app.edit_shown_automation(track, AutomationEdit::AddPoint { beat: 12.0, value: 1_400.0 }).unwrap();
+        app.edit_shown_automation(track, CurveEdit::AddPoint { beat: 12.0, value: 1_400.0 }).unwrap();
         let spans = |app: &App| app.automation_lane_view(track, None).unwrap().spans;
         let points = |app: &App| -> Vec<(f64, f32)> {
             spans(app)[0].points.iter().map(|point| (point.beat, point.value)).collect()
         };
         assert_eq!(line(&app), [(0.0, 8.0, 300.0), (16.0, 24.0, 300.0)]);
         assert_eq!(points(&app), [(0.0, 700.0), (4.0, 1_400.0)]);
-        app.edit_shown_automation(track, AutomationEdit::AddPoint { beat: 14.0, value: 500.0 }).unwrap();
+        app.edit_shown_automation(track, CurveEdit::AddPoint { beat: 14.0, value: 500.0 }).unwrap();
         let span = spans(&app)[0].id;
         // A point stays between its neighbours, and inside the range.
-        app.edit_shown_automation(track, AutomationEdit::MovePoint { span, index: 1, beat: 30.0, value: 1.0e9 }).unwrap();
+        app.edit_shown_automation(track, CurveEdit::MovePoint { span, index: 1, beat: 30.0, value: 1.0e9 }).unwrap();
         let top = app.graph.effect_descriptors[track][0].params[CUTOFF].max;
         assert_eq!(points(&app), [(0.0, 700.0), (6.0, top), (6.0, 500.0)]);
-        app.edit_shown_automation(track, AutomationEdit::DeletePoint { span, index: 1 }).unwrap();
+        app.edit_shown_automation(track, CurveEdit::DeletePoint { span, index: 1 }).unwrap();
         assert_eq!(points(&app), [(0.0, 700.0), (6.0, 500.0)]);
-        app.edit_shown_automation(track, AutomationEdit::Clear { start: 8.0, end: 12.0 }).unwrap();
+        app.edit_shown_automation(track, CurveEdit::Clear { start: 8.0, end: 12.0 }).unwrap();
         assert_eq!(line(&app)[1], (8.0, 12.0, 700.0), "a cleared stretch is the pattern's again");
         while let Some(span) = spans(&app).first().cloned() {
-            app.edit_shown_automation(track, AutomationEdit::DeletePoint { span: span.id, index: 0 }).unwrap();
+            app.edit_shown_automation(track, CurveEdit::DeletePoint { span: span.id, index: 0 }).unwrap();
         }
         assert_eq!(line(&app)[1], (8.0, 16.0, 700.0), "the last point takes the span along");
         assert_eq!(app.state.pattern.effect_chains[track][0].defaults.get(CUTOFF), 300.0);

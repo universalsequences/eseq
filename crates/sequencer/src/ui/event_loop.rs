@@ -576,6 +576,7 @@ pub(crate) fn run_event_loop(
         std::collections::HashSet::new();
 
     drive_host_loop(&mut backend, |mut backend, action| {
+        let _pass = LoopPassTrace::start();
         if action == HostLoopAction::LiveResize {
             if window_revealed {
                 render_live_resize(&mut editor, backend, &mut frame_pacer, &mut ui_loop_stats);
@@ -808,6 +809,7 @@ pub(crate) fn run_event_loop(
                 .saturating_duration_since(now)
         };
         let mut input_batch = live_input_batch::LiveInputBatch::new();
+        mark_loop_pass("services");
         loop {
             #[cfg(target_os = "macos")]
             let (poll_timeout, event) = (Duration::ZERO, backend.next_queued_backend_event());
@@ -1570,10 +1572,12 @@ pub(crate) fn run_event_loop(
         // finishes AppKit launch, when winit installs its default menu. An
         // earlier installation would be replaced without a Lisp revision change.
         application_menu::sync_context(&menu_state, &mut editor);
+        mark_loop_pass("input");
         #[cfg(target_os = "macos")]
         native_menu.sync(&mut editor);
         #[cfg(target_os = "macos")]
         native_menu.drain(&mut editor);
+        mark_loop_pass("menu");
 
         // Kind `:on-tick` hooks (spores-spec §5.5), before the drain so the
         // commands they queue land this frame. No epoch bump: only the
@@ -2703,6 +2707,7 @@ pub(crate) fn run_event_loop(
 
         let (cols, rows) =
             sync_backend_zoom_and_grid(&mut editor, backend, &mut last_persisted_ui_zoom);
+        mark_loop_pass("commands");
         match reactive_tick_and_render(
             &mut app,
             &mut editor,

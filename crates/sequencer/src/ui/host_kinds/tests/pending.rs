@@ -23,7 +23,7 @@ impl Harness {
     /// record clock at beat 0; returns the anchor instant.
     fn start_capture(&mut self) -> Instant {
         self.app.set_arrangement_view_visible(true);
-        // The Take | Pattern toggle on Take: notes record into takes.
+        // The record target on takes: notes record into takes.
         self.app.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
         self.app.song_transport_play(true).expect("capture starts");
         assert!(self.app.pending_capture_active());
@@ -445,7 +445,7 @@ fn a_recording_push_draws_on_the_push_lane_as_it_happens() {
     let held_end = number(pending(&mut h, "end"));
     assert!(held_end >= 5.9, "a held push runs to the record head: {held_end}");
     assert_eq!(
-        h.eval("(let ((p (first (eseq.arrangement/pending-push-items)))) (len (get (get p :content) :curve)))"),
+        h.eval("(len (get (first (get (eseq.arrangement/push-curve) :spans)) :points))"),
         Value::Number(2.0),
         "the curve so far"
     );
@@ -475,4 +475,26 @@ fn a_recording_push_draws_on_the_push_lane_as_it_happens() {
         Value::Number(1.0),
         "committed at Stop"
     );
+}
+
+/// A parameter is marked as automated from its first recorded move, not from
+/// Stop: on its knob and in its track's menus in the arrangement.
+#[test]
+fn a_recorded_move_is_marked_as_automation_at_once() {
+    let mut h = Harness::new();
+    h.app.set_arrangement_view_visible(true);
+    h.start_capture();
+    h.settle();
+    assert!(h.app.automated_params().is_empty());
+    let volume = sequencer::process::ParamTarget::TrackVolume;
+    assert!(h.app.record_automation(0, &volume, 0.5, Instant::now()));
+    h.settle();
+    assert_eq!(h.app.recorded_automation().1.len(), 1);
+    assert!(h.app.state.committed_arrangement().is_none_or(|song| song.automation.is_empty()));
+    assert_eq!(h.app.automated_params().len(), 1);
+    let marked = h.eval(
+        "(let ((t (first (eseq.kinds/tracks)))) \
+           (len (filter |d| (not (empty? (get d :automated))) t.automation-options)))",
+    );
+    assert_eq!(marked, Value::Number(1.0));
 }

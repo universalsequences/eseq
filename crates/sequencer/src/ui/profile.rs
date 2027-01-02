@@ -401,3 +401,52 @@ pub(crate) fn log_active_voice_counts(state: &SequencerState, track_names: &[Str
         }
     }
 }
+
+thread_local! {
+    /// The running event-loop pass: when its current stage began, and the
+    /// stages finished so far.
+    static LOOP_PASS: std::cell::RefCell<Option<(Instant, Vec<(&'static str, Duration)>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One pass of the event loop, printed when it ends if it took over 8 ms and
+/// `ESEQ_DEBUG_RECORD_STAMP=1`. A key pressed during a pass waits for its end,
+/// so this names what held up a late live note (bead eseq-x4iy6).
+pub(crate) struct LoopPassTrace(Option<Instant>);
+
+impl LoopPassTrace {
+    const SLOW: Duration = Duration::from_millis(8);
+
+    pub(crate) fn start() -> Self {
+        let started = eseqlisp::ui::platform::record_stamp_debug().then(Instant::now);
+        LOOP_PASS.set(started.map(|started| (started, Vec::new())));
+        Self(started)
+    }
+}
+
+/// End the pass's current stage, naming it.
+pub(crate) fn mark_loop_pass(stage: &'static str) {
+    LOOP_PASS.with_borrow_mut(|pass| {
+        if let Some((since, stages)) = pass {
+            stages.push((stage, since.elapsed()));
+            *since = Instant::now();
+        }
+    });
+}
+
+impl Drop for LoopPassTrace {
+    fn drop(&mut self) {
+        let Some(total) = self.0.map(|started| started.elapsed()) else { return };
+        mark_loop_pass("rest");
+        let Some((_, stages)) = LOOP_PASS.take() else { return };
+        if total < Self::SLOW {
+            return;
+        }
+        let stages: Vec<_> = stages
+            .iter()
+            .filter(|(_, took)| *took >= LISTED_PHASE)
+            .map(|(stage, took)| format!("{stage} {:.1}", duration_ms(*took)))
+            .collect();
+        eprintln!("[record-stamp] UI pass took {:.1}ms: {}", duration_ms(total), stages.join(", "));
+    }
+}
