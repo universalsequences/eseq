@@ -71,8 +71,9 @@ they say \"this\", \"line 111\" or \"here\", they mean what it names. It may als
 with notes on what they did in the pane since your last turn (renamed or rejected a \
 package); take both as the current state.\n\
 \n\
-Most of your tools run against a separate, headless eseq with its own project. These read the \
-user's own window instead: `read_buffer` (any open buffer's text as on their screen, unsaved \
+Most of your tools run against a separate, headless eseq with its own project. The project \
+tools, and `track_names`, `find_sounds`, `add_sound_track`, `set_tempo`, `module_kinds` and \
+`add_module`, act on the user's own project. These read the user's own window instead: `read_buffer` (any open buffer's text as on their screen, unsaved \
 edits included), `read_patch` (an open patcher's live DGenLisp, local defmacros and unwired \
 boxes, unsaved edits included), `view_state_live` (the state a drawn view shows: which track is \
 selected, which steps are on), `look` and `what_draws_live` (an image of it, and what draws a \
@@ -227,6 +228,9 @@ struct Shared {
     question: Mutex<Option<SectionQuestion>>,
     /// The user's answer to the question with this id.
     answer: Mutex<Option<(u64, SectionAnswer)>>,
+    /// The names of the running app's Lisp agent tools, as listed when the
+    /// tools started: calls to them go to the app.
+    app_lisp_tools: Mutex<Vec<String>>,
 }
 
 impl LiveContext for Shared {
@@ -283,6 +287,7 @@ impl AgentSession {
                 conversation: Mutex::new(None),
                 question: Mutex::new(None),
                 answer: Mutex::new(None),
+                app_lisp_tools: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -724,6 +729,8 @@ pub fn call_live_tool(context: &dyn LiveContext, name: &str, input: &Value) -> O
         Some(project_tools::call(context, name, input))
     } else if name == project_tools::SNAPSHOT_TOOL {
         Some(project_tools::snapshot(context, input))
+    } else if name == live::LISP_TOOLS_TOOL {
+        Some(live::ask_as(context.host(), context.cancel(), context.client(), LiveAction::LispTools))
     } else {
         None
     }
@@ -739,6 +746,14 @@ struct Tracking<'a> {
 impl ToolBackend for Tracking<'_> {
     fn tools(&mut self) -> Result<Vec<Value>, String> {
         let mut tools = self.tools.tools()?;
+        // The running app's Lisp tools act on the user's project: they take
+        // the place of the headless session's tools of the same names. An
+        // app that does not answer leaves the headless ones.
+        let app_lisp = live::lisp_tools(self.shared).unwrap_or_default();
+        let names: Vec<String> = app_lisp.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect();
+        tools.retain(|tool| !tool["name"].as_str().is_some_and(|name| names.iter().any(|known| known == name)));
+        tools.extend(app_lisp);
+        *lock(&self.shared.app_lisp_tools) = names;
         tools.extend(live::tools());
         tools.extend(audio_tools::tools());
         tools.extend(section_tool::tools());
@@ -758,6 +773,9 @@ impl ToolBackend for Tracking<'_> {
         }
         if project_tools::is_project_tool(name) {
             return project_tools::call(self.shared, name, input);
+        }
+        if lock(&self.shared.app_lisp_tools).iter().any(|known| known == name) {
+            return live::call_lisp_tool(self.shared, name, input);
         }
         let module = input["module"].as_str().filter(|_| WRITE_TOOLS.contains(&name));
         if let Some(module) = module {

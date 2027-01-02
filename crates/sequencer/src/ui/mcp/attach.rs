@@ -1,5 +1,6 @@
 //! `metal_seq mcp --attach`: the bridge's line to the user's running eseq.
-//! The live and project tools go to that app over its live endpoint (see
+//! The live and project tools, and the Lisp agent tools the app has
+//! registered, go to that app over its live endpoint (see
 //! `agent_pane::endpoint`); renders and audio analysis run here, in the
 //! bridge, so a long render never holds the app; every other tool stays with
 //! the bridge's headless session, where it has one (macOS).
@@ -37,7 +38,10 @@ fn instructions_for(headless: bool, window: bool) -> String {
         "The live tools ({look}`read_buffer`, `view_state_live`, `try`, `keep_tried`, `edit_dsp`, \
 `read_patch`, `edit_patch`, `read_ui`, `edit_ui`, …) and the project tools (`list_mixer`, \
 `effect_params`, `set_volume`, `read_pattern`, `write_pattern`, `render_mix`, …) act on that \
-app and its project, within the reach the user has set in the agent pane."
+app and its project, within the reach the user has set in the agent pane. So do the app's \
+own agent tools, which its packages can add to: `track_names`, `find_sounds` and \
+`add_sound_track` (find a preset by tag and add a track playing it), `set_tempo`, and \
+`module_kinds` and `add_module` (add a sequencer such as jaki or spores)."
     );
     if headless {
         format!(
@@ -187,6 +191,8 @@ fn mcp_result(result: ToolResult) -> Json {
 pub(crate) struct Attached {
     line: RefCell<Line>,
     local: Local,
+    /// The names of the app's Lisp agent tools, once asked for.
+    lisp_tools: RefCell<Option<Vec<String>>>,
 }
 
 impl Attached {
@@ -204,6 +210,7 @@ impl Attached {
         Ok(Self {
             line: RefCell::new(Line { writer, reader, next_id: 0, client: "mcp".to_string() }),
             local: Local { host: LiveHost::new(), cancel: AtomicBool::new(false), renders_dir },
+            lisp_tools: RefCell::new(None),
         })
     }
 
@@ -212,15 +219,46 @@ impl Attached {
         self.line.borrow_mut().client = name.to_string();
     }
 
-    /// Whether `name` is a tool this attachment serves, not the headless
-    /// session.
-    pub(crate) fn serves(name: &str) -> bool {
+    /// Whether `name` is one of the attachment's own tools, whatever the
+    /// app has registered.
+    fn built_in(name: &str) -> bool {
         live::is_live_tool(name) || project_tools::is_project_tool(name) || audio_tools::is_audio_tool(name)
     }
 
-    /// The tools this attachment adds, as MCP lists them.
-    pub(crate) fn tools() -> Vec<Json> {
-        Self::tools_for(APP_DRAWS_ITS_WINDOW)
+    /// Whether `name` is a tool this attachment serves, not the headless
+    /// session: one of its own, or one of the app's Lisp agent tools.
+    pub(crate) fn serves(&self, name: &str) -> bool {
+        Self::built_in(name) || self.lisp_tool_names().iter().any(|known| known == name)
+    }
+
+    /// The tools this attachment adds, as MCP lists them: its own, then the
+    /// app's Lisp agent tools as they are now.
+    pub(crate) fn tools(&self) -> Vec<Json> {
+        let lisp = self.ask_lisp_tools();
+        let mut tools = Self::tools_for(APP_DRAWS_ITS_WINDOW);
+        tools.extend(lisp.iter().map(mcp_tool));
+        tools
+    }
+
+    /// Ask the app for its Lisp agent tools and note their names. An app
+    /// that does not answer, or a tool named like one of the attachment's
+    /// own, adds nothing.
+    fn ask_lisp_tools(&self) -> Vec<Json> {
+        let answer = self.line.borrow_mut().call(live::LISP_TOOLS_TOOL, &json!({}));
+        let text = answer.content.iter().find_map(|block| block["text"].as_str()).unwrap_or_default();
+        let tools: Vec<Json> = if answer.is_error { Vec::new() } else { serde_json::from_str(text).unwrap_or_default() };
+        let tools: Vec<Json> = tools.into_iter().filter(|tool| tool["name"].as_str().is_some_and(|name| !Self::built_in(name))).collect();
+        *self.lisp_tools.borrow_mut() = Some(tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect());
+        tools
+    }
+
+    /// The names of the app's Lisp agent tools, asked for once if no list
+    /// was made yet.
+    fn lisp_tool_names(&self) -> Vec<String> {
+        if self.lisp_tools.borrow().is_none() {
+            self.ask_lisp_tools();
+        }
+        self.lisp_tools.borrow().clone().unwrap_or_default()
     }
 
     /// Those tools, with the ones that draw the app's window only when the
@@ -238,7 +276,7 @@ impl Attached {
     /// The MCP result of tool `name`; None when the headless session serves
     /// it.
     pub(crate) fn call(&self, name: &str, input: &Json) -> Option<Json> {
-        if !Self::serves(name) {
+        if !self.serves(name) {
             return None;
         }
         if audio_tools::is_audio_tool(name) {
@@ -284,6 +322,45 @@ mod tests {
         })
     }
 
+    /// The tools `attached` lists when the app's Lisp registry answers `lisp`.
+    fn listed(attached: &Attached, host: &'static LiveHost, lisp: Result<&'static str, &'static str>) -> Vec<String> {
+        let serving = serve(host, move |action| {
+            assert!(matches!(action, LiveAction::LispTools));
+            lisp.map(str::to_string).map_err(str::to_string)
+        });
+        let tools = attached.tools();
+        serving.join().unwrap();
+        tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn the_apps_lisp_tools_are_listed_and_called_on_the_app() {
+        let (endpoint, host, dir) = app();
+        let sockets = endpoint.path().parent().unwrap().to_path_buf();
+        let attached = Attached::connect_in(&sockets, None, dir.path().join("bridge")).unwrap();
+        let lisp = r#"[{"name":"find_sounds","description":"Find.","input_schema":{"type":"object"}},{"name":"look"},{"description":"nameless"}]"#;
+        let names = listed(&attached, host, Ok(lisp));
+        assert_eq!(names.iter().filter(|name| *name == "find_sounds").count(), 1);
+        assert_eq!(names.iter().filter(|name| *name == "look").count(), usize::from(APP_DRAWS_ITS_WINDOW), "a Lisp tool cannot take a built-in name");
+        assert_eq!(names.len(), Attached::tools_for(APP_DRAWS_ITS_WINDOW).len() + 1);
+        assert!(attached.serves("find_sounds") && !attached.serves("eval"));
+
+        let serving = serve(host, |action| {
+            let LiveAction::LispTool { name, input } = action else { panic!("a Lisp tool call") };
+            Ok(format!("{name} {}", input["all"]))
+        });
+        let result = attached.call("find_sounds", &json!({ "all": "role:bass" })).unwrap();
+        serving.join().unwrap();
+        assert_eq!(result["content"][0]["text"], "find_sounds \"role:bass\"");
+
+        // The list is the app's as it is now: a tool it dropped is no longer served.
+        assert!(!listed(&attached, host, Ok("[]")).contains(&"find_sounds".to_string()));
+        assert_eq!(attached.call("find_sounds", &json!({})), None);
+        // An app that cannot list them leaves the attachment's own.
+        assert_eq!(listed(&attached, host, Err("no registry")).len(), Attached::tools_for(APP_DRAWS_ITS_WINDOW).len());
+        drop(endpoint);
+    }
+
     #[test]
     fn live_and_project_tools_go_to_the_app_and_the_rest_stay_headless() {
         let (endpoint, host, dir) = app();
@@ -291,8 +368,9 @@ mod tests {
         let attached = Attached::connect_in(&sockets, None, dir.path().join("bridge")).unwrap();
         attached.set_client("claude-code");
 
+        listed(&attached, host, Ok("[]"));
         assert_eq!(attached.call("eval", &json!({ "code": "1" })), None, "authoring tools are the headless session's");
-        assert!(!Attached::serves("capture") && Attached::serves("look") && Attached::serves("render_mix") && Attached::serves("analyze_audio"));
+        assert!(!attached.serves("capture") && attached.serves("look") && attached.serves("render_mix") && attached.serves("analyze_audio"));
 
         let serving = serve(host, |action| {
             let LiveAction::ReadBuffer { buffer, .. } = action else { panic!("a read_buffer") };
@@ -370,10 +448,10 @@ mod tests {
 
     #[test]
     fn tools_and_results_take_their_mcp_form() {
-        let tools = Attached::tools();
+        let tools = Attached::tools_for(true);
         assert!(tools.iter().all(|tool| tool["name"].is_string() && tool["inputSchema"]["type"] == "object" && tool.get("input_schema").is_none()));
         let mut names: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert!(names.iter().all(|name| Attached::serves(name)), "every listed tool is served");
+        assert!(names.iter().all(|name| Attached::built_in(name)), "every listed tool is served");
         assert!(!names.contains(&project_tools::SNAPSHOT_TOOL));
         let listed = names.len();
         names.sort_unstable();

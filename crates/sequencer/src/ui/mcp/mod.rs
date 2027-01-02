@@ -105,9 +105,11 @@ fn handle(headless: &mut dyn Headless, attached: Option<&Attached>, instructions
         "ping" => json!({}),
         "tools/list" => {
             let mut tools = headless.list();
-            if attached.is_some() {
-                tools.retain(|tool| !tool["name"].as_str().is_some_and(Attached::serves));
-                tools.extend(Attached::tools());
+            if let Some(attached) = attached {
+                // Asked first: it is what tells which names are the app's.
+                let theirs = attached.tools();
+                tools.retain(|tool| !tool["name"].as_str().is_some_and(|name| attached.serves(name)));
+                tools.extend(theirs);
             }
             json!({ "tools": tools })
         }
@@ -324,6 +326,24 @@ mod tests {
         let _endpoint = Endpoint::start_in(&sockets, host, PathBuf::new(), None).unwrap();
         let attached = Attached::connect_in(&sockets, None, PathBuf::new()).unwrap();
 
+        let app = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let call = loop {
+                    if let Some(call) = host.take_requests().pop() {
+                        break call;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
+                assert!(!call.abandoned());
+                let result = match &call.action {
+                    LiveAction::LispTools => r#"[{"name":"find_sounds"}]"#,
+                    LiveAction::Keep => "kept",
+                    _ => panic!("the tool list, then keep_tried"),
+                };
+                call.reply(Ok(result.to_string()));
+            }
+        });
+
         let started = handle(&mut Fake, Some(&attached), "how", &request("initialize", json!({ "clientInfo": { "name": "claude-code" } }))).unwrap();
         assert_eq!(started["result"]["instructions"], "how");
 
@@ -336,19 +356,11 @@ mod tests {
             "the app's look replaces the headless one, where the app has one"
         );
         assert!(names.contains(&"list_mixer") && names.contains(&"analyze_audio"));
+        assert!(names.contains(&"find_sounds"), "the app's Lisp tools are listed too");
 
         let headless = handle(&mut Fake, Some(&attached), "", &request("tools/call", json!({ "name": "eval" }))).unwrap();
         assert_eq!(headless["result"]["content"][0]["text"], "headless eval");
 
-        let app = std::thread::spawn(move || loop {
-            if let Some(call) = host.take_requests().pop() {
-                assert!(!call.abandoned());
-                assert!(matches!(call.action, LiveAction::Keep));
-                call.reply(Ok("kept".to_string()));
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        });
         let live = handle(&mut Fake, Some(&attached), "", &request("tools/call", json!({ "name": "keep_tried" }))).unwrap();
         app.join().unwrap();
         assert_eq!(live["result"], json!({ "content": [{ "type": "text", "text": "kept" }], "isError": false }));
@@ -363,14 +375,22 @@ mod tests {
         let sockets = dir.path().join("sockets");
         let _endpoint = Endpoint::start_in(&sockets, host, PathBuf::new(), None).unwrap();
         let attached = Attached::connect_in(&sockets, None, PathBuf::new()).unwrap();
-        let app = std::thread::spawn(move || loop {
-            if let Some(call) = host.take_requests().pop() {
+        let app = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let call = loop {
+                    if let Some(call) = host.take_requests().pop() {
+                        break call;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                };
                 assert_eq!(call.client(), Some("codex"));
-                assert!(matches!(call.action, LiveAction::Keep));
-                call.reply(Ok("kept".to_string()));
-                return;
+                let result = match &call.action {
+                    LiveAction::LispTools => r#"[{"name":"set_tempo"}]"#,
+                    LiveAction::Keep => "kept",
+                    _ => panic!("the tool list, then keep_tried"),
+                };
+                call.reply(Ok(result.to_string()));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
         });
 
         let input = [
@@ -392,6 +412,7 @@ mod tests {
         assert_eq!(answers[0]["result"]["instructions"], "how");
         let names: Vec<&str> = answers[1]["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
         assert!(names.contains(&"try") && names.contains(&"list_mixer") && names.contains(&"render_mix"), "{names:?}");
+        assert!(names.contains(&"set_tempo"), "the app's Lisp tools are listed too");
         assert!(!names.contains(&"eval"), "no headless tools without a headless app");
         assert_eq!(answers[2]["result"], json!({ "content": [{ "type": "text", "text": "kept" }], "isError": false }));
         assert_eq!(answers[3]["result"]["isError"], true);

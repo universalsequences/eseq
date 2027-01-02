@@ -106,10 +106,11 @@ fn answer(line: &[u8], caller: &Caller) -> Json {
         _ => return fail("`input` is an object".to_string()),
     };
     let named = Named { caller, client: client_key(request["client"].as_str().unwrap_or_default()) };
-    match call_live_tool(&named, tool, &input) {
-        Some(result) => json!({ "id": id, "result": { "content": result.content, "is_error": result.is_error } }),
-        None => fail(format!("`{tool}` is not a live or project tool")),
-    }
+    // Any other name is one of the app's Lisp agent tools, or the app says
+    // it is not.
+    let result = call_live_tool(&named, tool, &input)
+        .unwrap_or_else(|| sequencer::agent::harness::live::call_lisp_tool(&named, tool, &input));
+    json!({ "id": id, "result": { "content": result.content, "is_error": result.is_error } })
 }
 
 fn respond(stream: &mut UnixStream, response: &Json) -> io::Result<()> {
@@ -351,6 +352,35 @@ mod tests {
     }
 
     #[test]
+    fn any_other_tool_name_is_asked_of_the_apps_lisp_tools() {
+        let (endpoint, host, _dir) = endpoint();
+        let (mut stream, mut reader) = connect(&endpoint);
+        let app = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let request = loop {
+                    if let Some(request) = host.take_requests().pop() {
+                        break request;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(request.client(), Some("test"));
+                let result = match &request.action {
+                    LiveAction::LispTools => Ok(r#"[{"name":"find_sounds"}]"#.to_string()),
+                    LiveAction::LispTool { name, input } if name == "find_sounds" => Ok(format!("sounds tagged {}", input["all"])),
+                    LiveAction::LispTool { name, .. } => Err(format!("`{name}` is not a tool of the running eseq.")),
+                    _ => panic!("a Lisp tool call"),
+                };
+                request.reply(result);
+            }
+        });
+        let listed = exchange(&mut stream, &mut reader, r#"{"id": 1, "client": "test", "tool": "lisp_tools"}"#);
+        assert_eq!(listed["result"]["content"][0]["text"], r#"[{"name":"find_sounds"}]"#);
+        let found = exchange(&mut stream, &mut reader, r#"{"id": 2, "client": "test", "tool": "find_sounds", "input": {"all": "role:bass"}}"#);
+        assert_eq!(found["result"], json!({ "content": [{ "type": "text", "text": "sounds tagged \"role:bass\"" }], "is_error": false }));
+        app.join().unwrap();
+    }
+
+    #[test]
     fn a_line_that_is_not_a_call_gets_an_error_and_queues_nothing() {
         let (endpoint, host, _dir) = endpoint();
         let (mut stream, mut reader) = connect(&endpoint);
@@ -362,8 +392,6 @@ mod tests {
         assert_eq!(error(response), "`tool` is required");
         assert_eq!(error(exchange(&mut stream, &mut reader, r#"{"id": 1, "tool": "look", "input": 3}"#)), "`input` is an object");
         assert_eq!(error(exchange(&mut stream, &mut reader, r#"{"id": 1, "tool": "look", "client": 3}"#)), "`client` is a string");
-        // Authoring tools stay with the headless server.
-        assert_eq!(error(exchange(&mut stream, &mut reader, r#"{"id": 1, "tool": "eval"}"#)), "`eval` is not a live or project tool");
         // A tool's own refusal is a result, as the pane's agent sees it.
         let refused = exchange(&mut stream, &mut reader, r#"{"id": 2, "tool": "read_buffer"}"#);
         assert_eq!(refused["result"]["is_error"], true);

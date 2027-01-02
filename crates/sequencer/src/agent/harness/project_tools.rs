@@ -55,7 +55,6 @@ const MIX_EDIT_TOOLS: [&str; 5] =
 
 /// Why `tool` may not run at `reach`, when it may not.
 fn refused(tool: &str, reach: &str) -> Option<String> {
-    let level = |reach: &str| REACHES.iter().position(|known| *known == reach).unwrap_or(0);
     let needs = if tool == WRITE_PATTERN_TOOL || tool == ADD_MODULATOR_TRACK_TOOL {
         "parts"
     } else if tool == TRANSPOSE_TOOL || tool == SET_INSTRUMENT_PARAMS_TOOL || tool == PATCH_CABLE_TOOL {
@@ -65,6 +64,19 @@ fn refused(tool: &str, reach: &str) -> Option<String> {
     } else {
         return None;
     };
+    refused_at(reach, needs)
+}
+
+/// Why a tool that needs reach `needs` may not run at `reach`, when it may
+/// not. "read" needs nothing; a need that is no known reach is held to the
+/// most there is.
+pub fn refused_at(reach: &str, needs: &str) -> Option<String> {
+    if needs == "read" {
+        return None;
+    }
+    let level = |reach: &str| REACHES.iter().position(|known| *known == reach);
+    let needs = if level(needs).is_some() { needs } else { REACHES[REACHES.len() - 1] };
+    let level = |reach: &str| level(reach).unwrap_or(0);
     (level(reach) < level(needs)).then(|| match (reach, needs) {
         ("suggest", _) => "The user has set this pane to suggest only: you may measure and read, and change nothing. \
             Tell them exactly what you would change, on which track or bus, from what value to what value."

@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -85,6 +85,35 @@ pub enum LiveAction {
     EditUi { ui_source: Option<String>, revert: bool },
     /// Read or change the user's project (see [`ProjectAction`]).
     Project(ProjectAction),
+    /// List the Lisp agent tools the app has registered
+    /// (`eseq.agent-tools`), as a JSON array of tool definitions.
+    LispTools,
+    /// Run the app's Lisp agent tool `name` with `input`, on the user's
+    /// project, within the reach the tool declares.
+    LispTool { name: String, input: Value },
+}
+
+/// The call that lists the app's Lisp agent tools. It is how a caller learns
+/// which other names it can call; no agent is offered it.
+pub const LISP_TOOLS_TOOL: &str = "lisp_tools";
+
+/// The Lisp agent tools the running app has registered, as tool definitions
+/// (`name`, `description`, `input_schema`). They are the app's own
+/// `find_sounds`, `add_sound_track`, … and whatever its packages add.
+pub fn lisp_tools(context: &dyn LiveContext) -> Result<Vec<Value>, String> {
+    let result = ask_as(context.host(), context.cancel(), context.client(), LiveAction::LispTools);
+    let text = result.content.iter().find_map(|block| block["text"].as_str()).unwrap_or_default();
+    if result.is_error {
+        return Err(text.to_string());
+    }
+    serde_json::from_str(text).map_err(|error| format!("the app's tool list could not be read: {error}"))
+}
+
+/// Run the app's Lisp agent tool `name` on the user's project and wait for
+/// its answer.
+pub fn call_lisp_tool(context: &dyn LiveContext, name: &str, input: &Value) -> ToolResult {
+    let action = LiveAction::LispTool { name: name.to_string(), input: input.clone() };
+    ask_as(context.host(), context.cancel(), context.client(), action)
 }
 
 /// A channel of the mixer, by index from 0.
@@ -232,6 +261,17 @@ impl LiveHost {
             mix_changes: Mutex::new(MixChanges::default()),
             outside_changes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The reach, to set in a test of another crate.
+    #[doc(hidden)]
+    pub fn reach_for_tests(host: &LiveHost) -> MutexGuard<'_, String> {
+        lock(&host.reach)
+    }
+
+    /// How far the user lets an agent reach into the project now.
+    pub fn reach(&self) -> String {
+        lock(&self.reach).clone()
     }
 
     /// The calls waiting for the app, oldest first, for the UI thread to run

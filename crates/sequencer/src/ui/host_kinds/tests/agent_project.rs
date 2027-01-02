@@ -435,3 +435,74 @@ fn the_pane_draws_a_card_for_each_outside_agents_tried_forms_and_mix_changes() {
     assert_eq!(shown(&mut h, "(get (eseq.agent-pane/tried-payload \"codex\" nil) :client)"), "\"codex\"");
     assert_eq!(shown(&mut h, "(len (eseq.agent-pane/tried-payload nil nil))"), "0");
 }
+
+#[test]
+fn the_apps_lisp_tools_change_the_users_project_within_their_reach() {
+    use crate::agent_pane::lisp_tools::{call, specs};
+    use sequencer::agent::harness::{live_host, LiveHost};
+    // The whole UI, as the app boots it: the pane's module loads the registry.
+    let mut h = Harness::with_root(UiRoot::Distro);
+    h.sync();
+    let listed: Json = serde_json::from_str(&specs(&mut h.editor).unwrap()).unwrap();
+    let names: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+    for name in ["track_names", "find_sounds", "add_sound_track", "set_tempo", "module_kinds", "add_module"] {
+        assert!(names.contains(&name), "{name} is listed: {names:?}");
+    }
+    let bpm = |h: &Harness| h.app.state.transport.bpm.load(Ordering::Relaxed);
+    let (tempo, tracks) = (bpm(&h), h.app.tracks.len());
+    assert_ne!(tempo, 97);
+
+    // At the reach a pane starts with, reading tools run and the rest are refused.
+    assert_eq!(*LiveHost::reach_for_tests(live_host()), "mix");
+    assert!(call(&mut h.editor, "track_names", &json!({})).unwrap().starts_with("0  "));
+    assert!(call(&mut h.editor, "module_kinds", &json!({})).unwrap().contains("jaki  alez.jaki.kind\n"));
+    let sounds = call(&mut h.editor, "find_sounds", &json!({ "all": "role:kick", "limit": 1 })).unwrap();
+    assert!(sounds.contains("(load: \"Drums/808 Kick/\")"), "{sounds}");
+    for (name, input) in [
+        ("set_tempo", json!({ "bpm": 97 })),
+        ("add_module", json!({ "kind": "jaki" })),
+        ("add_sound_track", json!({ "instrument": "Drums/808 Kick/" })),
+    ] {
+        let refused = call(&mut h.editor, name, &input).unwrap_err();
+        assert!(refused.contains("write patterns or add tracks"), "{name}: {refused}");
+    }
+    h.drain();
+    assert_eq!((bpm(&h), h.app.tracks.len()), (tempo, tracks), "a refused call changes nothing");
+
+    // With parts allowed they act on this project, as the user's own edits do.
+    *LiveHost::reach_for_tests(live_host()) = "parts".to_string();
+    assert_eq!(call(&mut h.editor, "set_tempo", &json!({ "bpm": 97 })).unwrap(), "Tempo set to 97 BPM.");
+    h.drain();
+    assert_eq!(bpm(&h), 97);
+    h.undo();
+    assert_eq!(bpm(&h), tempo, "the user can undo it");
+    assert_eq!(call(&mut h.editor, "set_tempo", &json!({ "bpm": 97 })).unwrap(), "Tempo set to 97 BPM.");
+    assert!(call(&mut h.editor, "set_tempo", &json!({ "bpm": 900 })).unwrap().starts_with("The tempo was not changed: 900"));
+    h.drain();
+    assert_eq!(bpm(&h), 97);
+
+    let modules = crate::host_commands::instances::instance_ids(&h.app);
+    assert_eq!(call(&mut h.editor, "add_module", &json!({ "kind": "Jaki" })).unwrap(), "Adding a jaki module from alez.jaki.kind.");
+    h.drain();
+    assert_eq!(crate::host_commands::instances::instance_ids(&h.app).difference(&modules).count(), 1, "a jaki was added");
+    assert!(call(&mut h.editor, "add_module", &json!({ "kind": "nope" })).unwrap().starts_with("No kind named nope."));
+    h.drain();
+    assert_eq!(crate::host_commands::instances::instance_ids(&h.app).len(), modules.len() + 1);
+
+    // The instrument compiles in the background, so only the command the
+    // browser's own Add sends is checked here, not the new track.
+    let adding = call(&mut h.editor, "add_sound_track", &json!({ "instrument": "Drums/808 Kick/", "preset": "Spinz Slide" })).unwrap();
+    assert_eq!(adding, "Adding a track: Drums/808 Kick/ at preset Spinz Slide");
+    let queued: Vec<String> = h
+        .editor
+        .drain_host_commands()
+        .into_iter()
+        .filter_map(|command| match command {
+            HostCommand::Custom { name, payload } if name == "add-track-instrument" => Some(h.editor.runtime().format_value(&payload)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert!(queued[0].contains("\"Drums/808 Kick/\"") && queued[0].contains("\"Spinz Slide\""), "{queued:?}");
+    *LiveHost::reach_for_tests(live_host()) = "mix".to_string();
+}

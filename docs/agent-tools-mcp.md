@@ -105,6 +105,11 @@ With `--attach` the tools split three ways:
   `edit_patch`, `read_ui`, `edit_ui`) and its project tools (`list_mixer`,
   `effect_params`, `set_volume`, `read_pattern`, `write_pattern`, …). They
   are held to the reach you set in the agent pane, as the pane's agent is.
+  The app's Lisp agent tools run there too: `track_names`, `find_sounds`,
+  `add_sound_track`, `set_tempo`, `module_kinds`, `add_module`, and any a
+  package adds with `define-agent-tool` (see below). The server asks the app
+  for them each time the client lists tools, and a tool the app has replaces
+  the headless one of the same name.
 - **In the server**: `render_mix` asks the app to write the project out and
   runs the render itself, so a long render never holds the app;
   `render_bands`, `analyze_audio` and `compare_audio` run there too. Its
@@ -152,8 +157,28 @@ be written in Lisp goes in the registry, `content/ui/agent-tools.lisp`
 (define-agent-tool "ring_lengths"
   :doc "Each ring's step count."
   :params '((instance :integer "Instance id") (verbose :bool "Long form" :optional true))
+  :reach "read"
   :run (lambda (args) …))
 ```
 
 `run` reads `args.instance`. It returns a string (shown as is) or any value
 (printed). Host tools win a name clash.
+
+The running app serves the same registry to the agent pane's agent and to
+servers attached with `--attach`, where a tool acts on your own project.
+There it is held to the reach you set in the pane, so say what the tool does
+with `:reach`: `"read"` changes nothing, `"mix"` edits the mixer, `"sound"`
+changes how a track sounds, `"parts"` writes patterns, adds tracks or
+modules, or changes the tempo. A tool that gives none is held to `"parts"`.
+A headless session does not check it: that project is its own.
+
+The registry's own tools:
+
+| Tool | Reach | What it does |
+| --- | --- | --- |
+| `track_names` | read | The project's tracks, by index. |
+| `find_sounds` | read | Instrument presets by tag. |
+| `add_sound_track` | parts | A new track playing an instrument, at a preset. |
+| `set_tempo` | parts | The project tempo, 20 to 300 BPM, as one undo step. |
+| `module_kinds` | read | The kinds Add Module can make (jaki, spores, …). |
+| `add_module` | parts | A new module of a kind, as Add Module does. |

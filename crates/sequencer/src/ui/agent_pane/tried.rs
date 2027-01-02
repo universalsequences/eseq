@@ -283,6 +283,8 @@ pub(super) fn serve(editor: &mut Editor, client: Option<&str>, action: &LiveActi
             Err("UI authoring tools are served by the app".to_string())
         }
         LiveAction::Project(_) => Err("project tools are served by the app".to_string()),
+        LiveAction::LispTools => super::lisp_tools::specs(editor),
+        LiveAction::LispTool { name, input } => super::lisp_tools::call(editor, name, input),
         LiveAction::DgenValues { buffer, names, track, inputs } => {
             super::context::dgen_values_live(editor, buffer, names, *track, inputs)
         }
