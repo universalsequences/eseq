@@ -6619,11 +6619,53 @@ use panel_kinds_seed::*;
             tree.props.get("current-key"),
             Some(&Value::String("instrument-id".to_string()))
         );
-        assert_eq!(
-            tree.props.get("current-value"),
-            Some(&Value::String("factory:core/triton".to_string()))
-        );
+        // One entry per track, its `selected` bound: the tree reads which is
+        // in use as it paints.
+        let Some(Value::List(marks)) = tree.props.get("current-value") else {
+            panic!("the tree marks the tracks' instruments");
+        };
+        let ids: Vec<String> = marks
+            .iter()
+            .map(|mark| match &*mark.borrow() {
+                Value::Map(mark) => {
+                    assert!(matches!(&*mark["on"].borrow(), Value::ReactiveRef { .. }));
+                    match &*mark["value"].borrow() {
+                        Value::String(id) => id.clone(),
+                        other => panic!("instrument id, got {other:?}"),
+                    }
+                }
+                other => panic!("mark map, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["builtin:sampler", "factory:core/triton"]);
         assert!(!eseqlisp::widget_render::layout_wants_animation_frames(tree));
+    }
+
+    /// Selecting a track must not rebuild the browser: its panel lists the
+    /// whole library, which made every track click slow.
+    #[test]
+    fn metal_seq_browser_does_not_render_on_track_selection() {
+        let mut editor = browser_editor_on_instrument_tab();
+        seed_browser_tracks(&mut editor, &["sampler", "custom"], 1);
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let rendered = |editor: &Editor| {
+            editor
+                .runtime()
+                .last_ui_invalidation_trace()
+                .expect("a reactive cycle ran")
+                .affected_buffers
+                .contains(&"*samples*".to_string())
+        };
+        select_kind_current_track(&mut editor, 2, 0);
+        assert!(!rendered(&editor), "the selection moved");
+        show_browser_track(&mut editor, 0);
+        assert!(!rendered(&editor), "the sidebar's track followed");
+        assert_eq!(
+            browser_view_field(&mut editor, "sample-pick", "shown-track"),
+            Value::Instance(kind_track(editor.runtime(), 0)),
+            "the sample view still follows the selected track"
+        );
     }
 
     #[test]
@@ -31106,6 +31148,48 @@ use panel_kinds_seed::*;
             find_layout_node_by_debug_name(&layout, "process-chain-panel").is_none(),
             "tracks without attached processes must not show a process panel"
         );
+    }
+
+    /// Play and Stop move the track's bound sound. Only the header badge may
+    /// follow, not the whole instrument panel.
+    #[test]
+    fn metal_seq_fx_sound_binding_change_renders_only_its_badge() {
+        let mut editor = full_grid_editor_for_scroll_tests();
+        let mut panel_seed = PanelSeed::default();
+        panel_seed.instrument_panel = test_list(vec![Value::Map(test_instrument_map())]);
+        set_kind_instrument_types(&mut editor, &["custom"]);
+        seed_panel_kinds(&mut editor, &panel_seed);
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let fx_id = editor.buffers.iter().find(|buffer| buffer.name == "*fx*").unwrap().id;
+        editor.set_active_buffer(fx_id);
+        editor.set_layout_viewport(180, 18);
+        let badge = |editor: &mut Editor| {
+            find_layout_node_by_debug_name(
+                &editor.widget_layout().expect("instrument panel layout"),
+                "instrument-sound-binding-badge",
+            )
+            .cloned()
+        };
+        assert!(badge(&mut editor).is_none(), "no bound sound, no badge");
+
+        let device = (editor.runtime_mut())
+            .eval_str(
+                "(let ((s eseq.kinds/selection)) (eseq.effects.devices/instrument-of s.track))",
+            )
+            .expect("the track's instrument");
+        let Some(Value::Instance(device)) = device else {
+            panic!("an instrument device, got {device:?}");
+        };
+        let before = editor.runtime().ui_work_counters();
+        set_field(editor.runtime_mut(), device, "sound-binding", Value::String("Pattern 2".into()));
+        editor.runtime_mut().run_reactive_cycle();
+        editor.refresh_runtime_side_effects();
+        let work = editor.runtime().ui_work_counters().since(&before);
+        assert_eq!(work.full_buffer_reruns, 0, "{work:?}");
+        let node = badge(&mut editor).expect("the badge shows the bound sound");
+        assert_finite_nonzero_rect(&node, "sound badge");
+        assert!(find_layout_node_by_text(&node, "Pattern 2").is_some());
     }
 
     /// A program script's draft (`draft/<name>`) has no saved instrument to

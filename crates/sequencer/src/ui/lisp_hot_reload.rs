@@ -74,7 +74,7 @@ pub(crate) fn content_library_epoch() -> u64 {
 /// library epoch, which the next tick pushes to `browser.library-epoch`.
 pub(crate) fn bump_content_library_epoch(editor: &mut Editor) {
     // Instruments came or went: the preset index rebuilds in the background.
-    sequencer::lisp_host::refresh_preset_name_index();
+    sequencer::lisp_host::clear_instrument_preset_bank_cache();
     CONTENT_LIBRARY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     editor.mark_needs_redraw();
 }

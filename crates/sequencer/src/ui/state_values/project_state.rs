@@ -425,11 +425,11 @@ fn present_sidebar_from(app: &app::App, inputs: SidebarInputs) {
 }
 
 /// [`sync_sidebar_browser`], skipped while the sidebar's inputs match the
-/// ones it was last synced from (by any caller). A song-row change moves
-/// these only when the row swaps the track's sound; rebuilding regardless
-/// re-resolves the preset banks on every row (~30-60ms on the UI thread,
-/// a visible hitch in the arrangement scroll). Preset saves change the lists
-/// without changing the inputs, so they call the unconditional sync.
+/// ones it was last synced from (by any caller). Play, Stop, a launch or a
+/// song-row change moves these only when it swaps the track's sound, and
+/// resolving preset banks can take ~50ms each on the UI thread. Preset saves
+/// and package installs change the lists without changing the inputs, so they
+/// call the unconditional sync.
 pub(crate) fn sync_sidebar_browser_if_inputs_changed(app: &app::App, track: usize) {
     let inputs = sidebar_inputs(app, track);
     if LAST_SIDEBAR_INPUTS.with(|last| last.borrow().as_ref() == Some(&inputs)) {

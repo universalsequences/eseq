@@ -1,5 +1,6 @@
 use super::*;
 use eseqlisp::ui::platform::{
+    record_stamp_debug,
     clipboard_shortcut_modifier_for, has_primary_shortcut_modifier,
     has_primary_shortcut_modifier_for, has_sequencer_shortcut_modifier,
     is_exact_primary_shortcut_modifier, is_exact_primary_shortcut_modifier_for,
@@ -1834,16 +1835,6 @@ pub(crate) fn apply_live_trigger_stamps(
             );
         }
     });
-}
-
-/// `ESEQ_DEBUG_RECORD_STAMP=1` traces every live-recording stamp decision
-/// (bead eseq-2awi): stamped positions as they drain, fallbacks at release,
-/// and the final written step, so a note the performer hears misplaced can be
-/// tied to the exact resolution path that produced it.
-fn record_stamp_debug() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED
-        .get_or_init(|| std::env::var("ESEQ_DEBUG_RECORD_STAMP").is_ok_and(|value| value == "1"))
 }
 
 /// How long after its press a still-unstamped target may be restamped at the

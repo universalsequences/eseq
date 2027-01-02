@@ -1486,9 +1486,9 @@ struct PresetBankCacheKey {
 /// the written file. Each entry remembers *all* the files it was merged from
 /// (factory base plus user overlay), so invalidating either one drops it.
 /// Edits made by another process to a bank this process has already read are
-/// not observed until something invalidates it. Instruments with no bank on
-/// disk at all are deliberately *not* cached, so a bank that appears later (a
-/// fork, an external copy) is picked up without an invalidation hook.
+/// not observed until something invalidates it. "No bank at all" is cached the
+/// same way, under the places a bank would be written: finding that out walks
+/// the instrument directories (~50ms), and the sidebar asks on the UI thread.
 #[derive(Default)]
 struct PresetBankCache {
     entries: std::collections::HashMap<PresetBankCacheKey, PresetBankCacheEntry>,
@@ -1562,9 +1562,8 @@ impl PresetBankCache {
 // ── Preset name index ───────────────────────────────────────────────────
 // Every saved instrument's preset names, for search (the command palette
 // finds a preset by name inside its instrument). Resolving where a bank
-// would live costs a directory walk, and instruments without a bank are
-// never kept in the bank cache, so asking each instrument on demand stalls
-// the UI. The index is built on a background thread at startup and when the
+// would live costs a directory walk, so asking each instrument on demand
+// stalls the UI. The index is built on a background thread at startup and when the
 // content library changes on disk, records "no presets" too, and drops just
 // the instruments whose bank a save or watcher invalidates (they reload on
 // their next lookup).
@@ -1825,15 +1824,7 @@ fn cached_preset_bank_with_paths(
         None => None,
     };
     let presets = match (base, overlay) {
-        // No bank anywhere is not cached: there is no entry to invalidate
-        // later, so caching it would make "this instrument has no presets"
-        // permanent for the life of the process even after a bank appears.
-        (None, None) => {
-            return Ok(CachedPresetBank {
-                presets: std::sync::Arc::new(Vec::new()),
-                user_names: std::sync::Arc::new(Vec::new()),
-            })
-        }
+        (None, None) => Vec::new(),
         (Some(base), None) => base,
         (None, Some(overlay)) => overlay,
         (Some(base), Some(overlay)) => merge_preset_banks(&base, &overlay),
@@ -1893,6 +1884,14 @@ pub fn load_user_instrument_presets(name: &str) -> io::Result<Vec<InstrumentPres
 /// other call in the same sequence happening to invalidate the same key first.
 pub fn invalidate_instrument_preset_bank_cache_at(path: &Path) {
     preset_bank_cache().lock().unwrap().invalidate_path(path);
+}
+
+/// Drop every cached preset list and re-index their names: the content library
+/// changed (a package installed, instruments added or moved), so any
+/// instrument may have gained a bank.
+pub fn clear_instrument_preset_bank_cache() {
+    preset_bank_cache().lock().unwrap().entries.clear();
+    refresh_preset_name_index();
 }
 
 /// The user overlay bank for a *factory* instrument source path, if one exists
@@ -3733,33 +3732,25 @@ mod tier_id_tests {
             .invalidate_key_and_path(&key, None);
     }
 
+    /// The sidebar asks on Play and on every track switch; walking the
+    /// instrument directories each time stalled the UI by 100ms (eseq-x4iy6).
     #[test]
-    fn a_missing_preset_bank_is_not_cached_as_a_permanent_empty_bank() {
+    fn a_missing_preset_bank_is_looked_for_once_until_a_preset_is_saved() {
         let (paths, root) = test_paths("missing-preset-bank");
-        let instrument_name = "user:cache/missing";
+        let name = "user:cache/missing";
         write_folder_instrument(&paths.user_instruments_dir(), "cache/missing", "initial");
+        let presets = || cached_instrument_presets_with_paths(&paths, name).unwrap();
+        assert!(presets().is_empty(), "an instrument with no bank on disk reads as empty");
 
-        assert!(
-            cached_instrument_presets_with_paths(&paths, instrument_name)
-                .unwrap()
-                .is_empty(),
-            "an instrument with no bank on disk reads as empty"
-        );
+        let bank_path = instrument_preset_path_with_paths(&paths, name).unwrap();
+        write_preset_bank(&bank_path, name, &["Written outside the app"]);
+        assert!(presets().is_empty(), "a warm lookup must not search the disk again");
 
-        let bank_path = instrument_preset_path_with_paths(&paths, instrument_name).unwrap();
-        std::fs::create_dir_all(bank_path.parent().unwrap()).unwrap();
-        write_preset_bank(&bank_path, instrument_name, &["Appeared"]);
-        assert_eq!(
-            cached_instrument_presets_with_paths(&paths, instrument_name).unwrap()[0].name,
-            "Appeared",
-            "a bank that appears after a miss must be picked up without an explicit invalidation"
-        );
+        save_instrument_presets_with_paths(&paths, name, &[preset("Saved")]).unwrap();
+        assert_eq!(names(&presets()), ["Saved"], "a save in the app shows at once");
 
-        let key = preset_bank_cache_key(&paths, instrument_name);
-        preset_bank_cache()
-            .lock()
-            .unwrap()
-            .invalidate_key_and_path(&key, None);
+        let key = preset_bank_cache_key(&paths, name);
+        preset_bank_cache().lock().unwrap().invalidate_key_and_path(&key, None);
         std::fs::remove_dir_all(root).unwrap();
     }
 

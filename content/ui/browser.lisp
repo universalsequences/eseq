@@ -1906,9 +1906,10 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; The tree greys that row (Finder's unfocused selection), leaving blue to
 ;; mean "Enter loads this". The load itself is announced by the app toast;
 ;; the row being compiled carries a spinner (:loading-value).
-(def current-track-instrument-id ()
-  (let ((t selection.track))
-    (if t t.instrument-id "")))
+;; Each track's `selected` is bound, so selecting a track repaints the tree
+;; instead of rebuilding the library listing around it.
+(def track-instrument-marks ()
+  (map (lambda (t) (dict :value t.instrument-id :on #'t.selected)) (tracks)))
 
 (def create-picker ()
   (v-stack :key "create-picker-panel" :width :fill :gap 0.5 :flex 1
@@ -1928,7 +1929,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
           :on-select (lambda (item) (focus-create-item item))
           :on-activate (lambda (item) (select-create-item item))
           :current-key "instrument-id"
-          :current-value (current-track-instrument-id)
+          :current-value (track-instrument-marks)
           :loading-value instrument-pick.loading)))))
 
 (def tab-items ()
@@ -3125,7 +3126,7 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
                 :on-modified-activate (lambda (item) (select-create-item item))
                 :on-right-click (lambda (event) (open-instrument-menu event))
                 :current-key "instrument-id"
-                :current-value (current-track-instrument-id)
+                :current-value (track-instrument-marks)
                 :loading-value instrument-pick.loading))))))))
 
 (def audio-fx-toolbar ()
@@ -4291,9 +4292,11 @@ Previews each preset as you move through the list; Esc puts the loaded one back.
 ;; The patch editor's save / run mode / leave controls are its toolbar's
 ;; (ui/patch-toolbar.lisp), so the browser is the browser while it is open.
 (def build-widgets ()
-  (do
-    (sync-track-search)
-    (list (tabbed-content))))
+  (list (tabbed-content)))
+
+;; Not in the render: it reads the current track, so each selection would
+;; re-render the whole browser.
+(observe (sync-track-search))
 
 ;; ── Reactive rendering (like ui/main.lisp) ──
 
