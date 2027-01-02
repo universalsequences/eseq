@@ -67,6 +67,8 @@ pub enum SliceWarpMode {
     Beats,
     /// Pitch-independent harmonic/polyphonic phase-vocoder time-stretch from `slice_bpm` to canvas tempo.
     Complex,
+    /// Pitch-independent formant-preserving time-stretch (`Complex Pro`).
+    ComplexPro,
     /// Varispeed tempo fit from `slice_bpm` to canvas tempo (pitch follows tempo).
     Repitch,
 }
@@ -77,6 +79,7 @@ impl SliceWarpMode {
             Self::Off => "off",
             Self::Beats => "beats",
             Self::Complex => "complex",
+            Self::ComplexPro => "complex-pro",
             Self::Repitch => "repitch",
         }
     }
@@ -86,6 +89,7 @@ impl SliceWarpMode {
             "off" | "none" => Some(Self::Off),
             "beats" => Some(Self::Beats),
             "complex" => Some(Self::Complex),
+            "complex-pro" | "complex_pro" | "complex pro" | "pro" => Some(Self::ComplexPro),
             "repitch" | "re-pitch" => Some(Self::Repitch),
             _ => None,
         }

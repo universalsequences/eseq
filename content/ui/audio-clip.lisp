@@ -420,6 +420,7 @@
 (def warp-mode-label (mode)
   (match mode
     "complex" "Complex"
+    "complex-pro" "Complex Pro"
     "repitch" "Re-Pitch"
     _ "Beats"))
 
@@ -441,11 +442,12 @@
 
 ;; The warp controls' dropdowns: their options (labels) in menu order, and
 ;; each label back to the value it stands for.
-(def warp-mode-options '("Beats" "Complex" "Re-Pitch"))
+(def warp-mode-options '("Beats" "Complex" "Complex Pro" "Re-Pitch"))
 
 (def warp-mode-for-label (l)
   (match l
     "Complex" "complex"
+    "Complex Pro" "complex-pro"
     "Re-Pitch" "repitch"
     _ "beats"))
 
@@ -1434,12 +1436,13 @@
       (host-command "audio-clip-lift-range"
         (dict :track c.track :id c.id :start s :end e :edge audio-clip.edge-mode)))))
 
-(def slice-warp-options '("Off" "Beats" "Complex" "Repitch"))
+(def slice-warp-options '("Off" "Beats" "Complex" "Complex Pro" "Repitch"))
 
 (def slice-warp-label (mode)
   (match mode
     "beats" "Beats"
     "complex" "Complex"
+    "complex-pro" "Complex Pro"
     "repitch" "Repitch"
     _ "Off"))
 
@@ -1447,6 +1450,7 @@
   (match label
     "Beats" "beats"
     "Complex" "complex"
+    "Complex Pro" "complex-pro"
     "Repitch" "repitch"
     _ "off"))
 

@@ -133,6 +133,8 @@ pub struct ComplexWarpConfig {
     pub fill: i32,
     pub decay: f32,
     pub voice_step: f32,
+    /// Preserve vocal/instrument formants when transposing (`Complex Pro`).
+    pub formant_preserve: bool,
 }
 
 /// Heap-allocated Complex warp engines for one audio track (owned by
@@ -810,6 +812,7 @@ impl PlaybackRegion {
             ratio_coeff: one_pole_coeff(safe_host_rate, RATIO_SMOOTH_SECONDS),
             pitch_ratio: cfg.pitch_ratio,
             region_loop: self.loop_window.is_some(),
+            formant_preserve: cfg.formant_preserve,
         };
 
         let source_at = |from_beat: f64, delta_host: f64| -> f64 {

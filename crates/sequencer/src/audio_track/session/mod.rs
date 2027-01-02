@@ -100,8 +100,10 @@ pub enum SessionWarp {
     /// Pitch-independent transient/beat time stretch ([`crate::instruments::beats_warp`]).
     #[default]
     Beats,
-    /// Pitch-independent harmonic/polyphonic phase-vocoder stretch ([`crate::instruments::complex_warp`]).
+    /// Pitch-independent harmonic/polyphonic STN stretch ([`crate::instruments::complex_warp`]).
     Complex,
+    /// Pitch-independent formant-preserving STN stretch (`Complex Pro`).
+    ComplexPro,
     /// Tempo-locked varispeed: pitch follows tempo.
     Repitch,
 }
@@ -797,7 +799,7 @@ fn voice_frame(
             let out = slot.warp.tick(&block, &frame, &next_boundary, &read);
             (out.left, out.right)
         }
-        SessionWarp::Complex => {
+        SessionWarp::Complex | SessionWarp::ComplexPro => {
             let ctx = ComplexContext::new(voice, source, &map, map_beat, beats_per_frame, host_rate, speed);
             let src_per_host = src_rate / host;
             let beats_block = BeatsBlock {
@@ -894,6 +896,7 @@ impl<'a> ComplexContext<'a> {
             ratio_coeff: one_pole_coeff(host_rate.max(1.0), RATIO_SMOOTH_SECONDS),
             pitch_ratio: speed as f32,
             region_loop: looping,
+            formant_preserve: launch.warp == SessionWarp::ComplexPro,
         };
         Self {
             block,
@@ -1102,7 +1105,10 @@ pub(super) fn render_session(
                 state.armed = None;
                 state.fire(launch, deadline, engines);
                 adopt_ahead_prime(state, engines, launch, deadline, source(launch.clip), beat, beats_per_frame);
-            } else if playing && launch.clip != 0 && launch.warp == SessionWarp::Complex {
+            } else if playing
+                && launch.clip != 0
+                && matches!(launch.warp, SessionWarp::Complex | SessionWarp::ComplexPro)
+            {
                 if let Some(source) = source(launch.clip) {
                     prime_ahead(state, engines, launch, deadline, source, beat, beats_per_frame, host_rate, pitch);
                 }

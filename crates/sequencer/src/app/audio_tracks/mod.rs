@@ -1458,7 +1458,7 @@ impl App {
             );
             return Ok(true);
         }
-        if region.warp.enabled && region.warp.mode == WarpMode::Complex {
+        if region.warp.enabled && matches!(region.warp.mode, WarpMode::Complex | WarpMode::ComplexPro) {
             let host_rate = self.graph.sample_rate.max(1) as f32;
             let sample_bpm = region.warp.effective_sample_bpm(project_bpm);
             let target_ratio = (project_bpm / sample_bpm).clamp(0.05, 16.0) as f32;
@@ -1481,6 +1481,7 @@ impl App {
                 ratio_coeff: one_pole_coeff(host_rate, RATIO_SMOOTH_SECONDS),
                 pitch_ratio: region.speed() as f32,
                 region_loop: looping,
+                formant_preserve: region.warp.mode == WarpMode::ComplexPro,
             };
             let step = f64::from(target_ratio) * f64::from(src_per_host);
             let read = |pos: f64| -> (f32, f32) {
@@ -2843,7 +2844,9 @@ fn playback_region(
                 ^ markers_key(&region.warp.markers),
         }
     });
-    let complex_warp = (region.warp.enabled && region.warp.mode == WarpMode::Complex).then(|| {
+    let complex_warp = (region.warp.enabled
+        && matches!(region.warp.mode, WarpMode::Complex | WarpMode::ComplexPro))
+    .then(|| {
         let sample_bpm = region.warp.effective_sample_bpm(project_bpm);
         let bounds = loop_window.unwrap_or((0.0, pcm.frames() as f64));
         let (b_start, b_end) = bounds;
@@ -2867,6 +2870,7 @@ fn playback_region(
             fill: region.warp.fill,
             decay: region.warp.decay,
             voice_step: (sample_core::playback_ratio(pcm.sample_rate, host_rate) * region.speed()) as f32,
+            formant_preserve: region.warp.mode == WarpMode::ComplexPro,
         }
     });
     let warp_map = region.marker_map(spb, pcm.sample_rate).map(|map| RegionWarpMap {

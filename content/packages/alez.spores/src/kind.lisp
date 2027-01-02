@@ -1550,6 +1550,11 @@
                     (overlay! self (str lbl " warp · Complex")))
             :width 6.0
             :debug (str "spores-warp-mode-complex-" lbl))
+      (pill "Pro" (= wm :complex-pro) (card-color c.card)
+            |e| (do (play/set-warp-mode! self c.card :complex-pro)
+                    (overlay! self (str lbl " warp · Complex Pro")))
+            :width 4.0
+            :debug (str "spores-warp-mode-complex-pro-" lbl))
       (pill "Beats Transient" (= wm :beats) (card-color c.card)
             |e| (do (play/set-warp-mode! self c.card :beats)
                     (overlay! self (str lbl " warp · Beats Transient")))

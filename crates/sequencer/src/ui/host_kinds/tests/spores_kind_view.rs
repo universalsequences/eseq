@@ -257,6 +257,10 @@ fn the_spores_tab_lays_out_the_orb_over_three_stem_cards_and_the_library_sidebar
         "complex warp pill",
     );
     assert_laid_out(
+        find_debug(&layout, "spores-warp-mode-complex-pro-Vocals").expect("complex pro warp pill"),
+        "complex pro warp pill",
+    );
+    assert_laid_out(
         find_debug(&layout, "spores-warp-mode-beats-Vocals").expect("beats transient warp pill"),
         "beats transient warp pill",
     );
@@ -1373,9 +1377,11 @@ fn expanded_stem_warp_mode_switches_between_complex_and_beats_transients_per_ste
         );
     }
 
-    // Switching Rhythm back to Complex updates both base and alt Rhythm clips.
+    // Switching Rhythm back to Complex, Vocals to Beats Transient, and Synths
+    // to Complex Pro updates each stem's clips independently.
     h.eval(&format!("(alez.spores.play/set-warp-mode! (instance-ref {id}) :rhythm :complex)"));
     h.eval(&format!("(alez.spores.play/set-warp-mode! (instance-ref {id}) :vocals :beats)"));
+    h.eval(&format!("(alez.spores.play/set-warp-mode! (instance-ref {id}) :synths :complex-pro)"));
     render(&mut h);
     for tid in [rhythm_a_drums, rhythm_a_bass, rhythm_b_drums, rhythm_b_bass] {
         let clips = h.app.audio_clip_store().clips(tid);
@@ -1391,6 +1397,14 @@ fn expanded_stem_warp_mode_switches_between_complex_and_beats_transients_per_ste
             .iter()
             .all(|c| c.warp.enabled && c.warp.mode == WarpMode::Beats && c.warp.preserve == PRESERVE_TRANSIENTS),
         "vocals clips must switch to Beats Transient"
+    );
+    assert!(
+        h.app
+            .audio_clip_store()
+            .clips(synths_a)
+            .iter()
+            .all(|c| c.warp.enabled && c.warp.mode == WarpMode::ComplexPro),
+        "synths clips must switch to ComplexPro"
     );
 
     // Session save/restore preserves per-stem warp modes cleanly.
@@ -1409,7 +1423,7 @@ fn expanded_stem_warp_mode_switches_between_complex_and_beats_transients_per_ste
                     (alez.spores.play/card-warp-mode (alez.spores.play/card-of s :synths))))"
         ),
     );
-    assert_eq!(modes, ":complex :beats :complex", "restored per-stem warp modes");
+    assert_eq!(modes, ":complex :beats :complex-pro", "restored per-stem warp modes");
 }
 
 #[test]
