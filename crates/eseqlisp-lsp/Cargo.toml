@@ -1,0 +1,11 @@
+[package]
+name = "eseqlisp-lsp"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Language server for eseqlisp (not DGenLisp)."
+
+[dependencies]
+eseqlisp = { path = "../eseqlisp" }
+regex = "1"
+serde_json = "1"

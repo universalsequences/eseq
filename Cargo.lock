@@ -1456,6 +1456,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "eseqlisp-lsp"
+version = "0.1.0"
+dependencies = [
+ "eseqlisp",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "etagere"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"

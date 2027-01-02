@@ -5,6 +5,7 @@ members = [
     "crates/eseq-plugin-format",
     "crates/eseq-voice-mod",
     "crates/eseqlisp",
+    "crates/eseqlisp-lsp",
     "crates/musicplayer",
     "crates/sequencer",
 ]
