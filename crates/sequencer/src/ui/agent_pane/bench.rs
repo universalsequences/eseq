@@ -71,7 +71,7 @@ pub(crate) fn run(messages: Vec<String>) -> Result<(), Box<dyn std::error::Error
             _ => {
                 agent.send(&message)?;
                 loop {
-                    for request in agent.take_live_requests().into_iter().filter(|request| !request.abandoned()) {
+                    for request in sequencer::agent::harness::live_host().take_requests().into_iter().filter(|request| !request.abandoned()) {
                         let result = tried::serve(&mut app.editor, &request.action);
                         app.settle()?;
                         request.reply(result);
