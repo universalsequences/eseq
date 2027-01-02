@@ -1165,6 +1165,24 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
         );
         scheduler.roll.publish_windows(state, roll_grid);
         let chunk_end_beats = clock.total_beats;
+        // The combo lane is in song beats, like pushes and automation: what
+        // it recorded plays here, and the generator stages below read the
+        // same offset to record, or give way to it
+        // (docs/combo-recording-spec.md).
+        let song_beat_offset = song_playback
+            .as_ref()
+            .map(|song| song.song_beat_at(chunk_start_beats) - chunk_start_beats);
+        if let Some(offset) = song_beat_offset {
+            run_combo_lane_stage(
+                state,
+                queue,
+                pattern_epoch,
+                (chunk_start_beats + offset, chunk_end_beats + offset),
+                scheduled_until_sample,
+                samples_per_quarter,
+                samples_per_quarter * f64::from(snapshot.transport.bpm) / 60.0,
+            );
+        }
         let mut neural_events = Vec::new();
         let mut neural_cursor_beats = chunk_start_beats;
         let mut neural_cursor_sample = scheduled_until_sample;
@@ -1610,6 +1628,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 recent_track_events,
                 parked_generators,
                 slice_errors_reported,
+                song_beat_offset,
                 generator_owner_racks,
                 clock,
                 state,
@@ -2974,6 +2993,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 recent_track_events,
                 parked_generators,
                 slice_errors_reported,
+                song_beat_offset,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3168,6 +3188,7 @@ pub(super) fn schedule_playing_lookahead<const QUEUE_CAP: usize>(
                 recent_track_events,
                 parked_generators,
                 slice_errors_reported,
+                song_beat_offset,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3386,11 +3407,19 @@ fn feed_track_output_reads(
 /// clip. Returns the track that plays it: `track` itself, or for a slice
 /// emitted into a combo the pool voice its chop claims
 /// (docs/voice-pool-spec.md).
+///
+/// `live` is the song beat of a slice a sequencer fires while the
+/// arrangement plays (`None` for one the combo lane itself plays, and in
+/// session playback). Such a slice is noted by an open recording; with none
+/// open it gives way, `Ok(None)`, where a recorded region has what it plays
+/// into (docs/combo-recording-spec.md §4).
 fn resolve_slice(
     state: &SequencerState,
     emission: &crate::generator::SliceEmission,
     host_rate: f64,
-) -> Result<(usize, crate::audio_track::SliceStart), String> {
+    live: Option<(f64, f64)>,
+) -> Result<Option<(usize, crate::audio_track::SliceStart)>, String> {
+    use crate::audio_track::combo_lane::{LaneTarget, Recorded, RecordedKind};
     let slice = &emission.slice;
     let slots = state.audio_player_slots();
     if !slots.track_has_slot(slice.track) {
@@ -3422,8 +3451,68 @@ fn resolve_slice(
             (start, clip.source.clone())
         })
         .ok_or_else(|| format!("seq-emit-slice: track {} has no clip {}", slice.track, slice.clip))?;
+    // The span as emitted, to the clip's end (or its source's) when the
+    // slice names no length: what the chop plays, for "save what's
+    // playing" (docs/combo-values-spec.md §4) and for a recording.
+    let played = || {
+        let end_frame = if start.limit_frame > 0.0 {
+            start.limit_frame
+        } else {
+            slots.board.source_info(&source).map_or(0.0, |(_, frames)| frames as f64)
+        };
+        let frames = match slice.source_frames {
+            Some(frames) if end_frame > 0.0 => frames.min(end_frame - start.start_frame),
+            Some(frames) => frames,
+            None => end_frame - start.start_frame,
+        };
+        crate::audio_track::voice_pool::PlayedChop {
+            track: slice.track,
+            clip: slice.clip,
+            source: source.clone(),
+            start_frame: start.start_frame,
+            frames: frames.max(0.0),
+            rate: slice.rate,
+            gain: slice.gain,
+        }
+    };
+    // Note a live slice in the open recording. One whose length is not
+    // known yet (no `:len`, on a clip with no end whose source is still
+    // decoding) cannot be saved as a chop, and is not noted.
+    let record = |target: LaneTarget, key: Option<&str>, chop: &crate::audio_track::voice_pool::PlayedChop| {
+        let Some((beat, samples_per_quarter)) = live else {
+            return;
+        };
+        if !(chop.frames > 0.0) {
+            return;
+        }
+        slots.lane.record(Recorded {
+            target,
+            beat,
+            kind: RecordedKind::Slice {
+                voice: key.map(str::to_string),
+                chop: crate::combo_values::ChopValue {
+                    source: chop.source.clone(),
+                    start: chop.start_frame,
+                    len: chop.frames,
+                    rate: chop.rate,
+                    pitch: 0.0,
+                    gain: chop.gain,
+                },
+                clip: chop.clip,
+                dur: (emission.max_host_frames > 0 && samples_per_quarter > 0.0)
+                    .then(|| emission.max_host_frames as f64 / samples_per_quarter),
+                fade_in: slice.fade_in_seconds,
+                fade_out: slice.fade_out_seconds,
+            },
+        });
+    };
     let Some(voice) = &slice.voice else {
-        return Ok((slice.track, start));
+        let target = LaneTarget::Track(slice.track);
+        if live.is_some_and(|(beat, _)| slots.lane.silences_live(target, beat)) {
+            return Ok(None);
+        }
+        record(target, None, &played());
+        return Ok(Some((slice.track, start)));
     };
     let combo = match &voice.combo {
         crate::generator::ComboRef::Id(id) => *id,
@@ -3432,6 +3521,10 @@ fn resolve_slice(
             .combo_named(name)
             .ok_or_else(|| format!("seq-emit-slice: there is no combo \"{name}\" (combo-ensure)"))?,
     };
+    let target = LaneTarget::Combo(combo);
+    if live.is_some_and(|(beat, _)| slots.lane.silences_live(target, beat)) {
+        return Ok(None);
+    }
     // When the slice is over, where that can be told: its `:dur`, else its
     // span at its rate once the source is decoded. The pool frees a
     // one-shot's voice for anything that starts after it.
@@ -3450,7 +3543,7 @@ fn resolve_slice(
     // A decoded slice with zero playable span will be dropped by `voice_for`;
     // skip claiming (or stealing) a pool voice for silence.
     if span_frames == Some(0) {
-        return Ok((slice.track, start));
+        return Ok(Some((slice.track, start)));
     }
     let host_frames = match (span_frames, start.max_host_frames) {
         (Some(span), 0) => Some(span),
@@ -3469,38 +3562,156 @@ fn resolve_slice(
             |track| slots.slice_activity(track),
         )
         .map_err(|error| format!("seq-emit-slice: {error}"))?;
-    // What the chop plays now, for "save what's playing"
-    // (docs/combo-values-spec.md §4): the span as emitted, to the clip's
-    // end (or its source's) when the slice names no length.
-    let end_frame = if start.limit_frame > 0.0 {
-        start.limit_frame
-    } else {
-        slots.board.source_info(&source).map_or(0.0, |(_, frames)| frames as f64)
-    };
-    let frames = match slice.source_frames {
-        Some(frames) if end_frame > 0.0 => frames.min(end_frame - start.start_frame),
-        Some(frames) => frames,
-        None => end_frame - start.start_frame,
-    };
-    slots.pool.note_played(
-        combo,
-        &voice.key,
-        start.sample_time,
-        state.audio_rendered_sample(),
-        crate::audio_track::voice_pool::PlayedChop {
-            track: slice.track,
-            clip: slice.clip,
-            source,
-            start_frame: start.start_frame,
-            frames: frames.max(0.0),
-            rate: slice.rate,
-            gain: slice.gain,
-        },
-    );
+    let chop = played();
+    record(target, Some(&voice.key), &chop);
+    slots.pool.note_played(combo, &voice.key, start.sample_time, state.audio_rendered_sample(), chop);
     // The voice reads the clip from the slot of the track that owns it.
     start.source_slot = if claim.track == slice.track { 0 } else { slots.track_source_slot(slice.track) };
     start.cut = claim.cut;
-    Ok((claim.track, start))
+    Ok(Some((claim.track, start)))
+}
+
+/// A slice of saved chop `hash`, starting on `sample_time`: the chop is
+/// resolved to a clip the project holds now and, with `voice`, claims its
+/// pool voice. `None` when it cannot play. For the combo lane and for a
+/// combo launched by hand (`App::combo_launch_recorded`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_saved_chop(
+    state: &SequencerState,
+    library: &crate::combo_values::ComboLibrary,
+    hash: &str,
+    voice: Option<crate::generator::SliceVoiceTarget>,
+    sample_time: u64,
+    max_host_frames: u64,
+    fades: (f32, f32),
+    host_rate: f64,
+) -> Option<(usize, crate::audio_track::SliceStart)> {
+    let stored = library.chop_by_hash(hash)?;
+    let place = crate::audio_track::voice_pool::resolve_chop(&state.audio_player_slots().board, stored)?;
+    let chop = &stored.chop;
+    let emission = crate::generator::SliceEmission {
+        generator_id: 0,
+        sample_time,
+        max_host_frames,
+        slice: crate::generator::EmittedSlice {
+            track: place.track,
+            clip: place.clip,
+            offset_beats: 0.0,
+            source_offset_frames: place.offset,
+            source_frames: Some(place.len),
+            duration_beats: None,
+            rate: chop.rate * 2f32.powf(chop.pitch / 12.0),
+            gain: chop.gain,
+            fade_in_seconds: fades.0,
+            fade_out_seconds: fades.1,
+            voice,
+        },
+    };
+    resolve_slice(state, &emission, host_rate, None).ok().flatten()
+}
+
+/// Play the arrangement's combo lane over song beats `[song.0, song.1)`,
+/// the chunk that starts on `chunk_sample` (docs/combo-recording-spec.md
+/// §4): every launch and slice recorded there is resolved now, its saved
+/// chop to a clip the project holds, and starts on its own sample. Recalls
+/// are the App's (`App::drive_combo_lane`): a strip is not sample-timed.
+/// An event that cannot play is dropped and counted.
+fn run_combo_lane_stage<const QUEUE_CAP: usize>(
+    state: &SequencerState,
+    queue: &ScheduledEventQueue<QUEUE_CAP>,
+    pattern_epoch: u64,
+    song: (f64, f64),
+    chunk_sample: u64,
+    samples_per_quarter: f64,
+    host_rate: f64,
+) {
+    use crate::audio_track::combo_lane::LaneTarget;
+    use crate::sequencer::ComboEventKind;
+    let slots = state.audio_player_slots();
+    let regions = slots.lane.regions();
+    if regions.is_empty() {
+        return;
+    }
+    let library = slots.pool.library();
+    for region in regions.iter() {
+        if region.end_beat <= song.0 || region.start_beat >= song.1 {
+            continue;
+        }
+        let from = song.0 - region.start_beat;
+        let until = song.1.min(region.end_beat) - region.start_beat;
+        let first = region.events.partition_point(|event| event.beat < from);
+        for event in region.events[first..].iter().take_while(|event| event.beat < until) {
+            let beat = region.start_beat + event.beat;
+            // A recording that has played into the target has it.
+            if !slots.lane.region_has(region.target, beat) {
+                continue;
+            }
+            let sample_time = chunk_sample
+                .saturating_add(((beat - song.0) * samples_per_quarter).round().max(0.0) as u64);
+            // (voice key, chop hash) of everything the event fires.
+            let (fires, dur, fade_in, fade_out): (Vec<(Option<&str>, &str)>, _, _, _) = match &event.kind {
+                ComboEventKind::Recall { .. } => continue,
+                ComboEventKind::Slice { voice, chop, dur, fade_in, fade_out } => {
+                    (vec![(voice.as_deref(), chop.as_str())], *dur, *fade_in, *fade_out)
+                }
+                ComboEventKind::Launch { value, dur, fade_in, fade_out } => {
+                    match library.combo(&crate::combo_values::ValueRef::Hash(value.clone())) {
+                        Some((_, combo)) => (
+                            combo.chops.iter().map(|chop| (Some(chop.voice.as_str()), chop.chop.as_str())).collect(),
+                            *dur,
+                            *fade_in,
+                            *fade_out,
+                        ),
+                        None => {
+                            slots.lane.note_dropped();
+                            continue;
+                        }
+                    }
+                }
+            };
+            for (key, hash) in fires {
+                let voice = match (region.target, key) {
+                    (LaneTarget::Combo(combo), Some(key)) => Some(crate::generator::SliceVoiceTarget {
+                        combo: crate::generator::ComboRef::Id(combo),
+                        key: key.to_string(),
+                    }),
+                    (LaneTarget::Track(_), None) => None,
+                    _ => {
+                        slots.lane.note_dropped();
+                        continue;
+                    }
+                };
+                let max_host_frames =
+                    dur.map_or(0, |beats| ((beats * samples_per_quarter).round().max(1.0)) as u64);
+                match resolve_saved_chop(
+                    state,
+                    &library,
+                    hash,
+                    voice,
+                    sample_time,
+                    max_host_frames,
+                    (fade_in, fade_out),
+                    host_rate,
+                ) {
+                    Some((track, slice)) => {
+                        let event = ScheduledEvent {
+                            audition_generation: 0,
+                            pattern_epoch,
+                            sample_time,
+                            kind: ScheduledEventKind::AudioSlice { track, slice },
+                        };
+                        if queue.push(event).is_err() {
+                            slots.lane.note_dropped();
+                            return;
+                        }
+                    }
+                    // Its audio is not in the project any more, its combo
+                    // is gone, or every voice is held.
+                    None => slots.lane.note_dropped(),
+                }
+            }
+        }
+    }
 }
 
 /// Re-enqueue the graph emissions a mid-play resync cleared with the queue
@@ -3558,6 +3769,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
     recent_track_events: &[Vec<crate::lisp_host::GeneratorTrackEvent>],
     parked_generators: &mut std::collections::HashSet<u64>,
     slice_errors_reported: &mut std::collections::HashSet<u64>,
+    song_beat_offset: Option<f64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
     state: &SequencerState,
@@ -3629,6 +3841,7 @@ fn run_generator_stage<const QUEUE_CAP: usize>(
                 graph_runtimes,
                 parked_generators,
                 slice_errors_reported,
+                song_beat_offset,
                 generator_owner_racks,
                 clock,
                 state,
@@ -3668,6 +3881,7 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
     graph_runtimes: &mut [crate::graph::GraphRuntime],
     parked_generators: &mut std::collections::HashSet<u64>,
     slice_errors_reported: &mut std::collections::HashSet<u64>,
+    song_beat_offset: Option<f64>,
     generator_owner_racks: &std::collections::HashMap<u64, u64>,
     clock: &SnapshotSequencerClock,
     state: &SequencerState,
@@ -3796,8 +4010,17 @@ fn run_generator_stage_range<const QUEUE_CAP: usize>(
                 continue;
             }
             let host_rate = samples_per_quarter * f64::from(snapshot.transport.bpm) / 60.0;
-            match resolve_slice(state, &emission, host_rate) {
-                Ok((track, slice)) => {
+            // Where the slice lands in the song, while the arrangement
+            // plays: a recording notes it there, and a recorded region
+            // that has what it plays into is heard instead of it.
+            let live = song_beat_offset.map(|offset| {
+                let beats_in = (emission.sample_time as f64 - scheduled_until_sample as f64)
+                    / samples_per_quarter.max(1.0);
+                (chunk_start_beats + beats_in + offset, samples_per_quarter)
+            });
+            match resolve_slice(state, &emission, host_rate, live) {
+                Ok(None) => {}
+                Ok(Some((track, slice))) => {
                     let event = ScheduledEvent {
                         audition_generation: 0,
                         pattern_epoch,

@@ -1353,6 +1353,7 @@ impl App {
             .map(|clip| clip.end_beat)
             .chain(arrangement.rack_lanes.values().flatten().map(|clip| clip.end_beat))
             .chain(arrangement.push_lane.iter().map(|push| push.end_beat))
+            .chain(arrangement.combo_lane.iter().map(|region| region.end_beat))
             .chain(arrangement.automation.iter().flat_map(|lane| &lane.spans).map(|span| span.end_beat))
             .fold(0.0f64, f64::max);
         if end_beat < last_clip_end {
@@ -1600,6 +1601,7 @@ impl App {
             arrangement.audio_lanes = before.audio_lanes.clone();
             arrangement.push_lane = before.push_lane.clone();
             arrangement.automation = before.automation.clone();
+            arrangement.combo_lane = before.combo_lane.clone();
             arrangement.inherit_audio_sources(before);
         }
         self.commit_arrangement_edit("Replace arrangement", before, Some(arrangement))
@@ -1779,6 +1781,7 @@ mod tests {
         audio_sources: std::collections::BTreeMap::new(),
         next_audio_source_id: 0,
         push_lane: Vec::new(),
+        combo_lane: Vec::new(),
         automation: Vec::new(),
         };
         let revision = app.state.committed_song_revision();
@@ -1925,6 +1928,7 @@ mod tests {
         audio_sources: std::collections::BTreeMap::new(),
         next_audio_source_id: 0,
         push_lane: Vec::new(),
+        combo_lane: Vec::new(),
         automation: Vec::new(),
         };
         let depth = app.history.undo_len();

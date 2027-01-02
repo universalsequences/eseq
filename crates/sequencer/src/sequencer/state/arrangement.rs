@@ -212,6 +212,11 @@ pub struct ProjectArrangement {
     /// without automation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutomationLane>,
+    /// Recorded combo playing (`combo_lane`): launches, recalls and the
+    /// slices sequencers fired, as references to saved values. Sorted by
+    /// start; one target's regions never overlap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub combo_lane: Vec<ComboRegion>,
 }
 
 fn is_zero_u64(value: &u64) -> bool {
@@ -255,6 +260,7 @@ impl ProjectArrangement {
             audio_sources: BTreeMap::new(),
             next_audio_source_id: 0,
             push_lane: Vec::new(),
+            combo_lane: Vec::new(),
             automation: Vec::new(),
         }
     }
@@ -275,6 +281,7 @@ impl ProjectArrangement {
             audio_sources: BTreeMap::new(),
             next_audio_source_id: 0,
             push_lane: Vec::new(),
+            combo_lane: Vec::new(),
             automation: Vec::new(),
         }
     }
@@ -288,6 +295,7 @@ impl ProjectArrangement {
             && self.audio_lanes.iter().all(|lane| lane.is_empty())
             && self.push_lane.is_empty()
             && self.automation.is_empty()
+            && self.combo_lane.is_empty()
     }
 
     /// Allocate a fresh `ClipId`. Ids are monotonic and never reused within a
@@ -506,6 +514,7 @@ impl ProjectArrangement {
         self.validate_audio_lanes(ctx.song_track_count(), &mut seen_ids)?;
         self.validate_push_lane(ctx.song_scene_count(), &mut seen_ids)?;
         self.validate_automation(ctx.song_track_count(), &mut seen_ids)?;
+        self.validate_combo_lane(&mut seen_ids)?;
 
         // --- rack lanes (docs/arrangement-rack-lanes-spec.md §2) ----------
         // A rack clip that no longer exists is NOT an error: deleting a rack
@@ -1588,6 +1597,7 @@ pub fn lower_rows_to_arrangement<C: ArrangementContext>(
     audio_sources: std::collections::BTreeMap::new(),
     next_audio_source_id: 0,
     push_lane: Vec::new(),
+    combo_lane: Vec::new(),
     automation: Vec::new(),
     };
 
@@ -1877,6 +1887,7 @@ mod tests {
             audio_sources: BTreeMap::new(),
             next_audio_source_id: 0,
             push_lane: Vec::new(),
+            combo_lane: Vec::new(),
             automation: Vec::new(),
         }
     }

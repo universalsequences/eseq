@@ -263,8 +263,8 @@ natives    combo-value …    VoicePool::library          + resolve_chop (clip b
   resolution).
 - Per-voice pan, sends and inserts are not part of a strip, so not part of
   a combo value.
-- A combo recall is not recorded into the arrangement (no slice event is:
-  docs/audio-slice-events-spec.md §4).
+- A combo recall was not recorded into the arrangement in this step. It
+  is now, with slices and launches: docs/combo-recording-spec.md.
 - Values are per project. There is no export of a library to another
   project; the hashes are stable across projects so that one can follow.
 - A chop value resolves by source and span only. A clip that plays it with

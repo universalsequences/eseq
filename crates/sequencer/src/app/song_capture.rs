@@ -386,6 +386,9 @@ impl App {
         self.begin_audio_takes();
         // Session audio clips launched over the pass print as regions.
         self.begin_clip_capture(timeline_start_beat);
+        // So do combos launched and recalled, and the slices sequencers
+        // fire (docs/combo-recording-spec.md).
+        self.begin_combo_capture();
         // A new take is new provisional content: a capture started in the
         // same tick another ended must not show the old one's.
         self.pending_revision = self.pending_revision.wrapping_add(1);
@@ -400,6 +403,7 @@ impl App {
         self.take_recording = None;
         self.discard_audio_takes();
         self.discard_clip_capture();
+        self.discard_combo_capture();
         self.pending_revision = self.pending_revision.wrapping_add(1);
     }
 
@@ -677,6 +681,8 @@ impl App {
         &mut self,
         end_raw_beats: f64,
     ) -> Result<String, String> {
+        let take_timeline_start =
+            self.song_capture_take.as_ref().map_or(0.0, |take| take.timeline_start_beat);
         // Knobs still held are let go at Stop.
         if let Some(take) = self.song_capture_take.as_ref() {
             let end = take.timeline_start_beat + end_raw_beats;
@@ -685,7 +691,7 @@ impl App {
         // Audio takes stop with the pass whatever becomes of its launches
         // and notes; their regions land as their own edit once written.
         self.finish_audio_takes();
-        let result = self.try_finish_song_capture_take(end_raw_beats);
+        let mut result = self.try_finish_song_capture_take(end_raw_beats);
         // What the session clips played lands as its own edit.
         let printed = match self.finish_clip_capture(end_raw_beats) {
             Ok(message) => message,
@@ -693,6 +699,19 @@ impl App {
         };
         if let Some(message) = printed {
             self.set_status(message);
+        }
+        // So does what was played through combos: references, not audio.
+        let combo_end = take_timeline_start + end_raw_beats;
+        match self.finish_combo_capture(combo_end) {
+            // The pass's own report is the status the caller shows: a
+            // pass of combos alone did change the arrangement.
+            Ok(Some(message)) => {
+                result = result.map(|status| {
+                    if status.contains("no launches captured") { message } else { format!("{status}; {message}") }
+                });
+            }
+            Ok(None) => {}
+            Err(error) => self.set_status(format!("Combos were not recorded: {error}")),
         }
         self.song_capture_take = None;
         if result.is_ok() {

@@ -45,6 +45,7 @@ pub use state::{
     stamped_clip_override, ArrClip, LegacyBackdropSpan, SceneSpan,
     ArrangementContext, ClipId, ProjectArrangement, SceneEvent, SongCompileContext,
     automation_target, AutomationLane, AutomationShape, AutomationSpan, ScheduledAutomation,
+    ComboEvent, ComboEventKind, ComboLaneTarget, ComboRegion,
     ScenePushPoint, ScenePushRegion, ScenePushSchedule, ScheduledScenePush, thin_scene_push_points,
     DEFAULT_ARRANGEMENT_END, DEFAULT_LOOP_RANGE,
     default_empty_effect_chain, default_rack_macros, format_song_row_positions, project_lanes,

@@ -285,6 +285,10 @@ struct Combo {
     strips: Vec<VoiceStrip>,
     /// What each chop last played, for "save what's playing".
     played: Vec<Played>,
+    /// The value a recall recorded in the arrangement gave the combo for
+    /// as long as it plays (`#hash`): it stands in for `config.value`
+    /// without touching the project (docs/combo-recording-spec.md §4).
+    lane_value: Option<String>,
 }
 
 #[derive(Default)]
@@ -374,12 +378,14 @@ impl VoicePool {
             state.combos = combos
                 .iter()
                 .map(|config| {
-                    let (strips, played) = old
+                    let (strips, played, lane_value) = old
                         .iter_mut()
                         .find(|combo| combo.config.id == config.id)
-                        .map(|combo| (std::mem::take(&mut combo.strips), std::mem::take(&mut combo.played)))
+                        .map(|combo| {
+                            (std::mem::take(&mut combo.strips), std::mem::take(&mut combo.played), combo.lane_value.take())
+                        })
                         .unwrap_or_default();
-                    Combo { config: config.clone(), strips, played }
+                    Combo { config: config.clone(), strips, played, lane_value }
                 })
                 .collect();
         }
@@ -644,6 +650,15 @@ impl VoicePool {
         state.strip_revision = revision;
     }
 
+    /// The value combo `combo` refers to while a recall recorded in the
+    /// arrangement is in force (`None`: the project's own reference again).
+    pub fn set_lane_value(&self, combo: u64, value: Option<String>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(combo) = state.combos.iter_mut().find(|existing| existing.config.id == combo) {
+            combo.lane_value = value;
+        }
+    }
+
     /// Queue a strip change for the App to save with the project.
     pub fn queue_strip_edit(&self, edit: StripEdit) {
         let mut state = self.state.lock().unwrap();
@@ -760,7 +775,7 @@ impl VoicePool {
                     name: combo.config.name.clone(),
                     bus: combo.config.bus,
                     strips: combo.strips.clone(),
-                    value: combo.config.value.clone(),
+                    value: combo.lane_value.clone().or_else(|| combo.config.value.clone()),
                 })
                 .collect(),
             steal: state.steal,
