@@ -411,3 +411,27 @@ fn the_live_endpoint_is_off_until_the_user_sets_its_option() {
     h.eval(&format!("(setopt {OPTION} false)"));
     assert!(!wanted(&h.editor));
 }
+
+#[test]
+fn the_pane_draws_a_card_for_each_outside_agents_tried_forms_and_mix_changes() {
+    let mut h = Harness::with_root(UiRoot::Distro);
+    let shown = |h: &mut Harness, code: &str| {
+        let value = h.eval(code);
+        h.editor.runtime().format_value(&value)
+    };
+    let outside = "(list (dict :client \"codex\" :tried (list (dict :label \"def shade\" :open false))))";
+    let cards = shown(&mut h, &format!("(eseq.agent-pane/artifacts-view (list) (list) {outside})"));
+    assert!(cards.contains("codex is trying in the app"), "{cards}");
+    assert!(cards.contains("agent-pane-tried-codex") && cards.contains("agent-pane-keep-codex"), "{cards}");
+    let own = shown(&mut h, "(eseq.agent-pane/artifacts-view (list) (list (dict :label \"def shade\" :open false)) (list))");
+    assert!(own.contains("Trying in the app") && own.contains("\"agent-pane-keep\""), "{own}");
+
+    let channels = "(list (dict :channel \"track 4 (Kick)\" :count 1 :effects (list (dict :effect \"\" :added false :removed false :copied false :sets (list (dict :name \"volume\" :was \"-12\" :now \"-9\"))))))";
+    let changes = shown(&mut h, &format!("(eseq.agent-pane/changes-card {channels} \"agent-pane-changes-codex\" \"Changes to your mix by codex\")"));
+    assert!(changes.contains("Changes to your mix by codex") && changes.contains("agent-pane-changes-codex-change-0-0"), "{changes}");
+    let own = shown(&mut h, &format!("(eseq.agent-pane/changes-card {channels} \"agent-pane-changes\" \"Changes to your mix\")"));
+    assert!(own.contains("agent-pane-change-0-0"), "the pane's own card keeps its keys: {own}");
+    // The Keep of an outside agent's card names it.
+    assert_eq!(shown(&mut h, "(get (eseq.agent-pane/tried-payload \"codex\" nil) :client)"), "\"codex\"");
+    assert_eq!(shown(&mut h, "(len (eseq.agent-pane/tried-payload nil nil))"), "0");
+}

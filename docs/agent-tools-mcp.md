@@ -115,8 +115,20 @@ With `--attach` the tools split three ways:
 
 The socket speaks one JSON line per call: `{id, client, tool, input}` in,
 `{id, result}` out (`result` is `{content, is_error}`), or `{id, error}` for
-a line that is not a call. `client` is the MCP client's name; the app does
-not use it yet.
+a line that is not a call. `client` is the MCP client's name, and the app
+keeps each client's work apart under it:
+
+- `try` evaluates as `user.try.<client>` (the name lowercased, anything but
+  letters and digits turned to hyphens), so two agents trying a form with the
+  same name do not overwrite each other or the pane's own agent.
+- The agent pane draws one card per outside client for the forms it is
+  trying, with the same View, Keep and Revert as the pane's own. Keep moves
+  only that client's forms into `init.lisp`; Revert drops only them. Until
+  then they are saved in `agent/try-<client>.lisp`, beside `try.lisp`.
+- Mixer edits are listed in the pane per client, next to the pane's own.
+
+Project edits do not carry the name into undo history yet: a history entry
+has no source to put it in.
 
 The server itself is still macOS only, so `--attach` is too, though the
 endpoint in the app also runs on Linux.

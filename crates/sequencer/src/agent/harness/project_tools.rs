@@ -666,7 +666,7 @@ fn answer_text(result: ToolResult) -> Result<String, String> {
 }
 
 fn ask(context: &dyn LiveContext, action: ProjectAction) -> ToolResult {
-    live::ask(context.host(), context.cancel(), LiveAction::Project(action))
+    live::ask_as(context.host(), context.cancel(), context.client(), LiveAction::Project(action))
 }
 
 /// The last lines of the worker's log: why a render failed.
@@ -1013,7 +1013,7 @@ pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> Tool
                         }
                         return result;
                     }
-                    if answer.is_some_and(|answer| lock(&context.host().mix_changes).record(name, input, &answer)) {
+                    if answer.is_some_and(|answer| context.host().record_change(context.client(), name, input, &answer)) {
                         context.changed();
                     }
                 }

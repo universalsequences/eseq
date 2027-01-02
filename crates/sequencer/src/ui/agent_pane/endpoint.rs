@@ -3,7 +3,9 @@
 //! app. One JSON line per call: `{id, client, tool, input}` in, `{id, result}`
 //! out, or `{id, error}` for a line that is not a call. The calls go on the
 //! process's live host, which the UI thread drains every frame, as the pane's
-//! own do. Nothing listens until the user sets [`OPTION`].
+//! own do, under the name the client gave: what it tries and changes is kept
+//! apart from the pane's agent's. Nothing listens until the user sets
+//! [`OPTION`].
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,7 +17,7 @@ use std::time::Duration;
 use eseqlisp::backend::EventLoopWaker;
 use eseqlisp::vm::Value;
 use eseqlisp::{Editor, HostEvent};
-use sequencer::agent::harness::{call_live_tool, live_host, LiveContext, LiveHost, SessionConfig};
+use sequencer::agent::harness::{call_live_tool, client_key, live_host, LiveContext, LiveHost, SessionConfig};
 use serde_json::{json, Value as Json};
 
 use crate::private_socket;
@@ -52,17 +54,27 @@ struct Caller {
     renders_dir: PathBuf,
 }
 
-impl LiveContext for Caller {
+/// A caller making one call, under the name it gave.
+struct Named<'a> {
+    caller: &'a Caller,
+    client: String,
+}
+
+impl LiveContext for Named<'_> {
     fn host(&self) -> &LiveHost {
-        self.host
+        self.caller.host
     }
 
     fn cancel(&self) -> &AtomicBool {
-        &self.stop
+        &self.caller.stop
     }
 
     fn renders_dir(&self) -> PathBuf {
-        self.renders_dir.clone()
+        self.caller.renders_dir.clone()
+    }
+
+    fn client(&self) -> Option<&str> {
+        Some(&self.client)
     }
 
     fn changed(&self) {
@@ -93,7 +105,8 @@ fn answer(line: &[u8], caller: &Caller) -> Json {
         input if input.is_object() => input.clone(),
         _ => return fail("`input` is an object".to_string()),
     };
-    match call_live_tool(caller, tool, &input) {
+    let named = Named { caller, client: client_key(request["client"].as_str().unwrap_or_default()) };
+    match call_live_tool(&named, tool, &input) {
         Some(result) => json!({ "id": id, "result": { "content": result.content, "is_error": result.is_error } }),
         None => fail(format!("`{tool}` is not a live or project tool")),
     }
@@ -310,6 +323,7 @@ mod tests {
         std::thread::spawn(move || loop {
             if let Some(request) = host.take_requests().pop() {
                 assert!(!request.abandoned());
+                assert_eq!(request.client(), Some("test"), "the call goes under its client's name");
                 let LiveAction::ReadBuffer { buffer, .. } = &request.action else { panic!("a read_buffer") };
                 let text = format!("text of {buffer}");
                 request.reply(Ok(text));

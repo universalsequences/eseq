@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::mix_changes::MixChanges;
+use super::mix_changes::{MixChange, MixChanges};
 use super::project_tools::{Render, DEFAULT_REACH};
 use super::{lock, ToolResult};
 
@@ -167,9 +167,35 @@ const RUNNING: u8 = 1;
 /// The tool call gave up before the UI thread took it: it must not run.
 const ABANDONED: u8 = 2;
 
+/// The name an outside client's work goes under in the app, from the name
+/// it gave: lowercase letters, digits and hyphens, as a module name segment
+/// takes (`user.try.claude-code`), and `outside` when it gave none.
+pub fn client_key(name: &str) -> String {
+    let mut key = String::new();
+    for character in name.trim().chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            key.push(character);
+        } else if !key.is_empty() && !key.ends_with('-') {
+            key.push('-');
+        }
+        if key.len() >= 32 {
+            break;
+        }
+    }
+    let key = key.trim_end_matches('-');
+    match key.chars().next() {
+        None => "outside".to_string(),
+        // A segment starts with a letter.
+        Some(first) if first.is_ascii_digit() => format!("client-{key}"),
+        Some(_) => key.to_string(),
+    }
+}
+
 /// One live call, waiting for the UI thread.
 pub struct LiveRequest {
     pub action: LiveAction,
+    /// The outside client that made the call; None for the pane's agent.
+    client: Option<String>,
     reply: mpsc::Sender<ToolResult>,
     /// [`PENDING`], [`RUNNING`] or [`ABANDONED`]; whichever side moves it off
     /// `PENDING` first decides whether the request runs.
@@ -189,8 +215,11 @@ pub struct LiveHost {
     pub(super) reach: Mutex<String>,
     /// The mixes rendered, oldest first.
     pub(super) renders: Mutex<Vec<Render>>,
-    /// What was changed in the mix, net.
+    /// What the pane's agent changed in the mix, net.
     pub(super) mix_changes: Mutex<MixChanges>,
+    /// What each outside client changed in the mix, net, by its
+    /// [`client_key`], in the order they first changed something.
+    outside_changes: Mutex<Vec<(String, MixChanges)>>,
 }
 
 impl LiveHost {
@@ -201,6 +230,7 @@ impl LiveHost {
             reach: Mutex::new(DEFAULT_REACH.to_string()),
             renders: Mutex::new(Vec::new()),
             mix_changes: Mutex::new(MixChanges::default()),
+            outside_changes: Mutex::new(Vec::new()),
         }
     }
 
@@ -214,6 +244,31 @@ impl LiveHost {
     /// UI thread serves it without waiting for its next event.
     pub fn set_waker(&self, wake: Option<Box<dyn Fn() + Send + Sync>>) {
         *lock(&self.waker) = wake;
+    }
+
+    /// Note what project tool `tool` changed in the mix, under whoever
+    /// called it: outside client `client`, or the pane's agent. Whether the
+    /// list of changes is different for it.
+    pub(super) fn record_change(&self, client: Option<&str>, tool: &str, input: &Value, answer: &Value) -> bool {
+        let Some(client) = client else {
+            return lock(&self.mix_changes).record(tool, input, answer);
+        };
+        let mut outside = lock(&self.outside_changes);
+        let at = match outside.iter().position(|(name, _)| name == client) {
+            Some(at) => at,
+            None => {
+                outside.push((client.to_string(), MixChanges::default()));
+                outside.len() - 1
+            }
+        };
+        outside[at].1.record(tool, input, answer)
+    }
+
+    /// What each outside client changed in the mix, net and grouped by
+    /// channel; clients with nothing left changed are left out.
+    pub fn outside_mix_changes(&self) -> Vec<(String, Vec<MixChange>)> {
+        let outside = lock(&self.outside_changes);
+        outside.iter().map(|(client, changes)| (client.clone(), changes.grouped())).filter(|(_, changes)| !changes.is_empty()).collect()
     }
 
     fn push(&self, request: LiveRequest) {
@@ -245,6 +300,11 @@ pub trait LiveContext {
     fn cancel(&self) -> &AtomicBool;
     /// The folder the caller's renders go in.
     fn renders_dir(&self) -> PathBuf;
+    /// The outside client making the call, as its [`client_key`]; None for
+    /// the pane's own agent.
+    fn client(&self) -> Option<&str> {
+        None
+    }
     /// What the host keeps changed: the caller redraws what it shows of it.
     fn changed(&self);
 }
@@ -264,6 +324,12 @@ impl Drop for StopWaiting {
 }
 
 impl LiveRequest {
+    /// The outside client that made the call, as its [`client_key`]; None
+    /// for the pane's own agent.
+    pub fn client(&self) -> Option<&str> {
+        self.client.as_deref()
+    }
+
     /// Whether the tool call gave up on this request: the agent was told it
     /// failed, so it must not run. When it has not, this claims the request
     /// for the caller, which must then run it and reply: from here on the
@@ -626,15 +692,21 @@ pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> Tool
         },
         _ => return ToolResult::error(format!("`{name}` is not a live tool")),
     };
-    ask(context.host(), context.cancel(), action)
+    ask_as(context.host(), context.cancel(), context.client(), action)
 }
 
-/// Queue `action` for the UI thread and wait for its answer, as [`call`] does.
+/// Queue `action` for the UI thread, as the pane's agent, and wait for its
+/// answer, as [`call`] does.
 pub fn ask(host: &LiveHost, cancel: &AtomicBool, action: LiveAction) -> ToolResult {
+    ask_as(host, cancel, None, action)
+}
+
+/// [`ask`], as outside client `client` (None: the pane's agent).
+pub fn ask_as(host: &LiveHost, cancel: &AtomicBool, client: Option<&str>, action: LiveAction) -> ToolResult {
     let (reply, answer) = mpsc::channel();
     let state = Arc::new(AtomicU8::new(PENDING));
     let _stop_waiting = StopWaiting(Arc::clone(&state));
-    host.push(LiveRequest { action, reply, state: Arc::clone(&state) });
+    host.push(LiveRequest { action, client: client.map(str::to_string), reply, state: Arc::clone(&state) });
     wait(&answer, &state, cancel, ANSWER_TIMEOUT, RUNNING_TIMEOUT)
 }
 
@@ -731,7 +803,7 @@ mod tests {
     fn a_started_request_is_answered_past_the_timeout_and_cancel() {
         let (reply, answer) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(PENDING));
-        let request = LiveRequest { action: LiveAction::Keep, reply, state: Arc::clone(&state) };
+        let request = LiveRequest { action: LiveAction::Keep, client: None, reply, state: Arc::clone(&state) };
         assert!(!request.abandoned(), "a pending request is claimed");
         assert!(!request.abandoned(), "claiming is idempotent");
         let app = std::thread::spawn(move || {
@@ -748,10 +820,53 @@ mod tests {
     fn a_timed_out_request_is_skipped_by_the_app() {
         let (reply, answer) = mpsc::channel();
         let state = Arc::new(AtomicU8::new(PENDING));
-        let request = LiveRequest { action: LiveAction::Keep, reply, state: Arc::clone(&state) };
+        let request = LiveRequest { action: LiveAction::Keep, client: None, reply, state: Arc::clone(&state) };
         let result = wait(&answer, &state, &AtomicBool::new(false), Duration::ZERO, Duration::from_secs(30));
         assert_eq!(result.text(), "The app did not answer; it may be busy. Try again.");
         assert!(request.abandoned());
+    }
+
+    #[test]
+    fn a_client_name_becomes_a_module_name_segment() {
+        assert_eq!(client_key("claude-code"), "claude-code");
+        assert_eq!(client_key("Claude Code (1.2)"), "claude-code-1-2");
+        assert_eq!(client_key("  Codex  "), "codex");
+        assert_eq!(client_key("3rd/party"), "client-3rd-party");
+        assert_eq!(client_key(""), "outside");
+        assert_eq!(client_key("../.."), "outside");
+        assert!(client_key(&"x".repeat(100)).len() <= 32);
+    }
+
+    #[test]
+    fn a_call_carries_its_client_and_its_changes_are_kept_apart() {
+        struct Named<'a>(&'a LiveHost, AtomicBool);
+        impl LiveContext for Named<'_> {
+            fn host(&self) -> &LiveHost {
+                self.0
+            }
+            fn cancel(&self) -> &AtomicBool {
+                &self.1
+            }
+            fn renders_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn client(&self) -> Option<&str> {
+                Some("codex")
+            }
+            fn changed(&self) {}
+        }
+        let queue = LiveHost::new();
+        let _ = super::call(&Named(&queue, AtomicBool::new(true)), KEEP_TOOL, &json!({}));
+        let _ = call(&queue, &AtomicBool::new(true), KEEP_TOOL, &json!({}));
+        let from: Vec<Option<String>> = queue.take_requests().iter().map(|request| request.client().map(str::to_string)).collect();
+        assert_eq!(from, [Some("codex".to_string()), None]);
+
+        let (input, answer) = (json!({ "track": 4 }), json!({ "on": "track 4 (Kick)", "volume_db": -9.0, "was": -12.0 }));
+        assert!(queue.record_change(Some("codex"), super::super::project_tools::SET_VOLUME_TOOL, &input, &answer));
+        assert!(lock(&queue.mix_changes).list().is_empty(), "the pane's agent changed nothing");
+        let outside = queue.outside_mix_changes();
+        assert_eq!(outside.len(), 1);
+        assert_eq!((outside[0].0.as_str(), outside[0].1.len()), ("codex", 1));
     }
 
     #[test]

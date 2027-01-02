@@ -337,37 +337,53 @@
             (small-button "Really reject?" (str key "-reject") :danger (lambda () (press-reject artifact)))
             (small-button "Reject" (str key "-reject") :ghost (lambda () (press-reject artifact)))))))))
 
+;; The payload of a tried-form command: `client` is the outside agent whose
+;; forms it is for (see agent-pane/outside-agents), or nil for the pane's own.
+(def tried-payload (client label)
+  (cond
+    ((and client label) (dict :client client :label label))
+    (client (dict :client client))
+    (label (dict :label label))
+    (else (dict))))
+
 ;; One tried form: its label, which opens its code (read-only, highlighted)
 ;; in a tile beside the pane, and closes it again.
-(def tried-form (form key)
+(def tried-form (form key client)
   (label (str "▸ " (get form :label))
     :key key :font-size 10 :color (if (get form :open) :accent :fg) :hover-color :accent :mono true :bg :transparent
     :on-click (lambda (event)
-                (host-command "agent-pane-view-tried" (dict :label (get form :label))))))
+                (host-command "agent-pane-view-tried" (tried-payload client (get form :label))))))
 
-;; What the agent is showing in the app with `try`, not yet saved: Keep
-;; adds it to init.lisp, Revert takes it off.
-(def tried-card (tried)
-  (box :key "agent-pane-tried" :width :fill :padding 1.0 :corner-radius 12
-    :background-color :button-ghost-bg :border-width 1 :border-color :dropdown-menu-border
-    (v-stack :width :fill :gap 0.3
-      (h-stack :width :fill :gap 0.5 :align :center
-        (label "Trying in the app" :font-size 12 :color :fg :bold true :bg :transparent)
-        (box :flex 1)
-        (dim-text "not saved" 10 false))
-      (v-stack :width :fill :gap 0.2
-        (each tried |form j| (tried-form form (str "agent-pane-tried-" j))))
-      (wrap :width :fill :gap 0.3 :row-gap 0.3
-        (small-button "Keep in init.lisp" "agent-pane-keep" :primary
-          (lambda () (host-command "agent-pane-keep-tried" (dict))))
-        (small-button "Revert" "agent-pane-revert" :ghost
-          (lambda () (host-command "agent-pane-revert-tried" (dict))))))))
+;; What an agent is showing in the app with `try`, not yet saved: Keep adds
+;; it to init.lisp, Revert takes it off. `client` names an outside agent,
+;; whose forms are kept and reverted apart from the pane's own (nil).
+(def tried-card (tried client)
+  (let ((key (if client (str "agent-pane-tried-" client) "agent-pane-tried"))
+        (button-key (lambda (name) (if client (str name "-" client) name))))
+    (box :key key :width :fill :padding 1.0 :corner-radius 12
+      :background-color :button-ghost-bg :border-width 1 :border-color :dropdown-menu-border
+      (v-stack :width :fill :gap 0.3
+        (h-stack :width :fill :gap 0.5 :align :center
+          (label (if client (str client " is trying in the app") "Trying in the app")
+            :font-size 12 :color :fg :bold true :bg :transparent)
+          (box :flex 1)
+          (dim-text "not saved" 10 false))
+        (v-stack :width :fill :gap 0.2
+          (each tried |form j| (tried-form form (str key "-" j) client)))
+        (wrap :width :fill :gap 0.3 :row-gap 0.3
+          (small-button "Keep in init.lisp" (button-key "agent-pane-keep") :primary
+            (lambda () (host-command "agent-pane-keep-tried" (tried-payload client nil))))
+          (small-button "Revert" (button-key "agent-pane-revert") :ghost
+            (lambda () (host-command "agent-pane-revert-tried" (tried-payload client nil)))))))))
 
-(def artifacts-view (artifacts tried)
-  (if (and (= (len artifacts) 0) (empty? tried))
+;; `outside`: the outside agents that are trying something (see
+;; agent-pane/outside-agents), each with a card of its own.
+(def artifacts-view (artifacts tried outside)
+  (if (and (= (len artifacts) 0) (empty? tried) (empty? outside))
     (nothing)
     (v-stack :key "agent-pane-artifacts" :width :fill :gap 0.4
-      (if (empty? tried) (nothing) (tried-card tried))
+      (if (empty? tried) (nothing) (tried-card tried nil))
+      (each outside |agent| (tried-card (get agent :tried) (get agent :client)))
       (each artifacts |artifact i| (artifact-card artifact i)))))
 
 ;; ── Knobs to tweak ──
@@ -477,7 +493,8 @@
       ;; touch (a tried form's code opened or closed) redraws it.
       (subtree :key "agent-pane-artifacts-tree"
         (let ((shape agent.pane-shape))
-          (artifacts-view (get state :artifacts) (agent-pane/tried))))
+          (artifacts-view (get state :artifacts) (agent-pane/tried)
+            (filter |agent| (not (empty? (get agent :tried))) (agent-pane/outside-agents)))))
       (subtree :key "agent-pane-knobs-tree"
         (knobs-view (map |artifact| (get artifact :package) (get state :artifacts)) (agent-pane/tried))))))
 
@@ -649,26 +666,47 @@
 (def changes-total (channels)
   (reduce (lambda (sum channel) (+ sum (get channel :count))) 0 channels))
 
+;; A card of changes to the mix, by channel. `change-key` starts the keys
+;; of its effects' rows.
+(def changes-box (channels key title change-key)
+  (box :key key :width :fill :padding 0.6 :corner-radius 6
+    :background-color :mixer-strip-bg :border-width 1 :border-color :gray
+    (v-stack :width :fill :gap 0.45
+      (box :key (str key "-head") :on-click (lambda (event) (set! changes-open (not changes-open)))
+        (dim-text (str (if changes-open "▾ " "▸ ") title " · " (changes-total channels)
+                    " on " (len channels) (if (= (len channels) 1) " channel" " channels"))
+          10 false))
+      (if changes-open
+        (v-stack :width :fill :gap 0.45
+          (each channels |channel c|
+            (v-stack :key (str key "-" c) :width :fill :gap 0.2
+              (dim-text (get channel :channel) 10 false)
+              (each (get channel :effects) |effect e|
+                (effect-changes effect (str change-key "-" c "-" e))))))
+        (nothing)))))
+
+;; One agent's changes to the mix, by channel. `key` is "agent-pane-changes"
+;; for the pane's own agent; `title` says whose they are.
+(def changes-card (channels key title)
+  (if (empty? channels)
+    (nothing)
+    (changes-box channels key title
+      (if (= key "agent-pane-changes") "agent-pane-change" (str key "-change")))))
+
+;; What the pane's agent changed in the mix, then what each outside agent
+;; did (see agent-pane/outside-agents), each in a card of its own.
 (def changes-list ()
   (let ((shape agent.pane-shape)
-        (channels (agent-pane/mix-changes)))
-    (if (empty? channels)
-      (nothing)
-      (box :key "agent-pane-changes" :width :fill :padding 0.6 :corner-radius 6
-        :background-color :mixer-strip-bg :border-width 1 :border-color :gray
-        (v-stack :width :fill :gap 0.45
-          (box :key "agent-pane-changes-head" :on-click (lambda (event) (set! changes-open (not changes-open)))
-            (dim-text (str (if changes-open "▾ " "▸ ") "Changes to your mix · " (changes-total channels)
-                        " on " (len channels) (if (= (len channels) 1) " channel" " channels"))
-              10 false))
-          (if changes-open
-            (v-stack :width :fill :gap 0.45
-              (each channels |channel c|
-                (v-stack :key (str "agent-pane-changes-" c) :width :fill :gap 0.2
-                  (dim-text (get channel :channel) 10 false)
-                  (each (get channel :effects) |effect e|
-                    (effect-changes effect (str "agent-pane-change-" c "-" e))))))
-            (nothing)))))))
+        (outside (filter |agent| (not (empty? (get agent :changes))) (agent-pane/outside-agents))))
+    ;; With no outside agent this is the one card, or nothing, as before:
+    ;; a wrapper here would hold a gap open in the pane.
+    (if (empty? outside)
+      (changes-card (agent-pane/mix-changes) "agent-pane-changes" "Changes to your mix")
+      (v-stack :key "agent-pane-changes-all" :width :fill :gap 0.45
+        (changes-card (agent-pane/mix-changes) "agent-pane-changes" "Changes to your mix")
+        (each outside |agent|
+          (changes-card (get agent :changes) (str "agent-pane-changes-" (get agent :client))
+            (str "Changes to your mix by " (get agent :client))))))))
 
 ;; The mixes the agent rendered of the project, each a pill with its own
 ;; round play button: it pauses while its render plays and goes on from

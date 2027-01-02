@@ -75,6 +75,17 @@ impl MixChanges {
         &self.changes
     }
 
+    /// The changes grouped by channel, channels in the order first touched.
+    pub fn grouped(&self) -> Vec<MixChange> {
+        let mut channels: Vec<&str> = Vec::new();
+        for change in &self.changes {
+            if !channels.contains(&change.channel.as_str()) {
+                channels.push(&change.channel);
+            }
+        }
+        channels.iter().flat_map(|channel| self.changes.iter().filter(move |change| change.channel == *channel).cloned()).collect()
+    }
+
     pub fn clear(&mut self) {
         self.changes.clear();
     }

@@ -154,10 +154,10 @@ pub(crate) fn changed_knobs(editor: &mut Editor, prefix: &str) -> Result<Vec<(St
 fn managed_block_lines(editor: &mut Editor) -> Result<Vec<String>, String> {
     // A tried knob is saved by Keep, into its own declaration: nothing
     // declares it after a restart.
-    let tried = format!("{}/", crate::agent_pane::TRY_MODULE);
+    let (tried, tried_outside) = (format!("{}/", crate::agent_pane::TRY_MODULE), format!("{}.", crate::agent_pane::TRY_MODULE));
     let mut lines: Vec<String> = changed_knobs(editor, "")?
         .into_iter()
-        .filter(|(name, _)| !name.starts_with(&tried))
+        .filter(|(name, _)| !name.starts_with(&tried) && !name.starts_with(&tried_outside))
         .map(|(name, literal)| format!("(setopt {name} {literal})"))
         .collect();
     // A package off only because nothing attaches it is not the user's

@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
-pub use live::{host as live_host, LiveAction, LiveContext, LiveHost, LiveRequest, MixTarget, ProjectAction, RenderSection};
+pub use live::{client_key, host as live_host, LiveAction, LiveContext, LiveHost, LiveRequest, MixTarget, ProjectAction, RenderSection};
 pub use project_tools::Render;
 pub use section_tool::{SectionAnswer, SectionQuestion};
 pub use mcp_client::{McpClient, ServerHandle, ToolBackend, ToolResult};
@@ -399,15 +399,7 @@ impl AgentSession {
 
     /// What the agent changed in the user's mix this conversation, net.
     pub fn mix_changes(&self) -> Vec<mix_changes::MixChange> {
-        // Grouped by channel, channels in the order first touched.
-        let changes = lock(&live::host().mix_changes).list().to_vec();
-        let mut channels: Vec<&str> = Vec::new();
-        for change in &changes {
-            if !channels.contains(&change.channel.as_str()) {
-                channels.push(&change.channel);
-            }
-        }
-        channels.iter().flat_map(|channel| changes.iter().filter(move |change| change.channel == *channel).cloned()).collect()
+        lock(&live::host().mix_changes).grouped()
     }
 
     /// The mixes the agent rendered this conversation, oldest first.
