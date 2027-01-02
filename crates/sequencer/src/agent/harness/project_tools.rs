@@ -839,14 +839,16 @@ fn dynamics_rows(stems: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn render_mix(context: &dyn LiveContext, input: &Value) -> Result<Value, String> {
-    let section = section_arg(input)?;
+/// Render the mix: `snapshot` has the app write the project into a folder,
+/// and the export worker, started here, renders it.
+fn render_mix(context: &dyn LiveContext, input: &Value, snapshot: &dyn Fn(&Path) -> ToolResult) -> Result<Value, String> {
+    section_arg(input)?;
     let number = lock(&context.host().renders).len() + 1;
     let label = input["label"].as_str().map(str::trim).filter(|label| !label.is_empty()).map_or_else(|| format!("render {number}"), str::to_string);
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis());
     let dir = context.renders_dir().join(format!("{millis}-{number}"));
     std::fs::create_dir_all(&dir).map_err(|error| format!("cannot make {}: {error}", dir.display()))?;
-    let snapshot: Value = serde_json::from_str(&answer_text(ask(context, ProjectAction::Snapshot { dir: dir.clone(), section }))?)
+    let snapshot: Value = serde_json::from_str(&answer_text(snapshot(&dir))?)
         .map_err(|error| format!("the app's snapshot could not be read: {error}"))?;
     let (wav, stems_path) = run_worker(context, &dir, &snapshot)?;
     let master = analyze_file(&wav, None)?;
@@ -867,6 +869,43 @@ fn render_mix(context: &dyn LiveContext, input: &Value) -> Result<Value, String>
         "dynamics": dynamics_rows(&stems),
         "silent_tracks": silent,
     }))
+}
+
+/// The app's side of a render that its caller runs: not one of [`TOOLS`], so
+/// no agent is offered it.
+pub const SNAPSHOT_TOOL: &str = "project_snapshot";
+
+/// Write the project as it is now into the folder `dir` of `input`, for the
+/// section `render_mix`'s arguments in `input` name, and say what was written.
+pub(super) fn snapshot(context: &dyn LiveContext, input: &Value) -> ToolResult {
+    let Some(dir) = input["dir"].as_str().map(PathBuf::from).filter(|dir| dir.is_absolute()) else {
+        return ToolResult::error("`dir` is required: the absolute path of an existing folder");
+    };
+    match section_arg(input) {
+        Ok(section) => ask(context, ProjectAction::Snapshot { dir, section }),
+        Err(why) => ToolResult::error(why),
+    }
+}
+
+/// A tool's value, or why not, as its result.
+fn result_of(outcome: Result<Value, String>) -> ToolResult {
+    match outcome {
+        Ok(Value::String(text)) => ToolResult::ok(text),
+        Ok(value) => ToolResult::ok(value.to_string()),
+        Err(why) => ToolResult::error(why),
+    }
+}
+
+/// `render_mix` or `render_bands` for a caller outside the app, which runs
+/// the export worker itself and keeps its renders on `context`'s host:
+/// `snapshot` has the app write the project into a folder ([`SNAPSHOT_TOOL`]).
+/// None when `name` is neither.
+pub fn call_render(context: &dyn LiveContext, name: &str, input: &Value, snapshot: &dyn Fn(&Path) -> ToolResult) -> Option<ToolResult> {
+    match name {
+        RENDER_MIX_TOOL => Some(result_of(render_mix(context, input, snapshot))),
+        RENDER_BANDS_TOOL => Some(result_of(render_bands(context, input))),
+        _ => None,
+    }
 }
 
 pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> ToolResult {
@@ -954,14 +993,15 @@ pub(super) fn call(context: &dyn LiveContext, name: &str, input: &Value) -> Tool
         MIX_GUIDE_TOOL => Some(Ok(Value::String(format!("{}\n\n{MIX_GUIDE}", reach_line(&reach))))),
         MODULATION_GUIDE_TOOL => Some(Ok(Value::String(format!("{}\n\n{MODULATION_GUIDE}", reach_line(&reach))))),
         DESCRIBE_EFFECT_TOOL => Some(describe_effect(input)),
-        RENDER_MIX_TOOL => Some(render_mix(context, input)),
+        RENDER_MIX_TOOL => Some(render_mix(context, input, &|dir| match section_arg(input) {
+            Ok(section) => ask(context, ProjectAction::Snapshot { dir: dir.to_path_buf(), section }),
+            Err(why) => ToolResult::error(why),
+        })),
         RENDER_BANDS_TOOL => Some(render_bands(context, input)),
         _ => None,
     };
     match local {
-        Some(Ok(Value::String(text))) => ToolResult::ok(text),
-        Some(Ok(value)) => ToolResult::ok(value.to_string()),
-        Some(Err(why)) => ToolResult::error(why),
+        Some(outcome) => result_of(outcome),
         None => match action() {
             Ok(action) => {
                 let result = ask(context, action);

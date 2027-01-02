@@ -7,7 +7,12 @@
 //! buffers persist between calls. The transport is JSON-RPC 2.0 over stdio,
 //! one message per line; only `initialize`, `ping`, `tools/list` and
 //! `tools/call` are served.
+//!
+//! `metal_seq mcp --attach` also attaches to the user's running eseq (see
+//! [`attach`]): the live and project tools then act on that app, and the
+//! rest stay with the headless one.
 
+mod attach;
 #[cfg(target_os = "macos")]
 mod stdio;
 #[cfg(target_os = "macos")]
@@ -15,28 +20,112 @@ pub(crate) mod tools;
 
 use std::path::PathBuf;
 
+use serde_json::{json, Value as Json};
+
+use attach::Attached;
+
+const USAGE: &str = "usage: metal_seq mcp [--project SAVED_PROJECT_JSON] [--attach [--pid PID]]";
+
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct McpArgs {
     project: Option<PathBuf>,
+    /// Attach to the user's running eseq for the live and project tools.
+    attach: bool,
+    /// Which running eseq, when more than one has its live endpoint on.
+    pid: Option<u32>,
 }
 
 impl McpArgs {
     pub(crate) fn parse_env() -> Result<Option<Self>, String> {
-        let mut args = std::env::args().skip(1);
+        Self::parse(std::env::args().skip(1))
+    }
+
+    fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         if args.next().as_deref() != Some("mcp") {
             return Ok(None);
         }
-        let mut project = None;
+        let mut parsed = Self::default();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--project" => {
                     let path = args.next().ok_or("--project requires a saved project path")?;
-                    project = Some(std::path::absolute(path).map_err(|error| error.to_string())?);
+                    parsed.project = Some(std::path::absolute(path).map_err(|error| error.to_string())?);
                 }
-                _ => return Err("usage: metal_seq mcp [--project SAVED_PROJECT_JSON]".to_string()),
+                "--attach" => parsed.attach = true,
+                "--pid" => {
+                    let pid = args.next().ok_or("--pid requires the process id of a running eseq")?;
+                    parsed.pid = Some(pid.parse().map_err(|_| format!("--pid: `{pid}` is not a process id"))?);
+                }
+                _ => return Err(USAGE.to_string()),
             }
         }
-        Ok(Some(Self { project }))
+        if parsed.pid.is_some() && !parsed.attach {
+            return Err(format!("--pid goes with --attach\n{USAGE}"));
+        }
+        Ok(Some(parsed))
     }
+}
+
+const PROTOCOL_VERSIONS: &[&str] = &[sequencer::agent::harness::mcp_client::MCP_PROTOCOL_VERSION, "2025-03-26", "2024-11-05"];
+
+/// The session's own headless app, as the protocol uses it.
+trait Headless {
+    /// Its tools, as MCP lists them.
+    fn list(&mut self) -> Vec<Json>;
+    /// The MCP result of its tool `name`.
+    fn call(&mut self, name: &str, arguments: &Json) -> Json;
+}
+
+/// The response to one message, or None for a notification. With `attached`,
+/// the tools it serves are listed too, and called on it.
+fn handle(headless: &mut dyn Headless, attached: Option<&Attached>, instructions: &str, message: &Json) -> Option<Json> {
+    let id = message.get("id")?.clone();
+    let Some(method) = message.get("method").and_then(Json::as_str) else {
+        return Some(error_response(id, -32600, "invalid request: no method"));
+    };
+    let params = message.get("params").cloned().unwrap_or(Json::Null);
+    let result = match method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(Json::as_str);
+            let version = requested
+                .filter(|version| PROTOCOL_VERSIONS.contains(version))
+                .unwrap_or(PROTOCOL_VERSIONS[0]);
+            if let (Some(attached), Some(client)) = (attached, params["clientInfo"]["name"].as_str()) {
+                attached.set_client(client);
+            }
+            json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "eseq", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": instructions,
+            })
+        }
+        "ping" => json!({}),
+        "tools/list" => {
+            let mut tools = headless.list();
+            if attached.is_some() {
+                tools.retain(|tool| !tool["name"].as_str().is_some_and(Attached::serves));
+                tools.extend(Attached::tools());
+            }
+            json!({ "tools": tools })
+        }
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Json::as_str) else {
+                return Some(error_response(id, -32602, "tools/call needs a tool name"));
+            };
+            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match attached.and_then(|attached| attached.call(name, &arguments)) {
+                Some(result) => result,
+                None => headless.call(name, &arguments),
+            }
+        }
+        _ => return Some(error_response(id, -32601, &format!("method not found: {method}"))),
+    };
+    Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn error_response(id: Json, code: i64, message: &str) -> Json {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -51,12 +140,10 @@ pub(crate) use server::run;
 mod server {
     use std::io::{BufRead, BufWriter, Write};
 
-    use serde_json::{json, Value as Json};
+    use serde_json::Value as Json;
 
     use super::super::capture::{parse_capture_source, HeadlessSession};
-    use super::{stdio, tools, McpArgs};
-
-    const PROTOCOL_VERSIONS: &[&str] = &[sequencer::agent::harness::mcp_client::MCP_PROTOCOL_VERSION, "2025-03-26", "2024-11-05"];
+    use super::{attach, error_response, handle, stdio, tools, Attached, Headless, McpArgs};
 
     const INSTRUCTIONS: &str = "These tools run against a live, headless eseq: a music \
 sequencer whose UI, sequencers and extensions are written in eseqlisp, a small Lisp. The \
@@ -80,8 +167,20 @@ offscreen and overlapping widgets (instead of `eseq sequencer check`), and with 
 `keys` it operates the panel so you can confirm an edit changed the document. Fix what they \
 report before calling the work done.";
 
+    impl Headless for HeadlessSession {
+        fn list(&mut self) -> Vec<Json> {
+            tools::list(self)
+        }
+
+        fn call(&mut self, name: &str, arguments: &Json) -> Json {
+            tools::call(self, name, arguments).into_json()
+        }
+    }
+
     pub(crate) fn run(args: McpArgs) -> Result<(), Box<dyn std::error::Error>> {
         let mut out = BufWriter::new(stdio::take_stdout()?);
+        // Before the headless boot: a missing app is reported at once.
+        let attached = if args.attach { Some(Attached::connect(args.pid)?) } else { None };
         let (setup, project) = match &args.project {
             Some(path) => ("(capture-project)\n", format!("The session opened the project {}.", path.display())),
             None => (
@@ -89,7 +188,10 @@ report before calling the work done.";
                 "The session starts with four empty sampler tracks: Kick, Snare, Hat, Perc.".to_string(),
             ),
         };
-        let instructions = format!("{project}\n\n{INSTRUCTIONS}");
+        let instructions = match &attached {
+            Some(_) => format!("{project}\n\n{INSTRUCTIONS}\n\n{}", attach::INSTRUCTIONS),
+            None => format!("{project}\n\n{INSTRUCTIONS}"),
+        };
         // Boot evaluates the setup source as if it lived at this path; the
         // file itself is never read.
         let script = std::env::temp_dir().join("eseq-mcp-setup.lisp");
@@ -109,11 +211,11 @@ report before calling the work done.";
                 Ok(Json::Array(batch)) => {
                     let responses: Vec<Json> = batch
                         .iter()
-                        .filter_map(|message| handle(&mut session, &instructions, message))
+                        .filter_map(|message| handle(&mut session, attached.as_ref(), &instructions, message))
                         .collect();
                     (!responses.is_empty()).then(|| Json::Array(responses))
                 }
-                Ok(message) => handle(&mut session, &instructions, &message),
+                Ok(message) => handle(&mut session, attached.as_ref(), &instructions, &message),
                 Err(error) => Some(error_response(Json::Null, -32700, &format!("parse error: {error}"))),
             };
             if let Some(response) = response {
@@ -124,42 +226,83 @@ report before calling the work done.";
         }
         Ok(())
     }
+}
 
-    /// The response to one message, or None for a notification.
-    fn handle(session: &mut HeadlessSession, instructions: &str, message: &Json) -> Option<Json> {
-        let id = message.get("id")?.clone();
-        let Some(method) = message.get("method").and_then(Json::as_str) else {
-            return Some(error_response(id, -32600, "invalid request: no method"));
-        };
-        let params = message.get("params").cloned().unwrap_or(Json::Null);
-        let result = match method {
-            "initialize" => {
-                let requested = params.get("protocolVersion").and_then(Json::as_str);
-                let version = requested
-                    .filter(|version| PROTOCOL_VERSIONS.contains(version))
-                    .unwrap_or(PROTOCOL_VERSIONS[0]);
-                json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "eseq", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": instructions,
-                })
-            }
-            "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools::list(session) }),
-            "tools/call" => {
-                let Some(name) = params.get("name").and_then(Json::as_str) else {
-                    return Some(error_response(id, -32602, "tools/call needs a tool name"));
-                };
-                let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                tools::call(session, name, &arguments).into_json()
-            }
-            _ => return Some(error_response(id, -32601, &format!("method not found: {method}"))),
-        };
-        Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A headless session with one tool of its own and one the app also has.
+    struct Fake;
+
+    impl Headless for Fake {
+        fn list(&mut self) -> Vec<Json> {
+            vec![json!({ "name": "eval" }), json!({ "name": "look" })]
+        }
+
+        fn call(&mut self, name: &str, _arguments: &Json) -> Json {
+            json!({ "content": [{ "type": "text", "text": format!("headless {name}") }], "isError": false })
+        }
     }
 
-    fn error_response(id: Json, code: i64, message: &str) -> Json {
-        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+    fn request(method: &str, params: Json) -> Json {
+        json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params })
+    }
+
+    #[test]
+    fn attach_and_pid_are_parsed_and_pid_needs_attach() {
+        let parse = |args: &[&str]| McpArgs::parse(args.iter().map(|arg| arg.to_string()));
+        assert_eq!(parse(&["capture"]), Ok(None));
+        assert_eq!(parse(&["mcp"]), Ok(Some(McpArgs::default())));
+        assert_eq!(parse(&["mcp", "--attach"]), Ok(Some(McpArgs { attach: true, ..McpArgs::default() })));
+        assert_eq!(parse(&["mcp", "--attach", "--pid", "412"]), Ok(Some(McpArgs { attach: true, pid: Some(412), ..McpArgs::default() })));
+        assert!(parse(&["mcp", "--pid", "412"]).unwrap_err().contains("--pid goes with --attach"));
+        assert!(parse(&["mcp", "--attach", "--pid", "eseq"]).unwrap_err().contains("not a process id"));
+        assert_eq!(parse(&["mcp", "--live"]), Err(USAGE.to_string()));
+    }
+
+    #[test]
+    fn without_an_attachment_every_tool_is_the_headless_sessions() {
+        let listed = handle(&mut Fake, None, "", &request("tools/list", Json::Null)).unwrap();
+        assert_eq!(listed["result"]["tools"], json!([{ "name": "eval" }, { "name": "look" }]));
+        let called = handle(&mut Fake, None, "", &request("tools/call", json!({ "name": "look" }))).unwrap();
+        assert_eq!(called["result"]["content"][0]["text"], "headless look");
+        assert_eq!(handle(&mut Fake, None, "", &json!({ "method": "notifications/initialized" })), None);
+    }
+
+    #[test]
+    fn an_attachment_lists_and_serves_its_tools_ahead_of_the_headless_ones() {
+        use crate::agent_pane::endpoint::Endpoint;
+        use sequencer::agent::harness::{LiveAction, LiveHost};
+        let dir = tempfile::tempdir().unwrap();
+        let host: &'static LiveHost = Box::leak(Box::new(LiveHost::new()));
+        let sockets = dir.path().join("sockets");
+        let _endpoint = Endpoint::start_in(&sockets, host, PathBuf::new(), None).unwrap();
+        let attached = Attached::connect_in(&sockets, None, PathBuf::new()).unwrap();
+
+        let started = handle(&mut Fake, Some(&attached), "how", &request("initialize", json!({ "clientInfo": { "name": "claude-code" } }))).unwrap();
+        assert_eq!(started["result"]["instructions"], "how");
+
+        let listed = handle(&mut Fake, Some(&attached), "", &request("tools/list", Json::Null)).unwrap();
+        let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
+        assert_eq!(names[0], "eval");
+        assert_eq!(names.iter().filter(|name| **name == "look").count(), 1, "the app's look replaces the headless one");
+        assert!(names.contains(&"list_mixer") && names.contains(&"analyze_audio"));
+
+        let headless = handle(&mut Fake, Some(&attached), "", &request("tools/call", json!({ "name": "eval" }))).unwrap();
+        assert_eq!(headless["result"]["content"][0]["text"], "headless eval");
+
+        let app = std::thread::spawn(move || loop {
+            if let Some(call) = host.take_requests().pop() {
+                assert!(!call.abandoned());
+                assert!(matches!(call.action, LiveAction::Keep));
+                call.reply(Ok("kept".to_string()));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+        let live = handle(&mut Fake, Some(&attached), "", &request("tools/call", json!({ "name": "keep_tried" }))).unwrap();
+        app.join().unwrap();
+        assert_eq!(live["result"], json!({ "content": [{ "type": "text", "text": "kept" }], "isError": false }));
     }
 }

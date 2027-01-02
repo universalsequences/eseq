@@ -15,7 +15,8 @@ claude mcp add eseq -- "$PWD/target/debug/metal_seq" mcp
 The server boots one headless app (the `metal_seq capture` boot: engine,
 four empty sampler tracks Kick/Snare/Hat/Perc, UI runtime, editor) and keeps
 it for the session, so definitions, instances and buffers persist between
-calls. `--project SAVED_PROJECT_JSON` starts from a saved project instead.
+calls. `--project SAVED_PROJECT_JSON` starts from a saved project instead, and
+`--attach` also reaches the eseq you have open (see below).
 Boot takes about 9 s in a debug build. macOS only: rendering uses the Metal
 capture path.
 
@@ -75,6 +76,50 @@ Rules the tools hold:
 - **Look at UI as data too.** `capture` lists every keyed widget's pixel
   rectangle with `clipped`, `offscreen` and `zero-size` problems, and
   overlapping siblings in stacks and grids.
+
+## Attaching to your running eseq
+
+By default every tool acts on the server's own headless app, which you never
+see. `--attach` also connects the server to the eseq you have open, so an
+outside agent can look at and change what is on your screen:
+
+```sh
+claude mcp add eseq -- "$PWD/target/debug/metal_seq" mcp --attach
+```
+
+First turn the endpoint on in the running app: set
+`eseq.agent-pane/live-endpoint` (Customize, or `(setopt
+eseq.agent-pane/live-endpoint true)`). Nothing listens until you do. The
+app then opens a Unix socket, `<pid>.sock` in a folder of the temporary
+directory that is private to your user (`eseq-live-<uid>`, mode 0700; the
+socket is 0600), and shows its path in the status line. With more than one
+eseq running, name one with `--pid PID`. The server fails at start when it
+finds no endpoint, and a call made after the app quits says so; restart the
+server to attach again.
+
+With `--attach` the tools split three ways:
+
+- **On your running app**, over the socket: the agent pane's live tools
+  (`look`, `what_draws_live`, `read_buffer`, `view_state_live`,
+  `dgen_values_live`, `try`, `keep_tried`, `edit_dsp`, `read_patch`,
+  `edit_patch`, `read_ui`, `edit_ui`) and its project tools (`list_mixer`,
+  `effect_params`, `set_volume`, `read_pattern`, `write_pattern`, …). They
+  are held to the reach you set in the agent pane, as the pane's agent is.
+- **In the server**: `render_mix` asks the app to write the project out and
+  runs the render itself, so a long render never holds the app;
+  `render_bands`, `analyze_audio` and `compare_audio` run there too. Its
+  renders go under `agent/attach-renders/<server pid>` in eseq's user data
+  folder and are not listed in the pane.
+- **On the headless app**, as without `--attach`: every tool in the table
+  above.
+
+The socket speaks one JSON line per call: `{id, client, tool, input}` in,
+`{id, result}` out (`result` is `{content, is_error}`), or `{id, error}` for
+a line that is not a call. `client` is the MCP client's name; the app does
+not use it yet.
+
+The server itself is still macOS only, so `--attach` is too, though the
+endpoint in the app also runs on Linux.
 
 ## Adding a tool in Lisp
 

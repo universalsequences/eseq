@@ -150,7 +150,7 @@ impl Endpoint {
         Self::start_in(&socket_directory(), live_host(), renders_dir, wake)
     }
 
-    fn start_in(
+    pub(crate) fn start_in(
         dir: &Path,
         host: &'static LiveHost,
         renders_dir: PathBuf,

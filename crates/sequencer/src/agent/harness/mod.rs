@@ -730,6 +730,8 @@ pub fn call_live_tool(context: &dyn LiveContext, name: &str, input: &Value) -> O
         Some(live::call(context, name, input))
     } else if project_tools::is_project_tool(name) {
         Some(project_tools::call(context, name, input))
+    } else if name == project_tools::SNAPSHOT_TOOL {
+        Some(project_tools::snapshot(context, input))
     } else {
         None
     }
