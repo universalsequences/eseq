@@ -666,7 +666,7 @@ fn answer_text(result: ToolResult) -> Result<String, String> {
 }
 
 fn ask(shared: &Shared, action: ProjectAction) -> ToolResult {
-    live::ask(&shared.live, &shared.cancel, LiveAction::Project(action))
+    live::ask(live::host(), &shared.cancel, LiveAction::Project(action))
 }
 
 /// The last lines of the worker's log: why a render failed.

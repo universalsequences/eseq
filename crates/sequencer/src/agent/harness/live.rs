@@ -1,7 +1,7 @@
 //! Tools that act on the user's running app rather than the headless tool
-//! server. The turn thread queues a [`LiveRequest`]; the UI thread takes it
-//! on its next frame ([`super::AgentSession::take_live_requests`]), runs it
-//! and replies.
+//! server. The calling thread queues a [`LiveRequest`] on the process-wide
+//! [`LiveHost`] ([`host`]); the UI thread takes it on its next frame
+//! ([`LiveHost::take_requests`]), runs it and replies.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc;
@@ -171,6 +171,41 @@ pub struct LiveRequest {
     /// [`PENDING`], [`RUNNING`] or [`ABANDONED`]; whichever side moves it off
     /// `PENDING` first decides whether the request runs.
     state: Arc<AtomicU8>,
+}
+
+/// The live calls waiting for the UI thread. The app has one ([`host`]),
+/// which belongs to no conversation: the UI thread drains it every frame
+/// whether or not the agent pane has been opened.
+pub struct LiveHost {
+    queue: Mutex<Vec<LiveRequest>>,
+}
+
+impl LiveHost {
+    pub const fn new() -> Self {
+        Self { queue: Mutex::new(Vec::new()) }
+    }
+
+    /// The calls waiting for the app, oldest first, for the UI thread to run
+    /// and answer.
+    pub fn take_requests(&self) -> Vec<LiveRequest> {
+        std::mem::take(&mut *lock(&self.queue))
+    }
+
+    fn push(&self, request: LiveRequest) {
+        lock(&self.queue).push(request);
+    }
+}
+
+impl Default for LiveHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// This process's live host.
+pub fn host() -> &'static LiveHost {
+    static HOST: LiveHost = LiveHost::new();
+    &HOST
 }
 
 /// Gives up on `state` unless the UI thread has taken it.
@@ -484,7 +519,7 @@ fn try_tool() -> Value {
 
 /// Queue live tool `name` for the UI thread and wait for its answer, giving
 /// up when the turn is cancelled or the app does not answer in time.
-pub(super) fn call(queue: &Mutex<Vec<LiveRequest>>, cancel: &AtomicBool, name: &str, input: &Value) -> ToolResult {
+pub(super) fn call(host: &LiveHost, cancel: &AtomicBool, name: &str, input: &Value) -> ToolResult {
     let text = |key: &str| input[key].as_str().filter(|value| !value.trim().is_empty()).map(str::to_string);
     let action = match name {
         KEEP_TOOL => LiveAction::Keep,
@@ -550,15 +585,15 @@ pub(super) fn call(queue: &Mutex<Vec<LiveRequest>>, cancel: &AtomicBool, name: &
         },
         _ => return ToolResult::error(format!("`{name}` is not a live tool")),
     };
-    ask(queue, cancel, action)
+    ask(host, cancel, action)
 }
 
 /// Queue `action` for the UI thread and wait for its answer, as [`call`] does.
-pub(super) fn ask(queue: &Mutex<Vec<LiveRequest>>, cancel: &AtomicBool, action: LiveAction) -> ToolResult {
+pub fn ask(host: &LiveHost, cancel: &AtomicBool, action: LiveAction) -> ToolResult {
     let (reply, answer) = mpsc::channel();
     let state = Arc::new(AtomicU8::new(PENDING));
     let _stop_waiting = StopWaiting(Arc::clone(&state));
-    lock(queue).push(LiveRequest { action, reply, state: Arc::clone(&state) });
+    host.push(LiveRequest { action, reply, state: Arc::clone(&state) });
     wait(&answer, &state, cancel, ANSWER_TIMEOUT, RUNNING_TIMEOUT)
 }
 
@@ -601,11 +636,11 @@ mod tests {
 
     #[test]
     fn a_try_call_waits_for_the_app_to_answer() {
-        let queue = std::sync::Arc::new(Mutex::new(Vec::<LiveRequest>::new()));
+        let queue = std::sync::Arc::new(LiveHost::new());
         let app = {
             let queue = std::sync::Arc::clone(&queue);
             std::thread::spawn(move || loop {
-                if let Some(request) = lock(&queue).pop() {
+                if let Some(request) = queue.take_requests().pop() {
                     let LiveAction::Try(code) = &request.action else { panic!("a try") };
                     let code = code.clone();
                     request.reply(Ok(format!("showing {code}")));
@@ -622,11 +657,11 @@ mod tests {
 
     #[test]
     fn a_cancelled_turn_stops_waiting() {
-        let queue = Mutex::new(Vec::new());
+        let queue = LiveHost::new();
         let result = call(&queue, &AtomicBool::new(true), TRY_TOOL, &json!({"code": "(def x 1)"}));
         assert!(result.is_error);
         assert_eq!(result.text(), "Stopped.");
-        let left = lock(&queue).pop().expect("the request stays queued");
+        let left = queue.take_requests().pop().expect("the request stays queued");
         assert!(left.abandoned(), "the app must skip a request nobody waits for");
         assert!(call(&queue, &AtomicBool::new(false), TRY_TOOL, &json!({})).is_error, "no code is an error");
     }
@@ -659,13 +694,34 @@ mod tests {
     }
 
     #[test]
+    fn the_process_host_is_one_queue_that_hands_each_call_over_once() {
+        assert!(std::ptr::eq(host(), host()));
+        let queue = LiveHost::new();
+        let caller = |code: &'static str| {
+            let _ = ask(&queue, &AtomicBool::new(true), LiveAction::Try(code.into()));
+        };
+        caller("first");
+        caller("second");
+        let taken: Vec<String> = queue
+            .take_requests()
+            .into_iter()
+            .map(|request| match request.action {
+                LiveAction::Try(code) => code,
+                _ => panic!("a try"),
+            })
+            .collect();
+        assert_eq!(taken, ["first", "second"], "oldest first");
+        assert!(queue.take_requests().is_empty(), "a taken call is not handed over again");
+    }
+
+    #[test]
     fn read_patch_and_edit_patch_are_live_tools_with_expected_payloads() {
         assert!(is_live_tool(READ_PATCH_TOOL));
         assert!(is_live_tool(EDIT_PATCH_TOOL));
         assert!(tools().iter().any(|t| t["name"] == READ_PATCH_TOOL));
         assert!(tools().iter().any(|t| t["name"] == EDIT_PATCH_TOOL));
 
-        let queue = std::sync::Arc::new(Mutex::new(Vec::<LiveRequest>::new()));
+        let queue = std::sync::Arc::new(LiveHost::new());
         // Empty edit_patch (no forms and no remove) fails before queuing.
         let empty = call(&queue, &AtomicBool::new(false), EDIT_PATCH_TOOL, &json!({}));
         assert!(empty.is_error);
@@ -673,7 +729,7 @@ mod tests {
         let app = {
             let queue = std::sync::Arc::clone(&queue);
             std::thread::spawn(move || loop {
-                if let Some(request) = lock(&queue).pop() {
+                if let Some(request) = queue.take_requests().pop() {
                     let LiveAction::EditPatch { buffer, forms, remove } = &request.action else {
                         panic!("expected EditPatch");
                     };
@@ -708,7 +764,7 @@ mod tests {
         assert!(tools().iter().any(|t| t["name"] == READ_UI_TOOL));
         assert!(tools().iter().any(|t| t["name"] == EDIT_UI_TOOL));
 
-        let queue = std::sync::Arc::new(Mutex::new(Vec::<LiveRequest>::new()));
+        let queue = std::sync::Arc::new(LiveHost::new());
         // Empty edit_ui (no ui_source and revert != true) fails before queuing.
         let empty = call(&queue, &AtomicBool::new(false), EDIT_UI_TOOL, &json!({}));
         assert!(empty.is_error);
@@ -716,7 +772,7 @@ mod tests {
         let app = {
             let queue = std::sync::Arc::clone(&queue);
             std::thread::spawn(move || loop {
-                if let Some(request) = lock(&queue).pop() {
+                if let Some(request) = queue.take_requests().pop() {
                     let LiveAction::EditUi { ui_source, revert } = &request.action else {
                         panic!("expected EditUi");
                     };
@@ -742,7 +798,7 @@ mod tests {
         let app = {
             let queue = std::sync::Arc::clone(&queue);
             std::thread::spawn(move || loop {
-                if let Some(request) = lock(&queue).pop() {
+                if let Some(request) = queue.take_requests().pop() {
                     let LiveAction::EditUi { ui_source, revert } = &request.action else {
                         panic!("expected EditUi revert");
                     };

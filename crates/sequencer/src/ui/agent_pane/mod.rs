@@ -907,19 +907,12 @@ pub(crate) fn refresh() {
     }
 }
 
-/// Once per frame: when the conversation changed since `seen`, present the
-/// new generation so the pane redraws. Nothing happens until the pane is
-/// first used.
-/// `backend`, when there is a window, answers the agent's looks at it.
+/// Once per frame: run the live calls waiting on the process's live host,
+/// whether or not the pane has been used; return whether there were any.
+/// `backend`, when there is a window, answers looks at it.
 #[cfg_attr(not(target_os = "macos"), allow(unused_mut, unused_variables))]
-pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBackend>, seen: &mut u64) {
-    // Before the pane is first used too: it may open on the tile meant.
-    context::remember_focus(editor);
-    focus_composer(editor);
-    let Some(Ok(session)) = SESSION.get() else { return };
-    watch_render_play(session);
-    watch_section_wave(session);
-    let requests = session.take_live_requests();
+fn serve_live_requests(editor: &mut Editor, mut backend: Option<&mut crate::AppBackend>) -> bool {
+    let requests = sequencer::agent::harness::live_host().take_requests();
     let served = !requests.is_empty();
     for request in requests.into_iter().filter(|request| !request.abandoned()) {
         if matches!(
@@ -951,7 +944,25 @@ pub(crate) fn publish(editor: &mut Editor, mut backend: Option<&mut crate::AppBa
         let result = tried::serve(editor, &request.action);
         request.reply(result);
     }
+    served
+}
+
+/// Once per frame: serve the live calls, then, when the conversation changed
+/// since `seen`, present the new generation so the pane redraws. Only the
+/// live calls are served until the pane is first used.
+/// `backend`, when there is a window, answers the agent's looks at it.
+pub(crate) fn publish(editor: &mut Editor, backend: Option<&mut crate::AppBackend>, seen: &mut u64) {
+    // Before the pane is first used too: it may open on the tile meant.
+    context::remember_focus(editor);
+    focus_composer(editor);
+    let session = SESSION.get().and_then(|session| session.as_ref().ok());
+    if let Some(session) = session {
+        watch_render_play(session);
+        watch_section_wave(session);
+    }
+    let served = serve_live_requests(editor, backend);
     let answered = dsp_edit::watch();
+    let Some(session) = session else { return };
     if served || answered || tried::forget_closed_views(editor) {
         session.touch();
     }
@@ -1012,6 +1023,25 @@ mod tests {
         assert_eq!(FOCUS_PENDING.with(std::cell::Cell::get), 1, "no composer yet: try again next frame");
         focus_composer(&mut editor);
         assert_eq!(FOCUS_PENDING.with(std::cell::Cell::get), 0, "gives up after its frames");
+    }
+
+    #[test]
+    fn a_live_call_is_served_before_the_pane_is_first_used() {
+        use sequencer::agent::harness::{live, live_host, LiveAction};
+        let caller = std::thread::spawn(|| {
+            let action = LiveAction::ReadBuffer { buffer: "*nowhere*".into(), from: None, to: None };
+            live::ask(live_host(), &std::sync::atomic::AtomicBool::new(false), action)
+        });
+        let mut editor = Editor::new(Runtime::new(), eseqlisp::EditorConfig::default());
+        let mut seen = 0;
+        while !caller.is_finished() {
+            publish(&mut editor, None, &mut seen);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let answer = caller.join().unwrap();
+        assert!(answer.text().starts_with("No buffer is named *nowhere*"), "{}", answer.text());
+        assert!(SESSION.get().is_none(), "serving a live call does not start the pane's session");
+        assert_eq!(seen, 0, "nothing is presented until the pane is used");
     }
 
     #[test]

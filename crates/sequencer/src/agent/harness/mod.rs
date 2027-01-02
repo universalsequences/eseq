@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 
-pub use live::{LiveAction, LiveRequest, MixTarget, ProjectAction, RenderSection};
+pub use live::{host as live_host, LiveAction, LiveHost, LiveRequest, MixTarget, ProjectAction, RenderSection};
 pub use project_tools::Render;
 pub use section_tool::{SectionAnswer, SectionQuestion};
 pub use mcp_client::{McpClient, ServerHandle, ToolBackend, ToolResult};
@@ -223,8 +223,6 @@ struct Shared {
     notes: Mutex<Vec<String>>,
     /// This conversation's folder, named when its first turn starts.
     conversation: Mutex<Option<PathBuf>>,
-    /// `try` calls waiting for the UI thread.
-    live: Mutex<Vec<LiveRequest>>,
     /// The mixes the agent rendered this conversation, oldest first.
     renders: Mutex<Vec<Render>>,
     /// What the agent changed in the mix this conversation, net.
@@ -272,7 +270,6 @@ impl AgentSession {
                 choice: Mutex::new(choice),
                 notes: Mutex::new(Vec::new()),
                 conversation: Mutex::new(None),
-                live: Mutex::new(Vec::new()),
                 renders: Mutex::new(Vec::new()),
                 mix_changes: Mutex::new(mix_changes::MixChanges::default()),
                 reach: Mutex::new(project_tools::DEFAULT_REACH.to_string()),
@@ -506,12 +503,6 @@ impl AgentSession {
         true
     }
 
-    /// The `try` calls waiting for the app, for the UI thread to run and
-    /// answer.
-    pub fn take_live_requests(&self) -> Vec<LiveRequest> {
-        std::mem::take(&mut *lock(&self.shared.live))
-    }
-
     /// Tell the agent, with its next message, what the user did in the pane,
     /// and show it in the conversation.
     pub fn note(&self, message: &str) {
@@ -743,7 +734,7 @@ impl ToolBackend for Tracking<'_> {
 
     fn call(&mut self, name: &str, input: &Value) -> ToolResult {
         if live::is_live_tool(name) {
-            return live::call(&self.shared.live, &self.shared.cancel, name, input);
+            return live::call(live::host(), &self.shared.cancel, name, input);
         }
         if audio_tools::is_audio_tool(name) {
             return audio_tools::call(name, input);
