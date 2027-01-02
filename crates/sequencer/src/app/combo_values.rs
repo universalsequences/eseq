@@ -93,7 +93,7 @@ fn is_default_strip(strip: &ProjectComboStrip) -> bool {
 
 /// `strips` in the one form a set of strips has: by voice, without the
 /// strips that say nothing (unmuted at the default level).
-fn canonical_strips(mut strips: Vec<ProjectComboStrip>) -> Vec<ProjectComboStrip> {
+pub(super) fn canonical_strips(mut strips: Vec<ProjectComboStrip>) -> Vec<ProjectComboStrip> {
     strips.retain(|strip| !is_default_strip(strip));
     strips.sort_by(|a, b| a.voice.cmp(&b.voice));
     strips
@@ -102,7 +102,7 @@ fn canonical_strips(mut strips: Vec<ProjectComboStrip>) -> Vec<ProjectComboStrip
 impl App {
     /// Change the voice pool's saved state as one undo step; no entry when
     /// `edit` changes nothing. Returns whether it did.
-    fn edit_voice_pool_recorded(
+    pub(super) fn edit_voice_pool_recorded(
         &mut self,
         label: &'static str,
         edit: impl FnOnce(&mut ProjectVoicePool) -> Result<(), String>,
@@ -296,8 +296,18 @@ impl App {
     /// strips (a chop the value does not list goes back to the default
     /// strip), and the combo refers to the value. The reference is kept as
     /// given, so a combo recalled by name follows the name. One undo step.
-    /// Returns the value's hash.
+    /// Returns the value's hash. While an arrangement pass records, the
+    /// recall is noted on the beat it is made
+    /// (docs/combo-recording-spec.md).
     pub fn combo_recall_recorded(&mut self, id: u64, reference: &ValueRef) -> Result<String, String> {
+        let hash = self.combo_recall_apply(id, reference)?;
+        self.note_combo_recall(id, &hash);
+        Ok(hash)
+    }
+
+    /// [`Self::combo_recall_recorded`] without the note: a launch notes
+    /// itself.
+    pub(super) fn combo_recall_apply(&mut self, id: u64, reference: &ValueRef) -> Result<String, String> {
         self.live_combo(id)?;
         self.save_pending_strip_edits();
         let (hash, value) = self
@@ -358,15 +368,22 @@ impl App {
     /// Returns how many went.
     pub fn combo_values_prune_recorded(&mut self) -> Result<usize, String> {
         let pool = &self.instances.voice_pool;
-        let keep: BTreeSet<String> = pool
+        let mut keep: BTreeSet<String> = pool
             .combos
             .iter()
             .filter_map(|combo| ValueRef::parse(combo.value.as_deref()?).ok())
             .filter_map(|reference| pool.values.combo(&reference).map(|(hash, _)| hash.to_string()))
             .collect();
+        // What the arrangement recorded is reached too
+        // (docs/combo-recording-spec.md §5).
+        let (lane_combos, lane_chops) = self
+            .state
+            .with_committed_arrangement(|arrangement| arrangement.map(|arrangement| arrangement.combo_lane_references()))
+            .unwrap_or_default();
+        keep.extend(lane_combos);
         let mut dropped = 0;
         self.edit_voice_pool_recorded("Prune saved combos", |pool| {
-            dropped = pool.values.prune(&keep);
+            dropped = pool.values.prune_keeping(&keep, &lane_chops);
             Ok(())
         })?;
         Ok(dropped)

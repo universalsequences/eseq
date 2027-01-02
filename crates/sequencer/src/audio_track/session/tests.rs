@@ -252,6 +252,7 @@ fn play_starts_the_current_clip_from_its_start_and_stop_silences_it() {
     rig.play(0.0);
     rig.run_until_beat(1.0);
     assert_eq!(rig.status.read().boundary_beat, 0.0);
+    let first = rig.status.read();
     assert!((rig.out[start + 100] - 400.0).abs() < 1e-2, "{}", rig.out[start + 100]);
     // Stop: silent within the declick ramp.
     rig.playing = false;
@@ -264,6 +265,11 @@ fn play_starts_the_current_clip_from_its_start_and_stop_silences_it() {
     rig.play(0.0);
     rig.run_until_beat(0.5);
     assert!((rig.out[again + 100] - 400.0).abs() < 1e-2, "{}", rig.out[again + 100]);
+    // The same launch on the same beat: only the fire count says it fired
+    // again (what an arrangement capture watches).
+    let second = rig.status.read();
+    assert_eq!((second.applied, second.boundary_beat), (first.applied, first.boundary_beat));
+    assert_eq!(second.fires, first.fires + 1);
 }
 
 #[test]

@@ -20,6 +20,12 @@
 //!   n]}`. The combo then refers to the value
 //! - `combo-recall` `{:combo c :value ref}`: give the combo the value's
 //!   strips and make it refer to the value
+//! - `combo-launch` `{:combo c :value ref [:dur beats] [:fade ms | (in
+//!   out)]}`: recall the value into the combo and fire every one of its
+//!   chops once, now (docs/combo-recording-spec.md)
+//! - `combo-lane-delete` `{:ids (n …)}` / `{:id n}`: delete recorded combo
+//!   regions of the arrangement; `combo-lane-clear` `{:start b :end b
+//!   [:combo c | :track t]}`: clear a span of them
 //! - `combo-name` `{:value ref :name s}`: point a name at a saved combo
 //! - `combo-forget` `{:value ref}`: un-point a name, or remove a `#hash`
 //! - `chop-save` `{:chop chop [:name s]}`, `chop-forget` `{:value ref}`
@@ -37,6 +43,9 @@ pub(crate) const COMMANDS: &[&str] = &[
     "combo-remove",
     "combo-save",
     "combo-recall",
+    "combo-launch",
+    "combo-lane-delete",
+    "combo-lane-clear",
     "combo-name",
     "combo-forget",
     "chop-save",
@@ -199,6 +208,58 @@ pub(crate) fn apply_voice_pool_command(name: &str, payload: &Value, app: &mut ap
             let reference = value_field(payload)?;
             let hash = app.combo_recall_recorded(combo, &reference)?;
             Ok(format!("Recalled combo {reference} (#{hash})"))
+        }
+        "combo-launch" => {
+            let combo = combo_field(payload, app)?.ok_or("expected a :combo")?;
+            let reference = value_field(payload)?;
+            let mut launch = app::combo_lane::ComboLaunch { dur: number(payload, "dur"), ..Default::default() };
+            let seconds = |value: &Value| match value {
+                Value::Number(ms) if ms.is_finite() && *ms >= 0.0 => Ok((*ms / 1000.0) as f32),
+                _ => Err(":fade is milliseconds, or (in out)".to_string()),
+            };
+            match field(payload, "fade") {
+                None => {}
+                Some(Value::List(pair)) if pair.len() == 2 => {
+                    launch.fade_in = seconds(&pair[0].borrow())?;
+                    launch.fade_out = seconds(&pair[1].borrow())?;
+                }
+                Some(fade) => {
+                    launch.fade_in = seconds(&fade)?;
+                    launch.fade_out = launch.fade_in;
+                }
+            }
+            let (hash, fired) = app.combo_launch_recorded(combo, &reference, launch)?;
+            Ok(format!("Launched combo {reference} (#{hash}): {fired} chop{}", if fired == 1 { "" } else { "s" }))
+        }
+        "combo-lane-delete" => {
+            let mut ids: Vec<sequencer::sequencer::ClipId> = Vec::new();
+            if let Some(Value::List(items)) = field(payload, "ids") {
+                for item in &items {
+                    match &*item.borrow() {
+                        Value::Number(id) if *id >= 0.0 && id.fract() == 0.0 => ids.push(sequencer::sequencer::ClipId(*id as u64)),
+                        _ => return Err(":ids is a list of region ids".to_string()),
+                    }
+                }
+            }
+            ids.extend(extract_usize_from_payload(payload, "id").map(|id| sequencer::sequencer::ClipId(id as u64)));
+            if ids.is_empty() {
+                return Err("expected :ids or an :id".to_string());
+            }
+            app.combo_regions_delete(&ids)?;
+            Ok(format!("Deleted {} combo region{}", ids.len(), if ids.len() == 1 { "" } else { "s" }))
+        }
+        "combo-lane-clear" => {
+            let start = number(payload, "start").ok_or("expected a :start beat")?;
+            let end = number(payload, "end").ok_or("expected an :end beat")?;
+            let target = match (combo_field(payload, app)?, extract_usize_from_payload(payload, "track")) {
+                (Some(combo), _) => Some(sequencer::sequencer::ComboLaneTarget::Combo(combo)),
+                (None, Some(track)) => Some(sequencer::sequencer::ComboLaneTarget::Track(
+                    app.track_registry.id_at(track).ok_or_else(|| format!("there is no track {track}"))?.0,
+                )),
+                (None, None) => None,
+            };
+            app.combo_lane_clear(target, start, end)?;
+            Ok(String::new())
         }
         "combo-name" => {
             let reference = value_field(payload)?;

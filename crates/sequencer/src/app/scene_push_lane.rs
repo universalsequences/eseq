@@ -77,6 +77,8 @@ impl App {
         let beat = self.arrangement_window(rendered_sample).map(|(now, _)| now);
         self.drive_arrangement_scene_push(beat);
         self.drive_arrangement_automation(beat);
+        self.sync_combo_lane();
+        self.drive_combo_lane(beat);
         self.schedule_arrangement_params(rendered_sample);
     }
 }

@@ -49,6 +49,7 @@ impl App {
         let mut outcome = MixerControlDrainOutcome::default();
         // The voice pool's routing and strips ride the same control pass:
         // the event loop's frame and an export's block both come here.
+        self.sync_combo_lane();
         self.sync_voice_pool(rendered_sample);
         if !self.state.is_playing() {
             self.state.scheduled_mixer_controls().clear();

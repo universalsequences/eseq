@@ -231,3 +231,110 @@ fn lisp_saves_combos_as_values_recalls_them_and_undoes_a_strip_set_by_hand() {
     assert_eq!(h.eval(r#"(str (map (lambda (c) c.playable) (chop-values)))"#), Value::String("(false false)".into()));
     assert_eq!(h.eval(r#"(get (first (get (combo-value "intro") :chops)) :chop)"#), Value::Nil);
 }
+
+/// docs/combo-recording-spec.md from the UI VM: `combo-launch` recalls a
+/// saved combo and fires its chops, `(combo-lane)` reads what the
+/// arrangement recorded, the lane commands edit it, and a prune keeps the
+/// values it refers to.
+#[test]
+fn lisp_launches_a_saved_combo_and_reads_and_edits_the_recorded_lane() {
+    use sequencer::sequencer::{ComboEvent, ComboEventKind, ComboLaneTarget, ComboRegion, ProjectArrangement};
+    let mut h = distro();
+    let dir = tempfile::tempdir().unwrap();
+    let wav = write_wav(dir.path(), "stem.wav", 48_000);
+    let t = h.app.add_audio_track().unwrap();
+    h.sync();
+    h.eval(r#"(host-command "voice-pool-ensure" (dict :size 2))"#);
+    h.eval(r#"(host-command "combo-ensure" (dict :name "A"))"#);
+    h.drain();
+    h.sync();
+    let id = num(h.eval(&format!(r#"(audio-clip-ensure {t} "{wav}")"#))) as u64;
+    h.drain();
+    h.app.sync_audio_track_playback();
+    let pass = |h: &mut Harness| {
+        h.drain();
+        h.app.sync_audio_track_playback();
+        let rendered = h.app.state.audio_rendered_sample();
+        h.app.sync_voice_pool(rendered);
+        h.app.sync_combo_lane();
+    };
+    let text = |value: Value| match value {
+        Value::String(text) => text,
+        other => panic!("not a string: {other:?}"),
+    };
+    h.eval(&format!(
+        r#"(host-command "combo-save"
+             (dict :name "verse"
+                   :chops (list (dict :voice :drums :chop (dict :track {t} :clip {id} :offset 0 :len 2000))
+                                (dict :voice :vocals :mute true :chop (dict :track {t} :clip {id} :offset 4000 :len 4000)))))"#
+    ));
+    pass(&mut h);
+    let verse = text(h.eval(r#"(get (combo-value "verse") :hash)"#));
+    let combo = num(h.eval(r#"(combo-id "A")"#)) as u64;
+
+    // Launch: the combo is recalled (its strips, its reference) and its
+    // chops claim their voices, transport stopped or not. One undo step.
+    let entries = h.app.history.undo_len();
+    h.eval(r#"(host-command "combo-launch" (dict :combo "A" :value "verse" :dur 0.5 :fade (list 0 5)))"#);
+    pass(&mut h);
+    assert_eq!(h.app.history.undo_len(), entries + 1);
+    assert_eq!(h.eval("(get (first (combos)) :value)"), Value::String("verse".into()));
+    assert_eq!(h.eval(r#"(get (combo-voice "A" :vocals) :mute)"#), Value::Bool(true));
+    assert!(num(h.eval(r#"(get (combo-voice "A" :drums) :track)"#)) >= 0.0, "the drums have a voice");
+    // Nothing records while no arrangement pass is open.
+    assert_eq!(num(h.eval("(len (combo-lane))")), 0.0);
+
+    // A recorded region, as a pass would have left it.
+    let chop = h.app.instances.voice_pool.values.chops().next().map(|(hash, _)| hash.to_string()).unwrap();
+    let mut arrangement =
+        h.app.state.committed_arrangement().unwrap_or_else(|| ProjectArrangement::new(h.app.tracks.len(), 8.0));
+    arrangement.end_beat = arrangement.end_beat.max(8.0);
+    let region = arrangement
+        .insert_combo_region(ComboRegion {
+            id: sequencer::sequencer::ClipId(0),
+            target: ComboLaneTarget::Combo(combo),
+            start_beat: 1.0,
+            end_beat: 7.0,
+            events: vec![
+                ComboEvent { beat: 0.0, kind: ComboEventKind::Launch { value: verse.clone(), dur: Some(0.5), fade_in: 0.0, fade_out: 0.0 } },
+                ComboEvent { beat: 2.0, kind: ComboEventKind::Slice { voice: Some("drums".into()), chop: chop.clone(), dur: None, fade_in: 0.0, fade_out: 0.0 } },
+                ComboEvent { beat: 4.0, kind: ComboEventKind::Recall { value: verse.clone() } },
+            ],
+        })
+        .unwrap();
+    h.app.state.set_committed_arrangement(Some(arrangement)).unwrap();
+    pass(&mut h);
+    assert_eq!(
+        h.eval("(str (map (lambda (r) (list r.id r.combo r.track r.start r.end)) (combo-lane)))"),
+        Value::String(format!("(({} {combo} nil 1 7))", region.0))
+    );
+    assert_eq!(
+        h.eval("(str (map (lambda (e) (list e.beat e.kind (get e :voice) (get e :dur))) (get (first (combo-lane)) :events)))"),
+        Value::String(r#"((1 :launch nil 0.5) (3 :slice "drums" nil) (5 :recall nil nil))"#.into()),
+        "events at their song beats"
+    );
+    assert_eq!(h.eval("(get (first (get (first (combo-lane)) :events)) :value)"), Value::String(verse.clone()));
+    assert_eq!(h.eval("(get (nth (get (first (combo-lane)) :events) 1) :chop)"), Value::String(chop.clone()));
+
+    // The lane keeps its values through a prune, whatever the combo refers to.
+    h.eval(r#"(host-command "combo-forget" (dict :value "verse"))"#);
+    h.eval(r#"(host-command "combo-values-prune" (dict))"#);
+    pass(&mut h);
+    assert!(h.app.instances.voice_pool.values.chop_by_hash(&chop).is_some());
+    assert_eq!(num(h.eval("(len (combo-values))")), 1.0);
+
+    // Clear the middle: the region is cut in two around it; one undo step.
+    h.eval(r#"(host-command "combo-lane-clear" (dict :combo "A" :start 2 :end 4))"#);
+    pass(&mut h);
+    assert_eq!(
+        h.eval("(str (map (lambda (r) (list r.start r.end (len r.events))) (combo-lane)))"),
+        Value::String("((1 2 1) (4 7 1))".into())
+    );
+    h.undo();
+    pass(&mut h);
+    assert_eq!(num(h.eval("(len (combo-lane))")), 1.0);
+    // Delete the region.
+    h.eval(&format!(r#"(host-command "combo-lane-delete" (dict :ids (list {})))"#, region.0));
+    pass(&mut h);
+    assert_eq!(num(h.eval("(len (combo-lane))")), 0.0);
+}

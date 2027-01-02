@@ -421,6 +421,7 @@ pub struct SessionStatusCell {
     cycles_bits: AtomicU64,
     cycle_beats_bits: AtomicU64,
     looping: AtomicBool,
+    fires: AtomicU64,
 }
 
 /// What a track's session voice is doing.
@@ -432,6 +433,10 @@ pub struct SessionStatus {
     pub armed: u64,
     /// The clip sounding (0: none).
     pub playing_clip: u64,
+    /// How many launches have fired on this voice. Play fires the current
+    /// launch again under its old token, and from beat 0 its boundary is
+    /// the same too: only this tells that fire from the one before.
+    pub fires: u64,
     /// Render-timeline beat the applied launch fired on.
     pub boundary_beat: f64,
     /// Beat its source position counts from (the boundary, or the outgoing
@@ -450,6 +455,7 @@ impl SessionStatusCell {
             applied: self.applied.load(Ordering::Acquire),
             armed: self.armed.load(Ordering::Relaxed),
             playing_clip: self.playing_clip.load(Ordering::Relaxed),
+            fires: self.fires.load(Ordering::Relaxed),
             boundary_beat: f64::from_bits(self.boundary_bits.load(Ordering::Relaxed)),
             anchor_beat: f64::from_bits(self.anchor_bits.load(Ordering::Relaxed)),
             position_frame: f64::from_bits(self.position_bits.load(Ordering::Relaxed)),
@@ -472,6 +478,7 @@ impl SessionStatusCell {
         self.cycles_bits.store(status.progress.cycles.to_bits(), Ordering::Relaxed);
         self.cycle_beats_bits.store(status.progress.cycle_beats.to_bits(), Ordering::Relaxed);
         self.looping.store(status.progress.looping, Ordering::Relaxed);
+        self.fires.store(status.fires, Ordering::Relaxed);
         self.applied.store(status.applied, Ordering::Release);
     }
 }
@@ -542,6 +549,8 @@ pub(super) struct SessionState {
     /// The arrangement's level under the session (1: no session voice).
     duck: f32,
     applied: u64,
+    /// Launches fired, a Play's re-fire of the current one included.
+    fires: u64,
     boundary_beat: f64,
     last_beat: f64,
     last_beats_per_frame: f64,
@@ -613,6 +622,7 @@ impl SessionState {
         engines: &mut SessionComplexEngines,
     ) {
         self.applied = launch.token;
+        self.fires = self.fires.wrapping_add(1);
         self.boundary_beat = deadline;
         let outgoing = self.voice.active;
         // Voice anchors live on the shifted (song-following) timeline.
@@ -1388,6 +1398,7 @@ pub(super) fn render_session(
             applied: state.applied,
             armed: state.armed.map_or(0, |(launch, _)| launch.token),
             playing_clip: if voice.active { voice.launch.clip } else { 0 },
+            fires: state.fires,
             boundary_beat: state.boundary_beat,
             // Back on the render timeline, so a `sync_anchor` built from it
             // (and capture) lines up with launches.

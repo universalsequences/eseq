@@ -6284,6 +6284,7 @@ mod tests {
             audio_sources: std::collections::BTreeMap::new(),
             next_audio_source_id: 0,
             push_lane: Vec::new(),
+            combo_lane: Vec::new(),
             automation: Vec::new(),
         }
     }
@@ -6567,6 +6568,7 @@ mod tests {
         audio_sources: std::collections::BTreeMap::new(),
         next_audio_source_id: 0,
         push_lane: Vec::new(),
+        combo_lane: Vec::new(),
         automation: Vec::new(),
         };
 

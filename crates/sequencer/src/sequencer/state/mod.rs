@@ -98,6 +98,8 @@ mod automation;
 pub use automation::*;
 mod scene_push_lane;
 pub use scene_push_lane::*;
+mod combo_lane;
+pub use combo_lane::*;
 pub use arrangement::*;
 mod track_delete_remap;
 use track_delete_remap::*;

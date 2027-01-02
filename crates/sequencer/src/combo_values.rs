@@ -382,11 +382,18 @@ impl ComboLibrary {
     /// (the hashes the live combos refer to) does not list, then a chop
     /// with no name that no remaining combo uses. Returns how many went.
     pub fn prune(&mut self, keep: &BTreeSet<String>) -> usize {
+        self.prune_keeping(keep, &BTreeSet::new())
+    }
+
+    /// [`Self::prune`], also keeping the chops `keep_chops` lists: the ones
+    /// the arrangement's recorded slices name.
+    pub fn prune_keeping(&mut self, keep: &BTreeSet<String>, keep_chops: &BTreeSet<String>) -> usize {
         let before = self.chops.len() + self.combos.len();
         let named: BTreeSet<&String> = self.combo_names.values().collect();
         self.combos.retain(|hash, _| named.contains(hash) || keep.contains(hash));
         let mut used: BTreeSet<&str> = self.chop_names.values().map(String::as_str).collect();
         used.extend(self.combos.values().flat_map(|combo| combo.chops.iter().map(|chop| chop.chop.as_str())));
+        used.extend(keep_chops.iter().map(String::as_str));
         let used: BTreeSet<String> = used.into_iter().map(str::to_string).collect();
         self.chops.retain(|hash, _| used.contains(hash));
         before - (self.chops.len() + self.combos.len())

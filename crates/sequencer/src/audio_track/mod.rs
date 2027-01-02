@@ -51,6 +51,7 @@ use crate::instruments::{sample_core, warp_grid};
 use crate::sequencer::{crossfade_gains, fade_shape, ChannelMode, SongPositionShared, SongRenderMapping};
 
 pub mod session;
+pub mod combo_lane;
 pub mod slices;
 pub mod voice_pool;
 pub use slices::{
@@ -1484,6 +1485,9 @@ pub struct AudioSlotRegistry {
     slices_playing: AtomicBool,
     /// The slice voice pool and its combos (docs/voice-pool-spec.md).
     pub pool: voice_pool::VoicePool,
+    /// The arrangement's combo lane and its recording
+    /// (docs/combo-recording-spec.md).
+    pub lane: combo_lane::ComboLaneRuntime,
 }
 
 /// More than `MAX_TRACKS`: a deleted track's slot is not reused.
@@ -1499,6 +1503,7 @@ impl Default for AudioSlotRegistry {
             track_slots: (0..crate::sequencer::MAX_TRACKS).map(|_| AtomicU32::new(0)).collect(),
             slices_playing: AtomicBool::new(false),
             pool: voice_pool::VoicePool::default(),
+            lane: combo_lane::ComboLaneRuntime::default(),
         }
     }
 }

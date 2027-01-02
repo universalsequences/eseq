@@ -230,13 +230,20 @@ impl PreparedExport {
         // A sequencer may fire slices of any audio track clip
         // (`seq-emit-slice`): their sources and edit renders must be ready
         // before the first block, and nothing here loads them later.
-        if !engine.state.published_sequencers().is_empty() || !engine.state.scratch_source().trim().is_empty() {
+        // The arrangement's combo lane fires them too, with no sequencer.
+        let records_slices = engine
+            .state
+            .with_committed_arrangement(|arrangement| arrangement.is_some_and(|arrangement| !arrangement.combo_lane.is_empty()));
+        if records_slices || !engine.state.published_sequencers().is_empty() || !engine.state.scratch_source().trim().is_empty() {
             app.load_audio_clip_sources().map_err(io::Error::other)?;
         }
         // The first block is scheduled before its control pass runs: the
         // voice pool must be published before a slice can claim a voice
         // (docs/voice-pool-spec.md §4).
         app.sync_voice_pool(0);
+        // So must the arrangement's combo lane: the scheduler fires what
+        // it recorded (docs/combo-recording-spec.md §7).
+        app.sync_combo_lane();
         // Each block is scheduled before its controls run, so what a control
         // pass schedules (automation, recorded pushes) must reach the end of
         // the block after it.

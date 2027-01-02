@@ -130,8 +130,8 @@ region player node               SliceVoice          (starts on sample_time)
 
 ## 4. Not in this step
 
-- Slice events are not recorded into the arrangement (session launches are;
-  `app/audio_clips/capture.rs`).
+- Slice events were not recorded into the arrangement in this step. They
+  are now, as references to saved chops: docs/combo-recording-spec.md.
 - No time-stretch per slice: tempo-locking a slice is the sequencer's
   arithmetic on `:rate`, or a later warp mode.
 - No per-slice pan, choke groups or voice-pool size setting.

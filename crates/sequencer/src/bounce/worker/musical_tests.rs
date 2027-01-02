@@ -1020,3 +1020,295 @@ fn a_spores_instance_in_hit_mode_plays_its_hits_in_the_export() {
         assert!(peak(rest) < 1e-6, "beat {beat} then rests: {}", peak(rest));
     }
 }
+
+/// docs/combo-recording-spec.md end to end. An arrangement pass records
+/// what a sequencer fires (into a combo and straight on a track) and what
+/// is launched and recalled by hand, as references to saved values. The
+/// export of the saved project then plays what the pass played: with the
+/// sequencer still in the project (the recorded region has the combo, so
+/// nothing doubles) and with the sequencer gone (the lane alone).
+#[test]
+fn a_recorded_pass_of_combos_and_slices_exports_as_it_was_played() {
+    use crate::app::combo_lane::ComboLaunch;
+    use crate::app::combo_values::{ChopSource, ChopSpec, ComboChopSpec};
+    use crate::audio::offline::OfflineAudioSession;
+    use crate::combo_values::ValueRef;
+    use crate::sequencer::{ComboEventKind, ComboLaneTarget, SongPlaybackNotice};
+
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    // A ramp: every span of it is its own audio.
+    for frame in 0..SAMPLE_RATE * 2 {
+        writer.write_sample(0.1 + 0.8 * frame as f32 / (SAMPLE_RATE * 2) as f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+    let engine = &owner.0;
+    let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+        engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+    app.graph_controller().add_empty_track().unwrap();
+    let track = app.add_audio_track().unwrap();
+    app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+    let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+    app.load_audio_clip_sources().unwrap();
+    assert_eq!(app.voice_pool_ensure_recorded(3, None, None).unwrap(), 3);
+    let combo = app.combo_ensure_recorded("A", None).unwrap();
+    let span = |voice: &str, offset: f64, len: f64, mute: bool| ComboChopSpec {
+        voice: voice.to_string(),
+        chop: ChopSource::Span(ChopSpec { track, clip: clip.0, offset, len, rate: 1.0, pitch: 0.0, gain: 1.0 }),
+        mute,
+        level: None,
+    };
+    // "one" is a pad; "two" another pad, with the hat muted.
+    let one = app.combo_save_chops_recorded(None, &[span("pad", 24_000.0, 4_800.0, false)], Some("one")).unwrap();
+    let two = app
+        .combo_save_chops_recorded(
+            None,
+            &[span("pad", 48_000.0, 4_800.0, false), span("hat", 0.0, 2_400.0, true)],
+            Some("two"),
+        )
+        .unwrap();
+    let name = |text: &str| ValueRef::parse(text).unwrap();
+    app.combo_recall_recorded(combo, &name("one")).unwrap();
+    // Every beat a hat into the combo and, half a beat later, a slice
+    // straight on the clip's track.
+    app.state.set_scratch_source(format!(
+        "(def-sequencer \"chops\" :resolution :4 \
+           :tick (do \
+             (seq-emit-slice :track {track} :clip {clip} :combo \"A\" :voice :hat :len 2400 :fade 0) \
+             (seq-emit-slice :track {track} :clip {clip} :at 0.5 :offset 9600 :len 1200 :fade 0)))\n",
+        clip = clip.0
+    ));
+    app.load_audio_clip_sources().unwrap();
+    app.sync_voice_pool(0);
+    engine.state.set_scheduler_lookahead_samples(2 * engine.block_size as u64);
+
+    // The pass: four beats of arrangement capture, played by hand on top.
+    engine.state.set_scheduler_rendered_beats(0.0);
+    app.set_arrangement_view_visible(true);
+    engine.state.transport.record_into_takes.store(true, std::sync::atomic::Ordering::Relaxed);
+    app.song_transport_play(true).unwrap();
+    engine.state.publish_scheduler_snapshot();
+    let block = engine.block_size;
+    // Stop lands on a block, a little past the fourth beat.
+    let frames = (FRAMES_PER_BEAT * 4).div_ceil(block) * block;
+    let stopped = frames as f64 / FRAMES_PER_BEAT as f64;
+    let mut played = Vec::with_capacity(frames * 2);
+    {
+        let mut session = OfflineAudioSession::new(engine, u64::MAX / 2).unwrap();
+        let mut output = vec![0.0f32; block * 2];
+        let at = |beats: f64| ((beats * FRAMES_PER_BEAT as f64) as usize / block * block) as u64;
+        for start in (0..frames as u64).step_by(block) {
+            session
+                .render_block_with_controls(start, &mut output, |frame| {
+                    for notice in engine.state.drain_song_playback_notices() {
+                        if let SongPlaybackNotice::RowApplied(row) = notice {
+                            app.drain_due_mixer_controls(row.effective_sample);
+                            app.mirror_song_row_applied(&row).map_err(std::io::Error::other)?;
+                        }
+                    }
+                    if frame == at(1.25) {
+                        let (_, fired) = app
+                            .combo_launch_recorded(combo, &name("one"), ComboLaunch { dur: None, fade_in: 0.0, fade_out: 0.0 })
+                            .unwrap();
+                        assert_eq!(fired, 1);
+                    }
+                    if frame == at(2.25) {
+                        app.combo_recall_recorded(combo, &name("two")).unwrap();
+                    }
+                    if frame == at(3.25) {
+                        let (_, fired) = app
+                            .combo_launch_recorded(combo, &name("two"), ComboLaunch { dur: Some(0.1), fade_in: 0.0, fade_out: 0.0 })
+                            .unwrap();
+                        assert_eq!(fired, 2);
+                    }
+                    app.drive_arrangement_params_at_sample(frame);
+                    let outcome = app.drain_due_mixer_controls(frame);
+                    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+                    Ok(())
+                })
+                .unwrap();
+            played.extend_from_slice(&output);
+        }
+    }
+    let status = app.song_transport_stop().unwrap();
+    assert!(status.as_deref().is_some_and(|status| status.contains("combo event")), "{status:?}");
+
+    // What the pass left on the lane: references, no audio.
+    let arrangement = engine.state.committed_arrangement().unwrap();
+    let track_id = app.audio_clip_track_id(track).unwrap().0;
+    let region = |target| arrangement.combo_lane.iter().find(|region| region.target == target).unwrap();
+    let straight = region(ComboLaneTarget::Track(track_id));
+    assert_eq!(straight.start_beat, 0.5);
+    // Stop is read off the record clock: within a block of the last one rendered.
+    let last_block = stopped - block as f64 / FRAMES_PER_BEAT as f64;
+    assert!(straight.end_beat >= last_block, "the pass's end: {}", straight.end_beat);
+    assert_eq!(straight.events.iter().map(|event| event.beat).collect::<Vec<_>>(), vec![0.0, 1.0, 2.0, 3.0]);
+    let values = &app.instances.voice_pool.values;
+    for event in &straight.events {
+        let ComboEventKind::Slice { voice, chop, .. } = &event.kind else { panic!("a slice: {event:?}") };
+        assert_eq!(voice, &None);
+        let saved = &values.chop_by_hash(chop).expect("the chop is a saved value").chop;
+        assert_eq!((saved.start, saved.len), (9_600.0, 1_200.0));
+    }
+    let in_combo = region(ComboLaneTarget::Combo(combo));
+    assert_eq!(in_combo.start_beat, 0.0);
+    assert_eq!(in_combo.end_beat, straight.end_beat);
+    let kinds: Vec<(String, f64)> = in_combo
+        .events
+        .iter()
+        .map(|event| {
+            let kind = match &event.kind {
+                ComboEventKind::Recall { value } if *value == one.hash => "recall one",
+                ComboEventKind::Recall { value } if *value == two.hash => "recall two",
+                ComboEventKind::Launch { value, dur: None, .. } if *value == one.hash => "launch one",
+                ComboEventKind::Launch { value, dur: Some(_), .. } if *value == two.hash => "launch two",
+                ComboEventKind::Slice { voice: Some(voice), .. } if voice == "hat" => "hat",
+                other => panic!("unexpected {other:?}"),
+            };
+            (kind.to_string(), event.beat)
+        })
+        .collect();
+    let ahead = 2.0 * block as f64 / FRAMES_PER_BEAT as f64;
+    let beat_of = |beats: f64| at_block(beats, block) as f64 / FRAMES_PER_BEAT as f64;
+    let expected = vec![
+        // The value the combo had when the pass began.
+        ("recall one".to_string(), 0.0),
+        ("hat".to_string(), 0.0),
+        ("hat".to_string(), 1.0),
+        ("recall one".to_string(), beat_of(1.25)),
+        ("launch one".to_string(), beat_of(1.25) + ahead),
+        ("hat".to_string(), 2.0),
+        ("recall two".to_string(), beat_of(2.25)),
+        ("hat".to_string(), 3.0),
+        ("recall two".to_string(), beat_of(3.25)),
+        ("launch two".to_string(), beat_of(3.25) + ahead),
+    ];
+    assert_eq!(kinds.len(), expected.len(), "{kinds:?}");
+    for ((kind, beat), (want, at)) in kinds.iter().zip(&expected) {
+        assert_eq!(kind, want, "{kinds:?}");
+        assert!((beat - at).abs() < 1e-9, "{kind} at {beat}, expected {at}");
+    }
+
+    // The pass was heard: the hats until the recall muted them, the pads.
+    let left = |audio: &[f32], frame: usize| audio[frame * 2];
+    assert!(left(&played, 100) > 0.05, "the first hat");
+    assert!(left(&played, FRAMES_PER_BEAT / 2 + 100) > 0.05, "the first straight slice");
+    let launched = at_block(1.25, block) + 2 * block;
+    assert!(left(&played, launched + 100) > 0.2, "the launched pad: {}", left(&played, launched + 100));
+    assert!(left(&played, 3 * FRAMES_PER_BEAT + 1_000).abs() < 1e-4, "the hat is muted after the recall");
+
+    // One undo step takes the recording back, values and all; redo returns it.
+    assert!(matches!(crate::app::edit::undo(&mut app), crate::app::history::HistoryReplay::Applied(_)));
+    assert!(engine.state.committed_arrangement().unwrap().combo_lane.is_empty());
+    assert!(app.instances.voice_pool.values.chops().all(|(_, chop)| chop.chop.start != 9_600.0));
+    assert!(matches!(crate::app::edit::redo(&mut app), crate::app::history::HistoryReplay::Applied(_)));
+    assert_eq!(engine.state.committed_arrangement().unwrap().combo_lane.len(), 2);
+
+    let project = app.capture_project("recorded-combos").unwrap();
+    drop(app);
+    drop(owner);
+
+    let differing = |audio: &[f32]| {
+        assert!(audio.len() >= FRAMES_PER_BEAT * 4 * 2, "the export covers the pass: {}", audio.len());
+        audio.iter().zip(&played).filter(|(a, b)| (**a - **b).abs() > 1e-5).count()
+    };
+    // With the sequencer still there: the region has the combo and the
+    // track, so the recording plays once.
+    let audio = render(folder.path(), "recorded", &project, None, 0.0);
+    assert_eq!(differing(&audio), 0, "the export plays the pass");
+    // Without it: the lane alone plays the pass.
+    let mut alone = project.clone();
+    alone.scratch.buffer.clear();
+    alone.scratch.evaluated_buffer = None;
+    let audio = render(folder.path(), "recorded-alone", &alone, None, 0.0);
+    assert_eq!(differing(&audio), 0, "the lane plays the pass with no sequencer");
+}
+
+fn at_block(beats: f64, block: usize) -> usize {
+    (beats * FRAMES_PER_BEAT as f64) as usize / block * block
+}
+
+/// docs/combo-values-spec.md in an export: a sequencer that names only a
+/// combo plays the saved value the combo refers to, and one that names a
+/// saved chop plays it, from the worker's first block.
+#[test]
+fn a_sequencer_that_plays_saved_values_exports() {
+    use crate::app::combo_values::{ChopSource, ChopSpec, ComboChopSpec};
+    use crate::combo_values::ValueRef;
+
+    let folder = tempfile::tempdir().unwrap();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ESEQ_AUDIO_STORE_DIR", folder.path().join("audio")) };
+    let source = folder.path().join("stem.wav");
+    let mut writer = hound::WavWriter::create(&source, hound::WavSpec {
+        channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    }).unwrap();
+    for _ in 0..SAMPLE_RATE {
+        writer.write_sample(0.5_f32).unwrap();
+    }
+    writer.finalize().unwrap();
+
+    let owner = WorkerEngine(engine::init_headless_engine(SAMPLE_RATE, 2).unwrap());
+    let engine = &owner.0;
+    let mut app = App::new(Arc::clone(&engine.state), engine.lg_ptr, SAMPLE_RATE,
+        engine.buses.clone(), Arc::clone(&engine.master_recorder), engine.keyboard_tx.clone());
+    app.graph_controller().add_empty_track().unwrap();
+    let track = app.add_audio_track().unwrap();
+    app.state.set_committed_arrangement(Some(ProjectArrangement::new(2, 4.0))).unwrap();
+    let clip = app.audio_clip_create(track, &source.to_string_lossy(), "Stem", None, None).unwrap();
+    app.load_audio_clip_sources().unwrap();
+    assert_eq!(app.voice_pool_ensure_recorded(2, None, None).unwrap(), 2);
+    let combo = app.combo_ensure_recorded("A", None).unwrap();
+    let spec = |offset: f64, len: f64| ChopSpec { track, clip: clip.0, offset, len, rate: 1.0, pitch: 0.0, gain: 1.0 };
+    app.combo_save_chops_recorded(
+        Some(combo),
+        &[ComboChopSpec { voice: "drums".into(), chop: ChopSource::Span(spec(0.0, 4_800.0)), mute: false, level: None }],
+        Some("groove"),
+    )
+    .unwrap();
+    app.combo_recall_recorded(combo, &ValueRef::parse("groove").unwrap()).unwrap();
+    app.chop_save_recorded(&spec(9_600.0, 1_200.0), Some("tick")).unwrap();
+    // Every beat the combo's saved value and, half a beat later, the saved
+    // chop on its clip's track.
+    app.state.set_scratch_source(
+        r#"(import eseq.chop)
+           (def-sequencer "saved"
+             :resolution :4
+             :requires (eseq.chop)
+             :tick (do
+                     (eseq.chop/combo-hit (combo-saved "A") :combo "A" :fade 0)
+                     (eseq.chop/chop-hit (chop-value "tick") :at 0.5 :fade 0)))"#
+            .to_string(),
+    );
+    let project = app.capture_project("saved-values-export").unwrap();
+    drop(app);
+    drop(owner);
+
+    let audio = render(folder.path(), "saved-values", &project, None, 0.0);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (index, frame) in audio.chunks_exact(2).enumerate() {
+        if peak(frame) < 1e-6 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((_, end)) if *end == index => *end = index + 1,
+            _ => runs.push((index, index + 1)),
+        }
+    }
+    let expected: Vec<(usize, usize)> = (0..4)
+        .flat_map(|beat| {
+            let start = beat * FRAMES_PER_BEAT;
+            [(start, start + 4_800), (start + 12_000, start + 13_200)]
+        })
+        .collect();
+    assert_eq!(runs, expected);
+}

@@ -56,6 +56,9 @@ pub const CHOP_VALUE_DOCS: &str =
 pub const CHOP_VALUES_SIGNATURE: &str = "(chop-values)";
 pub const CHOP_VALUES_DOCS: &str =
     "Every saved chop of the project: ({:hash s :names (...) :source s :start frame :len frames :rate r :pitch semitones :gain g :playable bool} ...), by hash. :playable is whether a clip of the project holds its audio now.";
+pub const COMBO_LANE_SIGNATURE: &str = "(combo-lane)";
+pub const COMBO_LANE_DOCS: &str =
+    "What the arrangement recorded of combos: ({:id n :combo id-or-nil :track index-or-nil :start beat :end beat :events (...)} ...), by start. A region is what one arrangement pass played into one combo (or, for slices fired straight onto an audio track, that track): while the arrangement plays through it its events play and sequencer slices into the same combo or track do not. Each event is {:beat song-beat :kind :launch|:recall|:slice} with :value (a saved combo's hash) for a launch or a recall, :chop (a saved chop's hash) and :voice for a slice, and :dur in beats when it has one. Events hold references to saved values, never audio. Delete regions with (host-command \"combo-lane-delete\" (dict :ids (list id))), clear a span with (host-command \"combo-lane-clear\" (dict :start b :end b)).";
 pub const COMBO_VOICE_SIGNATURE: &str = "(combo-voice combo voice)";
 pub const COMBO_VOICE_DOCS: &str =
     "One chop of a combo: {:voice key :mute bool :level fader :fade ms :track index-or-nil :held bool :busy bool}. :track is the pool track playing it now.";
@@ -413,6 +416,56 @@ fn register_pool_natives(runtime: &mut Runtime, state: Arc<crate::sequencer::Seq
             })
             .collect();
         Ok(lisp_list(values))
+    });
+
+    let s = Arc::clone(&state);
+    runtime.register_native_with_docs("combo-lane", COMBO_LANE_SIGNATURE, COMBO_LANE_DOCS, move |_args, _ctx| {
+        use crate::audio_track::combo_lane::LaneTarget;
+        use crate::sequencer::ComboEventKind;
+        let number = |value: f64| EValue::Number(value);
+        let regions = s.audio_player_slots().lane.regions();
+        let regions = regions
+            .iter()
+            .map(|region| {
+                let events = region
+                    .events
+                    .iter()
+                    .map(|event| {
+                        let mut entries = vec![("beat", number(region.start_beat + event.beat))];
+                        let dur = match &event.kind {
+                            ComboEventKind::Recall { value } => {
+                                entries.extend([("kind", EValue::Keyword("recall".into())), ("value", text(value))]);
+                                None
+                            }
+                            ComboEventKind::Launch { value, dur, .. } => {
+                                entries.extend([("kind", EValue::Keyword("launch".into())), ("value", text(value))]);
+                                *dur
+                            }
+                            ComboEventKind::Slice { voice, chop, dur, .. } => {
+                                entries.extend([("kind", EValue::Keyword("slice".into())), ("chop", text(chop))]);
+                                entries.push(("voice", voice.as_deref().map_or(EValue::Nil, text)));
+                                *dur
+                            }
+                        };
+                        entries.push(("dur", dur.map_or(EValue::Nil, number)));
+                        map_of(entries)
+                    })
+                    .collect();
+                let (combo, track) = match region.target {
+                    LaneTarget::Combo(id) => (number(id as f64), EValue::Nil),
+                    LaneTarget::Track(track) => (EValue::Nil, number(track as f64)),
+                };
+                map_of(vec![
+                    ("id", number(region.id as f64)),
+                    ("combo", combo),
+                    ("track", track),
+                    ("start", number(region.start_beat)),
+                    ("end", number(region.end_beat)),
+                    ("events", lisp_list(events)),
+                ])
+            })
+            .collect();
+        Ok(lisp_list(regions))
     });
 
     let s = Arc::clone(&state);
