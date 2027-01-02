@@ -6,7 +6,10 @@
 //! launch or stop that fires is stamped with the render-timeline beat it
 //! fired on. At Stop each stretch a clip played becomes an audio region on
 //! its track, playing what the clip played: from its start frame, looping
-//! its loop window, warped at its tempo, with its transpose and gain.
+//! its loop window, warped at its tempo, with its transpose and gain. The
+//! transpose is the one heard: the clip's plus the track's live pitch
+//! (`audio-track-pitch!`, how Spores pitches a stem), and a stretch whose
+//! pitch moves is printed as a region per pitch.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,14 +35,26 @@ struct Fired {
     /// Source frame it was at when the capture saw it first (a clip already
     /// playing when the capture began), else its launch's start frame.
     from_frame: Option<f64>,
+    /// The track's live pitch (`audio-track-pitch!`) from here, semitones.
+    pitch: f32,
 }
+
+/// A pitch move smaller than this is not a new region.
+const PITCH_EPSILON: f32 = 0.005;
+/// A playing clip is split for a pitch move at most this often (beats): a
+/// sweep prints as steps, not a region a frame.
+const PITCH_SPLIT_BEATS: f64 = 0.0625;
 
 #[derive(Debug, Default)]
 pub(crate) struct ClipCapture {
     timeline_start_beat: f64,
-    /// Each track's last fire seen: its token and boundary beat (Play
-    /// re-fires the current launch under its old token, on a new boundary).
+    /// Each track's last fire seen: its voice's fire count and token. Play
+    /// re-fires the current launch under its old token and, from the top,
+    /// on its old boundary beat: only the count tells the two apart.
     applied: HashMap<TrackId, (u64, u64)>,
+    /// What each track plays now: the clip, the pitch it was printed
+    /// from, and the raw beat that stretch began.
+    sounding: HashMap<TrackId, (u64, f32, f64)>,
     fired: Vec<Fired>,
 }
 
@@ -63,11 +78,12 @@ impl App {
         let board = &self.state.audio_player_slots().board;
         for (track, track_id) in self.audio_clip_tracks() {
             let status = board.status(track);
-            capture
-                .applied
-                .insert(track_id, (status.applied, status.boundary_beat.to_bits()));
+            capture.applied.insert(track_id, (status.fires, status.applied));
             if status.playing_clip != 0 && playing {
+                let pitch = board.pitch(track);
+                capture.sounding.insert(track_id, (status.playing_clip, pitch, now));
                 capture.fired.push(Fired {
+                    pitch,
                     track: track_id,
                     beat: now,
                     clip: status.playing_clip,
@@ -91,6 +107,8 @@ impl App {
             return;
         }
         let tracks = self.audio_clip_tracks();
+        let playing = self.state.is_playing();
+        let now = self.state.scheduler_rendered_beats();
         let board = &self.state.audio_player_slots().board;
         let launches = &self.audio_clips.launches;
         let Some(capture) = self.audio_clips.capture.as_mut() else {
@@ -98,12 +116,48 @@ impl App {
         };
         for (track, track_id) in tracks {
             let status = board.status(track);
-            let fire = (status.applied, status.boundary_beat.to_bits());
+            let pitch = board.pitch(track);
+            let fire = (status.fires, status.applied);
             let last = capture.applied.insert(track_id, fire);
             if status.applied == 0 || last == Some(fire) {
+                // Nothing fired. The pitch of a clip that plays on may
+                // have moved: the rest of it is a region at the new pitch,
+                // from where the voice is now.
+                let Some((clip, printed, since)) = capture.sounding.get(&track_id).copied() else {
+                    continue;
+                };
+                if !playing || status.playing_clip != clip || (pitch - printed).abs() < PITCH_EPSILON {
+                    continue;
+                }
+                if now - since < PITCH_SPLIT_BEATS {
+                    // Set right after the stretch began (a launch and its
+                    // pitch a frame apart, or a sweep under way): it is
+                    // that stretch's pitch.
+                    if let Some(last) = capture.fired.iter_mut().rev().find(|fired| fired.track == track_id) {
+                        last.pitch = pitch;
+                    }
+                    capture.sounding.insert(track_id, (clip, pitch, since));
+                    continue;
+                }
+                capture.sounding.insert(track_id, (clip, pitch, now));
+                capture.fired.push(Fired {
+                    track: track_id,
+                    beat: now,
+                    clip,
+                    launch: launches.get(&track_id).copied().filter(|launch| launch.clip == clip),
+                    anchor_beat: now,
+                    from_frame: Some(status.position_frame),
+                    pitch,
+                });
                 continue;
             }
+            if status.playing_clip != 0 {
+                capture.sounding.insert(track_id, (status.playing_clip, pitch, status.boundary_beat));
+            } else {
+                capture.sounding.remove(&track_id);
+            }
             capture.fired.push(Fired {
+                pitch,
                 track: track_id,
                 beat: status.boundary_beat,
                 clip: status.playing_clip,
@@ -196,7 +250,9 @@ impl App {
             if let Some(launch) = fired.launch {
                 region.warp.anchor_frame = launch.anchor_frame.max(0.0) as u64;
             }
-            region.transpose = clip.transpose;
+            // As heard: the launch's transpose (the clip's, when it
+            // fired) plus the track's live pitch.
+            region.transpose = fired.launch.map_or(clip.transpose, |launch| launch.transpose) + fired.pitch;
             // Where the voice was at the start: as read (a punch-in), else
             // the launch's start, run on from a legato launch's anchor,
             // wrapped into the loop as the session plays it.
@@ -443,6 +499,7 @@ mod tests {
             launch: None,
             anchor_beat: beat,
             from_frame: None,
+            pitch: 0.0,
         };
         let capture = app.audio_clips.capture.as_mut().unwrap();
         capture
@@ -470,6 +527,85 @@ mod tests {
         );
         assert_eq!(lane[0].name.as_deref(), Some("Loop"));
         assert!(app.audio_clips.capture.is_none());
+    }
+
+    /// The clips standing on the tracks when Record + Play is pressed print
+    /// from the pass's first beat, on every pass: Play fires the current
+    /// launch again under its old token, and from the top on its old
+    /// boundary beat, which the capture used to take for nothing new.
+    #[test]
+    fn clips_standing_at_play_print_from_the_start_on_every_pass() {
+        use crate::audio_track::SessionStatus;
+        let mut rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let app = rig.app();
+        app.set_audio_store_dir(dir.path().join("store"));
+        app.state.transport.bpm.store(120, Ordering::Relaxed);
+        let track = app.add_audio_track().unwrap();
+        let wav = write_wav(dir.path(), "one-second.wav", 48_000);
+        let clip = app.audio_clip_create(track, &wav, "Stem", Some(0), None).unwrap();
+        let state = std::sync::Arc::clone(&app.state);
+        let board = &state.audio_player_slots().board;
+        // An earlier pass played the clip from the top and was stopped.
+        let stopped = SessionStatus { applied: 7, fires: 1, playing_clip: 0, boundary_beat: 0.0, ..SessionStatus::default() };
+        board.publish(track, &stopped, 0, false);
+
+        for pass in 2..4 {
+            app.begin_clip_capture(0.0);
+            // Play: the voice fires the launch it has, as it did before.
+            board.publish(track, &SessionStatus { fires: pass, playing_clip: clip.0, ..stopped }, 0, false);
+            app.observe_clip_capture();
+            board.publish(track, &SessionStatus { fires: pass, ..stopped }, 0, false);
+            let message = app.finish_clip_capture(4.0).unwrap();
+            assert_eq!(message.as_deref(), Some("Recorded 1 clip into the arrangement"), "pass {pass}");
+        }
+        let lane = app.state.with_committed_arrangement(|arr| arr.map(|arr| arr.audio_lane(track).to_vec())).unwrap();
+        assert_eq!(lane.iter().map(|r| (r.start_beat, r.end_beat)).collect::<Vec<_>>(), vec![(0.0, 4.0)]);
+    }
+
+    /// A region plays at the pitch that was heard: the clip's transpose
+    /// plus the track's live pitch (`audio-track-pitch!`, how Spores
+    /// pitches a stem). A pitch moved while the clip plays starts a new
+    /// region there, from where the voice was.
+    #[test]
+    fn the_tracks_live_pitch_is_printed_into_the_regions() {
+        use crate::audio_track::SessionStatus;
+        let mut rig = Rig::new();
+        let dir = tempfile::tempdir().unwrap();
+        let app = rig.app();
+        app.set_audio_store_dir(dir.path().join("store"));
+        app.state.transport.bpm.store(120, Ordering::Relaxed);
+        let track = app.add_audio_track().unwrap();
+        let wav = write_wav(dir.path(), "four-seconds.wav", 192_000);
+        let clip = app.audio_clip_create(track, &wav, "Stem", Some(0), None).unwrap();
+        app.audio_clip_edit(track, clip, |clip| clip.transpose = -1.0).unwrap();
+        let state = std::sync::Arc::clone(&app.state);
+        let board = &state.audio_player_slots().board;
+
+        board.set_pitch(track, 3.0);
+        app.begin_clip_capture(0.0);
+        app.state.transport.playing.store(true, Ordering::Relaxed);
+        let playing = SessionStatus { applied: 7, fires: 1, playing_clip: clip.0, ..SessionStatus::default() };
+        board.publish(track, &playing, 0, false);
+        app.observe_clip_capture();
+        // Two beats in, the stem is pitched up: the voice is a second in.
+        app.state.set_scheduler_rendered_beats(2.0);
+        board.set_pitch(track, 5.0);
+        board.publish(track, &SessionStatus { position_frame: 48_000.0, ..playing }, 0, false);
+        app.observe_clip_capture();
+        // The same pitch a frame later is not another region, and a nudge
+        // right after the move corrects the region it began.
+        app.observe_clip_capture();
+        app.state.set_scheduler_rendered_beats(2.01);
+        board.set_pitch(track, 6.0);
+        app.observe_clip_capture();
+        app.state.transport.playing.store(false, Ordering::Relaxed);
+        let message = app.finish_clip_capture(4.0).unwrap();
+        assert_eq!(message.as_deref(), Some("Recorded 2 clips into the arrangement"));
+
+        let lane = app.state.with_committed_arrangement(|arr| arr.map(|arr| arr.audio_lane(track).to_vec())).unwrap();
+        let printed: Vec<_> = lane.iter().map(|r| (r.start_beat, r.end_beat, r.transpose, r.source_offset)).collect();
+        assert_eq!(printed, vec![(0.0, 2.0, 2.0, 0), (2.0, 4.0, 5.0, 48_000)]);
     }
 
     #[test]

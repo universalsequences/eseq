@@ -19,6 +19,7 @@ struct TrackBoard {
     armed_clip: AtomicU64,
     playing_clip: AtomicU64,
     boundary_bits: AtomicU64,
+    fires: AtomicU64,
     anchor_bits: AtomicU64,
     position_bits: AtomicU64,
     source_rate: AtomicU32,
@@ -54,6 +55,8 @@ pub struct BoardStatus {
     pub armed: u64,
     pub armed_clip: u64,
     pub playing_clip: u64,
+    /// Launches fired on the track's voice (`SessionStatus::fires`).
+    pub fires: u64,
     pub boundary_beat: f64,
     pub anchor_beat: f64,
     pub position_frame: f64,
@@ -135,6 +138,7 @@ impl AudioClipBoard {
         board.armed_clip.store(armed_clip, Ordering::Relaxed);
         board.playing_clip.store(status.playing_clip, Ordering::Relaxed);
         board.boundary_bits.store(status.boundary_beat.to_bits(), Ordering::Relaxed);
+        board.fires.store(status.fires, Ordering::Relaxed);
         board.anchor_bits.store(status.anchor_beat.to_bits(), Ordering::Relaxed);
         board.position_bits.store(status.position_frame.to_bits(), Ordering::Relaxed);
         board.source_rate.store(status.source_rate, Ordering::Relaxed);
@@ -184,6 +188,7 @@ impl AudioClipBoard {
             armed: board.armed.load(Ordering::Relaxed),
             armed_clip: board.armed_clip.load(Ordering::Relaxed),
             playing_clip: board.playing_clip.load(Ordering::Relaxed),
+            fires: board.fires.load(Ordering::Relaxed),
             boundary_beat: f64::from_bits(board.boundary_bits.load(Ordering::Relaxed)),
             anchor_beat: f64::from_bits(board.anchor_bits.load(Ordering::Relaxed)),
             position_frame: f64::from_bits(board.position_bits.load(Ordering::Relaxed)),
